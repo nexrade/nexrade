@@ -1,0 +1,814 @@
+import os
+import sys
+
+import requests
+from pathlib import Path
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+root_dir = Path(__file__).resolve().parents[3]  # project root (nexrade/sdk/future -> repo root)
+if str(root_dir) not in sys.path:
+    sys.path.insert(0, str(root_dir))
+from time import sleep
+from typing import Any, Dict
+from datetime import datetime, timedelta
+from nexrade.sdk.base import Base
+from nexrade.sdk.base_future import BaseFuture
+import re
+import random
+from nexrade.api.bingx import BingXFutureApi
+from nexrade.utils import common
+from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
+
+EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
+
+# BingX perpetual swap kline `interval` accepts the canonical nexrade strings
+# verbatim ("1m", "5m", "1h", "1d", ...), so the map is identity.
+_TIMEFRAME_MAP = {
+    '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m',
+    '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '8h': '8h', '12h': '12h',
+    '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
+}
+
+# BingX swap order `status` is a string; the numeric-string entries are a
+# defensive fallback in case the field is ever returned as an int code.
+_FILLED_STATUS = {'FILLED', '3', 'CLOSE', 'DEAL'}
+_CANCEL_STATUS = {'CANCELED', 'CANCELLED', '4', '5', 'REJECTED', 'EXPIRED'}
+_OPEN_STATUS = {'NEW', '1', 'PARTIALLY_FILLED', '2', 'LIVE', 'PENDING', 'ACCEPTED'}
+
+
+class BingXFutureSdk(Base):
+    def __init__(self, config: Dict[str, Any]):
+        super().__init__()
+        # Fail fast if any required futures method is missing.
+        BaseFuture.check_subclass(type(self), name=EXCHANGE)
+
+        self.api_key = config.get('api_key')
+        self.secret = config.get('secret')
+        self.debug = config.get('debug', False)
+        self.timeout = config.get('timeout', 10)
+        self.logger = config.get('logger')
+        self.proxies = config.get('proxies', {})
+        self.scraping = config.get('scraping', requests)
+        self.is_show_error = config.get('is_show_error', True)
+        self.redis_index = config.get('redis_index', 0)
+        self.save_header = config.get('save_header', False)
+        self.redis_cache = resolve_cache(config)
+        self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.handle_error = config.get('handle_error', None) or self._default_handle_error
+        self.create_symbol_details = config.get('create_symbol_details', False)
+        self.testnet = config.get('testnet', False)
+        self._delays = {
+            'get_bid_ask': 1,
+            'get_orderbook': 1,
+            'get_price': 1,
+            'get_market_trades': 10,
+            'get_my_trades': 10,
+            'get_symbol_details': 10,
+            'get_tickers': 10,
+            'get_precision': 10000,
+            'get_account_wallet': 100,
+            'get_balance': 100,
+            'get_all_order': 100,
+            'get_open_orders': 10,
+            'get_order': 30,
+            'get_history_orders': 100,
+            'get_currencies': 1000
+        }
+        self.delays = config.get('delays', None) or self._delays
+        self.market_type = 'FUTURE'
+        self.exchange = EXCHANGE
+        self.qtyPrecisions = {}
+        # BingX has no passphrase — same (api_key, secret) pair as the spot client.
+        self.session_unauth = BingXFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
+        self.session_auth = BingXFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
+        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        # BingX defaults to one-way position mode; place_order relies on
+        # side + reduceOnly and does not send positionSide.
+        self.is_hedge_mode = False
+
+    # ── core infra ──────────────────────────────────────────────────────
+    def is_success(self, json):
+        if isinstance(json, dict):
+            return json.get('code') == 0
+        if isinstance(json, list):
+            return True
+        return False
+
+    def log(self, message=""):
+        if self.logger:
+            self.logger.info(message)
+        else:
+            print(f"{message}")
+
+    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+        if self.is_show_error:
+            mess = f"*ERROR* {func} | {error}"
+            if html_error := self.extract_html_error(error):
+                mess += f" | html_error={html_error}"
+            if params:
+                mess += f" | params={params}"
+            self.log(mess)
+        if func == 'get_price':
+            return 0
+        elif func == 'get_bid_ask':
+            return 0, 0
+        elif func == 'get_balance':
+            return 0, 0
+        elif func == 'place_order':
+            err = str(error).lower()
+            if 'insufficient' in err or 'balance' in err:
+                return self.skip_message
+            if 'no position' in err or ('position' in err and 'zero' in err):
+                return self.skip_message
+            if 'minimum' in err or 'min ' in err:
+                return self.skip_message
+            if 'leverage' in err:
+                return self.skip_message
+        elif func in ('cancel_order', 'cancel_orders'):
+            err = str(error).lower()
+            if "order does not exist" in err or "not found" in err:
+                return self.skip_message
+        if self.debug == False:
+            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+        return self.error_message
+
+    # ── symbol format ───────────────────────────────────────────────────
+    def reformat_symbol(self, symbol):
+        """``BTCUSDT`` -> ``BTC-USDT`` (BingX swap uses a hyphenated symbol).
+        Idempotent: a symbol that already contains ``-`` is returned unchanged.
+        """
+        if not symbol or '-' in symbol:
+            return symbol
+        return re.sub(r"(USDT|USDC)$", r"-\1", symbol)
+
+    # ── small response helpers ──────────────────────────────────────────
+    def _order_list(self, response):
+        """Pull the list of orders out of a BingX open/history-orders response.
+
+        BingX wraps in ``{'code':0,'data':[...]}``; ``data`` is usually the
+        list directly, but a few callers nest it under ``data.orders``.
+        """
+        if not isinstance(response, dict):
+            return []
+        data = response.get('data')
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ('orders', 'list', 'entrustedList'):
+                if isinstance(data.get(key), list):
+                    return data[key]
+        return []
+
+    @staticmethod
+    def _order_status_value(order):
+        return str(order.get('status') or order.get('state') or '').upper()
+
+    # ── market data ─────────────────────────────────────────────────────
+    def get_price(self, symbol, is_ask=True, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0
+                if float(cacheDict['value']['bid']) > float(cacheDict['value']['ask']):
+                    return 0
+                return float(cacheDict['value']['ask']) if is_ask else float(cacheDict['value']['bid'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': 5}
+            response = self.session_unauth.get_depth(params)
+            if self.is_success(response):
+                data = response.get('data', {}) or {}
+                bids = data.get('bids') or []
+                asks = data.get('asks') or []
+                if not bids or not asks:
+                    return 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_orderbook(self, symbol, limit=150, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': limit}
+            response = self.session_unauth.get_depth(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_orderbook_normalize(self, symbol, limit=20):
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': limit}
+            response = self.session_unauth.get_depth(params)
+            if not self.is_success(response):
+                return self.error_message
+            data = response.get('data', {}) or {}
+            raw_bids = data.get('bids') or []
+            raw_asks = data.get('asks') or []
+            bids = sorted([[float(e[0]), float(e[1])] for e in raw_bids], key=lambda x: x[0], reverse=True)
+            asks = sorted([[float(e[0]), float(e[1])] for e in raw_asks], key=lambda x: x[0])
+            return {"bids": bids[:limit], "asks": asks[:limit]}
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_market_trades(self, symbol, limit=100, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': limit}
+            response = self.session_unauth.get_trades(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol, response, 60)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_market_trades_normalize(self, symbol, limit=500):
+        """Normalize market trades to ``[{price, quantity, timestamp, is_buyer_maker}, ...]``.
+
+        BingX swap wraps trades in ``{'code':0,'data':[...]}``.
+        """
+        try:
+            response = self.get_market_trades(symbol, limit)
+            if not self.is_success(response):
+                return []
+            trades = self.unwrap_trades_response(response, candidate_paths=[('data',)])
+            if not isinstance(trades, list):
+                return []
+            normalized = []
+            for trade in trades:
+                try:
+                    is_buyer_maker = self.parse_buyer_maker(trade)
+                    if is_buyer_maker is None and 'side' in trade:
+                        side = trade['side'].lower() if isinstance(trade['side'], str) else ''
+                        is_buyer_maker = (side in ('sell', 's'))
+                    normalized.append({
+                        'price': float(trade.get('price', trade.get('p', 0))),
+                        'quantity': float(trade.get('qty', trade.get('quantity', trade.get('size', trade.get('volume', 0))))),
+                        'timestamp': int(trade.get('time', trade.get('timestamp', trade.get('ts', 0)))),
+                        'is_buyer_maker': is_buyer_maker if is_buyer_maker is not None else False,
+                    })
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return normalized
+        except Exception as e:
+            return self.log_error(e) or []
+
+    def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'interval': timeframe, 'limit': limit}
+            if start_time:
+                params['startTime'] = self._to_ms(start_time)
+            if end_time:
+                params['endTime'] = self._to_ms(end_time)
+            response = self.session_unauth.get_kline(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_kline_normalize(self, symbol, timeframe='1m', start_time=None, end_time=None, limit=200):
+        try:
+            if timeframe not in _TIMEFRAME_MAP:
+                return self.error_message
+            native_tf = _TIMEFRAME_MAP[timeframe]
+            start_ms = self._to_ms(start_time)
+            end_ms = self._to_ms(end_time)
+            re_symbol = self.reformat_symbol(symbol)
+            # Bypass get_klines and call the raw API directly (only inject
+            # start/end when set — BingX rejects empty / 0 time params).
+            params = {'symbol': re_symbol, 'interval': native_tf, 'limit': limit}
+            if start_ms:
+                params['startTime'] = start_ms
+            if end_ms:
+                params['endTime'] = end_ms
+            response = self.session_unauth.get_kline(params)
+            if not self.is_success(response):
+                return self.error_message
+            candles = response.get('data', []) or []
+            normalized = []
+            for c in candles:
+                if isinstance(c, dict):
+                    ts = int(c.get('time', 0))
+                    o = float(c.get('open', 0))
+                    h = float(c.get('high', 0))
+                    l = float(c.get('low', 0))
+                    cl = float(c.get('close', 0))
+                    v = float(c.get('volume', 0))
+                    qv = float(c.get('quoteVolume', c.get('turnover', 0)))
+                else:
+                    ts = int(c[0])
+                    o = float(c[1])
+                    h = float(c[2])
+                    l = float(c[3])
+                    cl = float(c[4])
+                    v = float(c[5])
+                    qv = float(c[6]) if len(c) > 6 else 0.0
+                if ts < 10**12:  # seconds -> ms
+                    ts *= 1000
+                normalized.append([ts, o, h, l, cl, v, qv, 0])
+            return sorted(normalized, key=lambda x: x[0])
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_tickers(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "")
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            response = self.session_unauth.get_ticker({})
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "", response, 9999)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_ticker_normalize(self, delay=-1):
+        """Return all 24h tickers in the unified nexrade schema (empty list on error).
+
+        BingX swap ``quote/ticker`` returns ``{'code':0,'data':[...]}``; each
+        record carries ``symbol`` (``BTC-USDT``), ``lastPrice``, ``bidPrice``,
+        ``askPrice``, ``highPrice``, ``lowPrice``, ``openPrice``, ``volume``,
+        ``quoteVolume`` / ``turnover`` and ``priceChangePercent``. ``symbol`` is
+        cleaned to ``BTCUSDT`` by ``normalize_ticker_record``.
+        """
+        try:
+            raw = self.get_tickers(delay)
+            records = self.unwrap_tickers_response(raw)
+            normalized = [
+                self.normalize_ticker_record(
+                    r,
+                    quote_vol_keys=('quoteVolume', 'turnover', 'qv', 'quote_volume', 'vv'),
+                )
+                for r in records
+            ]
+            return [r for r in normalized if r]
+        except Exception as e:
+            return self.log_error(e) or []
+
+    def get_symbol_details(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "")
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            response = self.session_unauth.get_contracts({})
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "", response, 9999)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_precision(self, symbol_details=None):
+        """Normalized precision dict keyed by the canonical (hyphen-stripped) symbol.
+
+        BingX swap ``quote/contracts`` returns ``pricePrecision`` /
+        ``quantityPrecision`` as integers directly, so they are used as-is;
+        the step sizes are derived from those precisions (``10**-precision``).
+        No contract-type filter — BingX does not expose one (matches Bitget /
+        Gate / MEXC / KuCoin).
+        """
+        if symbol_details is None:
+            symbol_details = self.get_symbol_details(999)
+        config = {}
+        if not self.is_success(symbol_details):
+            return config
+        contracts = symbol_details.get('data', []) or []
+        if isinstance(contracts, dict):
+            contracts = contracts.get('contracts', contracts.get('list', []))
+        for info in contracts:
+            if not isinstance(info, dict):
+                continue
+            raw_symbol = info.get('symbol') or info.get('contractName') or ''
+            if not raw_symbol:
+                continue
+            symbol = self.clean_symbol(raw_symbol)
+            price_precision = int(info.get('pricePrecision', 0) or 0)
+            qty_precision = int(info.get('quantityPrecision', 0) or 0)
+            config[symbol] = {
+                'pricePrecision': price_precision,
+                'qtyPrecision': qty_precision,
+                'minStepPrice': common.format_decimal_price(price_precision) if price_precision else 0,
+                'minStepQty': common.format_decimal_price(qty_precision) if qty_precision else 0,
+                'sizeMultiplier': common.format_decimal_price(qty_precision) if qty_precision else 0,
+                'tickSize': common.format_decimal_price(price_precision) if price_precision else 0,
+                'mintradeUSDT': float(info.get('minTradeAmount', 5) or 5),
+                'mintradingQty': float(info.get('minTradeNum', 1) or 1),
+                'minLever': int(info.get('minLeverage', 1) or 1),
+                'maxLever': int(info.get('maxLeverage', 100) or 100),
+                'maxtradingQty': None,
+            }
+        return config
+
+    # ── account & positions ────────────────────────────────────────────
+    def get_account_wallet(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.WALLET, self._cache_key(), self._user_key())
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            response = self.session_auth.get_balance({})
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.WALLET, self._cache_key(), self._user_key(), response, 9999)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def my_position(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(), self._user_key())
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            response = self.session_auth.get_positions({})
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.MY_POSITION, self._cache_key(), self._user_key(), response, 30)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    # ── orders ──────────────────────────────────────────────────────────
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None):
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            if clientOid is None:
+                prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
+                clientOid = (prefix + re.sub(r'[^0-9a-zA-Z]', '', symbol) + str(common.random_digits(10)))[:32]
+            params = {
+                'symbol': re_symbol,
+                'side': side.upper(),          # BUY / SELL
+                'type': orderType.upper(),     # LIMIT / MARKET
+                'quantity': common.float_to_str(size),
+                'newClientOrderId': clientOid,
+            }
+            if orderType.lower() == 'limit':
+                params['price'] = common.float_to_str(price)
+            if reduce:
+                params['reduceOnly'] = 'true'
+            if force == 'post_only':
+                params['postOnly'] = 'true'
+            response = self.session_auth.place_order(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            err = str(e).lower()
+            if "insufficient" in err or "balance" in err:
+                return self.skip_message
+            if "no position" in err or ("position" in err and "zero" in err):
+                return self.skip_message
+            return self.log_error(e)
+
+    def cancel_order(self, symbol, orderId=None, clientOid=None):
+        """Cancel a single order (thin wrapper over the batch endpoint)."""
+        try:
+            order_ids = [orderId] if orderId else []
+            client_oids = [clientOid] if clientOid else []
+            return self.cancel_orders(symbol, order_ids, client_oids)
+        except Exception as e:
+            return self.log_error(e)
+
+    def cancel_orders(self, symbol, orderId=[], clientOid=[]):
+        """Batch-cancel the given order ids. Raises if neither ids nor oids given."""
+        try:
+            if len(orderId) == 0 and len(clientOid) == 0:
+                raise Exception("Null Id and Oid")
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol}
+            if len(orderId) > 0:
+                params['orderIds'] = ','.join(str(i) for i in orderId)
+            else:
+                params['clientOrderIds'] = ','.join(str(i) for i in clientOid)
+            response = self.session_auth.batch_cancel_order(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def cancel_all_orders(self):
+        try:
+            result_cancel = self.session_auth.cancel_all_orders({})
+            if self.is_success(result_cancel):
+                return result_cancel
+            raise Exception(result_cancel)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_order(self, symbol, orderId=None, clientOid=None, delay=-1):
+        """Query a single order by id.
+
+        BingX swap exposes no dedicated single-order query, so the order is
+        located in the open-orders list first, then in order history. A
+        synthesized ``{'code':0,'data': order}`` envelope is returned so callers
+        can read ``['data']['status']`` / ``['data']['price']`` uniformly.
+        """
+        if delay > 0 and (orderId or clientOid):
+            cacheDict = self.redis_cache.get_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid))
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+
+            def matches(o):
+                if orderId and str(o.get('orderId')) == str(orderId):
+                    return True
+                if clientOid and str(o.get('clientOrderId') or o.get('newClientOrderId')) == str(clientOid):
+                    return True
+                return False
+
+            order = None
+            open_resp = self.session_auth.get_open_orders({'symbol': re_symbol, 'limit': 200})
+            if self.is_success(open_resp):
+                for o in self._order_list(open_resp):
+                    if matches(o):
+                        order = o
+                        break
+            if order is None:
+                hist_resp = self.session_auth.get_history_orders({'symbol': re_symbol, 'limit': 200})
+                if self.is_success(hist_resp):
+                    for o in self._order_list(hist_resp):
+                        if matches(o):
+                            order = o
+                            break
+            if order is None:
+                raise Exception(f"Order not found: {orderId or clientOid}")
+            response = {'code': 0, 'data': order}
+            if orderId or clientOid:
+                self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), response, 300)
+            return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_pending_orders(self, symbol, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol))
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': 200}
+            response = self.session_auth.get_open_orders(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 30)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_historical_position(self, symbol=None, startTime=None, endTime=None, limit=100, delay=-1):
+        cache_key = self._user_key(symbol or '')
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {'limit': limit}
+            if symbol:
+                params['symbol'] = self.reformat_symbol(symbol)
+            if startTime:
+                params['startTime'] = self._to_ms(startTime)
+            if endTime:
+                params['endTime'] = self._to_ms(endTime)
+            response = self.session_auth.get_position_history(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def set_leverage(self, symbol, leverage):
+        try:
+            params = {'symbol': self.reformat_symbol(symbol), 'leverage': str(leverage)}
+            response = self.session_auth.set_leverage(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    # ── position lifecycle ──────────────────────────────────────────────
+    def loop_cancel(self, symbol, orderid):
+        cancel_status = self.error_message
+        while cancel_status == self.error_message:
+            order = self.get_order(symbol, orderid)
+            if self.is_success(order):
+                if self._order_status_value(order['data']) in _CANCEL_STATUS.union(_FILLED_STATUS):
+                    break
+            cancel_status = self.cancel_orders(symbol, [orderid])
+            if self.is_success(cancel_status):
+                break
+            sleep(1)
+
+    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
+        skipNewOrder = False
+        if all_order == {}:
+            all_order = self.get_pending_orders(symbol=symbol)
+        if not self.is_success(all_order):
+            sleep(0.5)
+            return skipNewOrder
+        re_symbol = self.reformat_symbol(symbol)
+        if orders_id == [] or orders_id is None:
+            orders_id = []
+            for single_order in self._order_list(all_order):
+                order_symbol = single_order.get('symbol')
+                if order_symbol not in (symbol, re_symbol):
+                    continue
+                if str(single_order.get('side', '')).upper() != side.upper():
+                    continue
+                order_reduce = str(single_order.get('reduceOnly', '')).lower() == 'true'
+                if order_reduce != reduce:
+                    continue
+                if float(single_order.get('price', 0) or 0) == skip_price:
+                    continue
+                orders_id.append(single_order.get('orderId'))
+        if orders_id:
+            self.cancel_orders(symbol, orders_id)
+            sleep(0.5)
+
+    def loop_order_limit(self, symbol: str, qty: float, side: str, reduce: bool, price_precision: int, is_long: bool, temp_price=None):
+        placeOrder = self.error_message
+        currentPrice = 0
+        while placeOrder == self.error_message:
+            currentPrice = self.get_price(symbol, reduce if is_long else not reduce)
+            if currentPrice == 0:
+                sleep(0.5)
+                continue
+            currentPrice = common.compare_price(is_long, reduce, temp_price, currentPrice)
+            currentPrice = common.update_precision(float(currentPrice), price_precision)
+            placeOrder = self.place_order(symbol, qty, currentPrice, side, reduce)
+            sleep(1)
+        return placeOrder
+
+    def open_position_limit(self, symbol, qty, price_precision, ask_price, is_long):
+        side = "BUY" if is_long else "SELL"
+        reduce = False
+        placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, ask_price)
+        orderStatus = self.error_message
+        while True:
+            if placeOrder == self.skip_message or placeOrder == self.error_message:
+                break
+            if not self.is_success(placeOrder) or not placeOrder.get('data', {}).get('orderId'):
+                break
+            sleep(1)
+            orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
+            if self.is_success(orderStatus):
+                status = self._order_status_value(orderStatus['data'])
+                if status in _OPEN_STATUS.union(_FILLED_STATUS):
+                    break
+                elif status in _CANCEL_STATUS:
+                    placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
+        return orderStatus
+
+    def close_position_limit(self, symbol, qty, price_precision, ask_price, is_long):
+        side = "SELL" if is_long else "BUY"
+        reduce = True
+        placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, ask_price)
+        orderStatus = self.error_message
+        while True:
+            if placeOrder == self.skip_message or placeOrder == self.error_message:
+                break
+            if not self.is_success(placeOrder) or not placeOrder.get('data', {}).get('orderId'):
+                break
+            sleep(1)
+            orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
+            if self.is_success(orderStatus):
+                status = self._order_status_value(orderStatus['data'])
+                if status in _OPEN_STATUS.union(_FILLED_STATUS):
+                    break
+                elif status in _CANCEL_STATUS:
+                    placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
+        return orderStatus
+
+    def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
+        """BingX swap has no native amend endpoint — cancel the stale order and
+        let the caller's fill loop re-place at the refreshed price (Gate-style).
+        Returns a success envelope on cancel; ``skip_message`` if the order is
+        already gone."""
+        try:
+            order_ids = [orderId] if orderId else []
+            client_oids = [clientOid] if clientOid else []
+            if not order_ids and not client_oids:
+                raise Exception("Null Id and Oid")
+            cancel_result = self.cancel_orders(symbol, order_ids, client_oids)
+            if cancel_result == self.skip_message:
+                return self.skip_message
+            if self.is_success(cancel_result):
+                return {'code': 0, 'msg': 'order cancelled; re-place to amend'}
+            return self.error_message
+        except Exception as e:
+            return self.log_error(e)
+
+    def loop_order_fill(self, symbol: str, qty: float, side: str, reduce: bool, price_precision: int, is_long: bool, is_market=True):
+        placeOrder = self.error_message
+        currentPrice = 0
+        time_in_force = 'post_only'
+        is_ask = reduce if is_long else not reduce
+        orderType = 'limit'
+        if is_market:
+            is_ask = not is_ask
+            time_in_force = "gtc"
+            orderType = 'market'
+        while placeOrder == self.error_message:
+            currentPrice = self.get_price(symbol, is_ask)
+            if currentPrice == 0:
+                sleep(0.4)
+                continue
+            currentPrice = common.update_precision(float(currentPrice), price_precision)
+            placeOrder = self.place_order(symbol, qty, currentPrice, side, reduce, time_in_force, orderType)
+            if placeOrder == self.skip_message:
+                return placeOrder
+            if not self.is_success(placeOrder):
+                placeOrder = self.error_message
+            sleep(0.09)
+        return placeOrder
+
+    def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
+        side = "BUY" if is_long else "SELL"
+        reduce = False
+        placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+        orderStatus = self.error_message
+        is_ask = reduce if is_long else not reduce
+        is_ask = not is_ask if is_market else is_ask
+        while True:
+            sleep(0.09)
+            if placeOrder == self.skip_message:
+                return self.skip_message
+            if placeOrder == self.error_message or not self.is_success(placeOrder) or not placeOrder.get('data', {}).get('orderId'):
+                return self.error_message
+            orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
+            if self.is_success(orderStatus):
+                status = self._order_status_value(orderStatus['data'])
+                if status in _FILLED_STATUS:
+                    return orderStatus
+                elif status in _CANCEL_STATUS:
+                    placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+                    continue
+                tempPrice = self.get_price(symbol, is_ask)
+                if tempPrice == 0:
+                    sleep(0.05)
+                    continue
+                if float(tempPrice) != float(orderStatus['data'].get('price', 0) or 0):
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder['data']['orderId'], None)
+                    if replaceOrder == self.skip_message:
+                        return orderStatus
+
+    def close_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
+        side = "SELL" if is_long else "BUY"
+        reduce = True
+        placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+        orderStatus = self.error_message
+        is_ask = reduce if is_long else not reduce
+        is_ask = not is_ask if is_market else is_ask
+        while True:
+            sleep(0.05)
+            if placeOrder == self.skip_message:
+                break
+            if placeOrder == self.error_message or not self.is_success(placeOrder) or not placeOrder.get('data', {}).get('orderId'):
+                break
+            orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
+            if self.is_success(orderStatus):
+                status = self._order_status_value(orderStatus['data'])
+                if status in _FILLED_STATUS:
+                    break
+                elif status in _CANCEL_STATUS:
+                    placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+                    continue
+                tempPrice = self.get_price(symbol, is_ask)
+                if tempPrice == 0:
+                    sleep(0.4)
+                    continue
+                if float(tempPrice) != float(orderStatus['data'].get('price', 0) or 0):
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder['data']['orderId'], None)
+                    if replaceOrder == self.skip_message:
+                        return orderStatus
+        return orderStatus
+
+
+if __name__ == "__main__":
+    import env

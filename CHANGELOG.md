@@ -1,0 +1,131 @@
+# Changelog
+
+All notable changes to **nexrade** are documented in this file.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.5] — 2026-07-05
+
+### Added
+
+- **`testnet` config parameter across all 50 SDKs** (18 future + 32 spot) — single `testnet=True` config flag routes both `session_auth` and `session_unauth` to the exchange's testnet endpoint. Exchanges without a real testnet accept the flag as a no-op for config consistency.
+  - Spot + Futures aggregator both support it: `nexrade.Spot({"testnet": True})` / `nexrade.Futures({"testnet": True})`
+  - 8 exchanges have real testnets (Binance, Bybit, Coinbase, Gate, KuCoin, Phemex, Kraken, Hyperliquid); remaining 42 use the same URL.
+- **Hyperliquid futures SDK** (`nexrade.Hyperliquid` / `nexrade.hyperliquid`) — decentralized perpetuals, EIP-712 signing with Ethereum wallet, numeric asset IDs, 231 perpetual contracts, public recent-trades via `{"type": "recentTrades", "coin": <symbol>}`.
+- **Aster futures SDK** (`nexrade.Aster` / `nexrade.aster`) — decentralized perpetuals, EIP-712 signing with 3-part auth (user address + signer address + private key), microsecond-precision monotonic nonces, thread-safe nonce generation, 518 contracts.
+- **`eth_account>=0.13.0`** as a required dependency in `pyproject.toml` (needed by Hyperliquid and Aster for signing).
+
+### Changed
+
+- **`docs/configuration.md`** — "Where's the testnet config?" section rewritten. New `testnet=True` config pattern documented with exchange support matrix; legacy URL-override approach kept for edge cases.
+- **`README.md`** — `Supported exchanges` table updated. Hyperliquid and Aster added as `Futures In Progress`.
+
+### Security
+
+- **Hyperliquid kline fixed** — SDK now defaults to `start = now - limit × tf_ms, end = now` when no `startTime`/`endTime` is passed. Previously the API rejected the request with 422 "Failed to deserialize" because Hyperliquid requires `startTime`/`endTime` as integers (sentinel value `0` is treated as open-ended).
+- **`pyureq.Session()` for authenticated requests** — Hyperliquid and Aster API clients now mirror the Gate.io pattern: `self.scraping` is the configurable session for public endpoints; `self.session` (a `pyureq.Session`) is the dedicated session for authenticated endpoints. Keeps TLS fingerprint / connection-pool behaviour consistent across the SDK.
+- **Lazy `eth_account` imports** in Hyperliquid and Aster — `from eth_account import …` moved inside `__init__` and the `_sign_*` methods. The modules import cleanly even on systems that don't have `eth_account` installed (it's still a required install, but the import doesn't fail at module load).
+
+### Fixed
+
+- **Hyperliquid `get_trades`** — original code requested `type: "trades"` which the API rejects with 422. Fix uses the undocumented-but-real `type: "recentTrades"` request type, which returns up to ~10 recent trades per call with full fields (`coin`, `side`, `px`, `sz`, `time`, `hash`, `tid`, `users`).
+- **Spot testnet forwarding in `bingx.py`, `bithumb.py`, `coinbase.py`** — these SDK wrappers were already passing `testnet=self.testnet` to their API clients but never defined `self.testnet` itself, causing `NameError` whenever anyone instantiated them. Added `self.testnet = config.get('testnet', False)` to each.
+- **Missing testnet on legacy + niche clients** — `bitget/v1/future.py`, `whitebit/v4/spot.py`, and `xt/v4/spot.py` brought up to par with the rest.
+
+## [0.1.3] — 2026-07-04
+
+### Fixed (Coinbase spot SDK)
+
+- **`get_price` / `get_bid_ask` duplicated order-book fetch** — `get_price` now delegates to `get_bid_ask` with a stale-cache fallback.
+
+## [0.1.2] — 2026-07-03
+
+### Security (0.1.2 release — cache-key hardening)
+
+- **ORDER_DETAIL cache-key collision across accounts** — 12 future SDKs (`binance`, `bitget`, `bitmart`, `bybit`, `coinex`, `cryptocom`, `htx`, `kucoin`, `mexc`, `okx`, `phemex`, `whitebit`) cached order lookups using `self._cache_key(), orderId or clientOid` as the suffix, so two users querying the same order ID shared the cache entry — leaking order details (price, qty, status) across accounts. Wrapped each call with `self._user_key(...)` to scope by API-key fingerprint. `bingx` and `gate` were already correct.
+- **ORDER_DETAIL cache writes were never persisted** — same 12 SDKs read from `ORDER_DETAIL` cache but never wrote back, so `delay` caching was effectively a no-op for `get_order` (every call hit the API). Added `save_data(...)` (TTL 300, same account-scoped key) inside the `is_success` branch in each SDK. `coinex` correctly gets two writes — one per branch (`orderId` and `clientOid` paths).
+- **`_user_key` hash widened from 48 to 64 bits** ([nexrade/sdk/base.py:61](/nexrade/sdk/base.py)). `SHA256(api_key)[:12]` (hex) gave a 48-bit tag where a birthday attack reaches ~50% collision odds near 16M API keys — sufficient to mount a cache-poisoning attack against a shared Redis. Widened to `[:16]` (16 hex chars, 64 bits). Tests in [tests/test_cache_isolation.py](/tests/test_cache_isolation.py) and [tests/test_cache_isolation_integration.py](/tests/test_cache_isolation_integration.py) updated to match.
+
+### Added
+
+- **VWMA (Volume Weighted Moving Average)** — rolling volume-weighted price average that gives more weight to high-volume periods. Unlike VWAP which resets per session, VWMA is a continuous rolling window (like SMA/EMA but volume-weighted). Useful for identifying institutional accumulation/distribution zones.
+- **EMV (Ease of Movement)** — relates price change to volume, showing how easily price moves up or down. High positive values indicate price rising easily (low volume needed), negative values indicate selling pressure. Includes 14-period SMA smoothing and signal interpretation (bullish/bearish/neutral with strength classification).
+
+### Security
+
+- **M3 fix — `RedisCache.get_dict` silent read failures** ([nexrade/utils/redis_cache.py:502](/nexrade/utils/redis_cache.py)): the read path used to call `json.loads(v)` on raw `bytes` returned by redis-py, returning `{bytes: dict}` instead of `{str: dict}`. Three silent failure modes were masked: `result.get('STR_KEY')` returned `None`, the symbol filter compared `b'SYM' == 'SYM'` (always False), and `in` for str keys returned False. Fix decodes both keys and values to str before `json.loads`. **Breaking** for any caller that was relying on bytes keys (none in the test suite).
+
+- **`_safe_dumps` now coerces `Decimal` and `datetime`** in addition to overflowing integers. orjson natively rejects both types; the fallback path previously only handled int64 overflow. Decimal→float (precision preserved for small values), datetime→ISO-8601 string. Custom unsupported types still raise TypeError (no silent corruption).
+
+### Changed
+
+- **Test default flipped** ([tests/conftest.py](/tests/conftest.py), [pyproject.toml:53-62](/pyproject.toml)). Integration tests now run **by default** against live exchanges; pass `--skip-integration` for offline-only runs. A fresh `pytest` is now the strongest possible smoke test for the multi-exchange SDK.
+
+### Fixed
+
+- Typo `cance_orders` → `cancel_orders` in `MexcFutureSdk`, `KuCoinFutureSdk`, `PhemexFutureSdk`, and `GateDeliverySdk`. All call sites + error-message strings updated.
+- Typo `muilt_place_order` → `multi_place_order` and `get_all_order` → `get_all_orders` in legacy `nexrade/api/mexc/v2/spot.py` (call site in `test.py` updated).
+- StochasticRSI O(n²) inner scan replaced with O(1) `ts_to_idx` dict lookup ([nexrade/indicators/stochastic_rsi.py:167-174](/nexrade/indicators/stochastic_rsi.py)).
+- Removed unused `lru_cache` import from [nexrade/utils/config_reader.py:6](/nexrade/utils/config_reader.py).
+- `nexrade.utils.req.client` renamed to `nexrade.utils.req.http` (cleaner factory name). `client` kept as an alias for backward compatibility. Both `http` and `Client` exposed on `nexrade.*` top level.
+- Indicator count corrected across README, CHANGELOG, docs/indicators.md: was 52 in some places, 49 in others. Real count is **57** (BollingerBandsDerived, ConnorsRSI, and ZScore were missing from earlier docs; VWMA and EMV added in this release).
+
+## [0.1.1] — 2026-06-27
+
+### Security
+
+- **Defense-in-depth redaction** added in `Base.log_error` ([nexrade/sdk/base.py:79-108](/nexrade/sdk/base.py)): `Base.redact_sensitive(obj)` recursively replaces values of any key matching `secret|signature|api_key|access_key|token|passphrase|password` (case-insensitive) with `'***'`. Applied inside `Base.log_error` *before* `params` reach `handle_error`. The default `is_show_error=True` still prints a message, but the redacted `params` are now safe to display.
+- **`is_show_error` default remains `True`** — the CHANGELOG originally claimed this was flipped to `False`, but the codebase still defaults to `True`. The redaction above is the mitigation; noisy-by-default logs are still gated by passing `is_show_error=False` explicitly. (No behaviour change in this release.)
+- **Cache-key API-key leak** — every `print(f"...: {e}")` call in `nexrade/utils/redis_cache.py` previously emitted the full Redis key on failure, and SDKs build keys like `f"{token}-{self.api_key}"`. The `_user_key` sha256-fingerprint helper addresses this for cache keys built via the SDK path; redis-py error logging is unchanged.
+
+### Changed
+
+- **`Spot` / `Futures` aggregators now hoist a single `ThreadPoolExecutor`** ([nexrade/sdk/spot/nexrade.py](/nexrade/sdk/spot/nexrade.py), [nexrade/sdk/future/nexrade.py](/nexrade/sdk/future/nexrade.py)). Previously every call to `all_prices`, `best_ask`, `best_bid`, `all_balances`, `total_usdt`, `all_positions` allocated and tore down a thread pool (60+ creations per minute for a hot bot). The new executor is created once in `__init__`, sized from the new `max_workers` config knob (default `min(32, (os.cpu_count() or 4) * 4)`), shut down via `atexit`, and explicitly closeable via `Spot.close()` / `Futures.close()`.
+
+### Documentation
+
+- **README split into four navigable docs.** The single 756-line `README.md` has been broken up by surface area:
+  - `README.md` (239 lines) — pitch, feature comparison, requirements, install, verify-it-works, single-exchange + multi-exchange spot + multi-exchange futures quick start, architecture diagram, and the full 24-exchange × 3-market-type supported-exchanges matrix.
+  - `docs/spot.md` — spot trading surface: single exchange + `Spot` aggregator, symbol format, per-method reference tables (market data / account / orders / utilities / extended), data providers (CoinGecko, CoinMarketCap), WebSocket recipe, spot examples (DCA, arbitrage, grid).
+  - `docs/future.md` — futures trading surface: single future exchange + `Futures` aggregator, position lifecycle helpers (`set_leverage`, `open_position_limit/fill`, `close_position_limit/fill`, `loop_order_limit/fill`, `cancel_side_orders`), `all_positions` cross-exchange helper, delivery SDK note, futures example (arbitrage).
+  - `docs/indicators.md` — 57-indicator TA library reference: import pattern, uniform `calculate` / `calculate_single` API, kline/orderbook/trade input examples, full class list across all three input families.
+  - `docs/configuration.md` — shared cross-cutting concerns: `BOT_ACCOUNT` env loading, `nexrade_req` rate-limit bypass, error handling (`handle_error` callback), Redis caching (TTLs, `delays`, `delay=0`), development & tests, shared troubleshooting (Redis silent-disable, testnet URL override, rate limits, error silencing).
+- **Supported-exchanges matrix moved into `README.md`** (where it was originally) as the single source of truth. `docs/spot.md` and `docs/future.md` now reference it via cross-doc anchor instead of duplicating it.
+- **Removed `docs/NEW_INDICATORS.md`** — a 424-line legacy indicator draft superseded by `docs/indicators.md`.
+
+### Housekeeping
+
+- Build-time-only documentation (release checklists, contributor notes) moved under `docs/internal/` and excluded from the sdist.
+- `.gitignore` expanded to exclude build artifacts (`build/`, `dist/`, `*.egg-info/`) and local tooling state.
+- `MANIFEST.in` now ships only `README.md` and `LICENSE` at the package root; all other root-level `.md` files are excluded.
+- `pyproject.toml` adds `[tool.pytest.ini_options]` markers config (`integration`) and `testpaths = ["tests"]`.
+- `tests/conftest.py` added — integration tests are skipped by default and only run when `--run-integration` is passed to `pytest`.
+
+  **Note**: in v0.1.1 the default was flipped — integration tests now **run by default** (verifying live connectivity is the library's core value), and offline-only runs opt out with `--skip-integration`. The `--run-integration` flag was removed.
+
+## [0.1.0] — 2026-06-21
+
+### Added
+- Initial public release.
+- Spot aggregator covering 27 exchanges (Binance, Bybit, MEXC, Gate, KuCoin, OKX, Bitget, HTX, Kraken, BingX, Bitrue, Poloniex, Coinbase, Crypto.com, WhiteBIT, AscendEX, Phemex, Bithumb, Upbit, Backpack, Bitfinex, XT, Bitunix, LBank, Pionex, Toobit, CoinEx).
+- Futures aggregator covering 14 exchanges (Binance, Bybit, Gate, MEXC, OKX, Bitget, HTX, KuCoin, Kraken, Bitmart, CoinEx, Crypto.com, Phemex, WhiteBIT) — beta.
+- Data providers: CoinGecko, CoinMarketCap.
+- 49 technical indicators (EMA, RSI, MACD, BB, ATR, ADX, Ichimoku, VWAP, …).
+- Redis-backed caching with orjson serialization (with `_safe_dumps` fallback for `>2**63` integers from HTX-class exchanges).
+- Lazy-loaded exchange registry via `__getattr__`.
+- Configurable error handling via `handle_error` callback.
+
+## [0.0.1] — 2025-06-06
+
+### Added
+- **First versioned release of `nexrade`, extracted from the in-house trading tool.** Internal trading scripts were cloned out and refactored into a reusable, installable Python library — the same code that powers the in-house bots is now usable from any third-party project via `pip install nexrade`.
+- **Multi-exchange spot architecture.** Per-exchange SDKs in `sdk/spot/` (one file per exchange) implementing a common, normalized interface. New exchanges can be added by dropping a single file into the directory.
+- **`Spot` aggregator for one-config-multi-exchange trading.** Loads multiple exchanges from a single dict, resolves credentials automatically from the `BOT_ACCOUNT` env var (with `account_map` for per-exchange overrides and a configurable prefix), and exposes cross-exchange helpers (`all_prices`, `best_ask`, `best_bid`, `all_balances`, `total_usdt`) that fan out in parallel via a shared thread pool.
+- **Unified `BTCUSDT` symbol format.** Each SDK has an internal `reformat_symbol()` so callers always pass `BTCUSDT` regardless of the exchange's native convention (`BTC_USDT`, `BTC-USDT`, `btcusdt`, `XBTUSDT`, …). Auto-conversion supports `USDT`, `USDC`, `BTC`, `ETH`, `USD`, `TRY` quote assets.
+- **Initial technical-indicator library.** Plain Python list/dict inputs (no pandas required), uniform `calculate()` / `calculate_single()` API, never raises on bad input. Initial kline-based set covers the common ground: moving averages (EMA, SMA, WMA, Hull), momentum oscillators (RSI, Stochastic, MACD, CCI, WilliamsR, ADX), volatility bands (BollingerBands, KeltnerChannels, DonchianChannels, ATR), volume (OBV, VWAP, AccumulationDistribution, ChaikinMoneyFlow), and trend (IchimokuCloud, Supertrend, ParabolicSAR, Aroon, VortexIndicator).
+- **Redis-backed caching.** Orderbooks, tickers, balances, open orders, and klines are cached with per-method TTLs. Keys are namespaced per-exchange and per-account (`{type}:{exchange-market}:{rest}`), so multiple bots share one Redis without collision. Cache is optional — nexrade silently falls back to live calls if Redis is unreachable.
+- **`nexrade_req` rate-limit bypass for public endpoints.** All public HTTP calls route through `nexrade_req.Client` (when passed via the `scraping` config key), so high-frequency bots don't get throttled or banned by exchange public endpoints.
+- **`handle_error` callback for centralized, safe error recovery.** Every SDK method returns a safe sentinel value (`0`, `(0, 0)`, `{"msg": "skip"}`, …) on failure instead of raising. The callback is overridable per-instance and accepts the failing method name, exception, and call params. Default handler also logs the error (with `is_show_error` toggle) and applies a randomized backoff sleep (`error_waiting`) to avoid hot-looping on transient failures.
+- **Data providers as first-class citizens.** `nexrade.Coingecko` and `nexrade.CoinMarketCap` ship alongside the exchange SDKs and are also accessible via `spot.coingecko` / `spot.coinmarketcap` — useful for cross-checking prices or aggregating market data without touching trading endpoints.
+- **Lazy exchange registry via `__getattr__`.** `nexrade.Binance`, `nexrade.binance`, and the factory `nexrade.exchange("binance", …)` all work without paying import cost for every exchange's API module. Once resolved, the class is cached in `globals()`.
+- **MIT license** — open-sourced under the same terms used for the rest of the public `nexrade` project.

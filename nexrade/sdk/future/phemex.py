@@ -1,0 +1,851 @@
+import os
+import sys
+
+import requests
+from pathlib import Path
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+root_dir = Path(__file__).resolve().parents[3]  # Project root
+if str(root_dir) not in sys.path:
+    sys.path.insert(0, str(root_dir))
+from time import sleep
+from typing import Any, Dict
+from datetime import datetime, timedelta
+from nexrade.sdk.base import Base
+import re
+import random
+from nexrade.api.phemex import PhemexFutureApi
+from nexrade.utils import common
+from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
+
+EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
+
+_TIMEFRAME_MAP = {
+    '1m': 60, '5m': 300, '15m': 900, '30m': 1800,
+    '1h': 3600, '4h': 14400, '1d': 86400,
+    '1w': 604800, '1M': 2592000
+}
+
+class PhemexFutureSdk(Base):
+    def __init__(self, config: Dict[str, Any]):
+        super().__init__()
+        self.api_key = config.get('api_key')
+        self.secret = config.get('secret')
+        self.debug = config.get('debug', False)
+        self.delay = config.get('delay', 5)
+        self.timeout = config.get('timeout', 10)
+        self.logger = config.get('logger')
+        self.proxies = config.get('proxies', {})
+        self.scraping = config.get('scraping', requests)
+        self.is_show_error= config.get('is_show_error',True)
+        self.redis_index=  config.get('redis_index', 0)
+        self.save_header = config.get('save_header',False)
+        self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.handle_error = config.get('handle_error', None) or self._default_handle_error
+        self.create_symbol_details = config.get('create_symbol_details', False)
+        self.testnet = config.get('testnet', False)
+        self._delays = {
+            'get_bid_ask': 1,
+            'get_orderbook': 1,
+            'get_price': 1,
+            'get_market_trades': 10,
+            'get_my_trades': 10,
+            'get_symbol_details': 10,
+            'get_tickers': 10,
+            'get_precision': 10000,
+            'get_account_wallet': 100,
+            'get_balance': 100,
+            'get_all_orders': 100,
+            'get_open_orders': 10,
+            'get_order': 30,
+            'get_history_orders': 100,
+            'get_currencies': 1000
+        }
+        self.delays = config.get('delays', None) or self._delays
+        self.market_type = 'FUTURE'
+        self.exchange = EXCHANGE
+        self.redis_cache = resolve_cache(config)
+        self.qtyPrecisions = {}
+
+        # Phemex uses different price scales for different symbols
+        # BTCUSD, ETHUSD etc use Ep (price scale 10^-4)
+        # Linear contracts use Rp (price scale 10^-8)
+        self.price_scale = {}
+        self.qty_scale = {}
+
+        self.session_unauth = PhemexFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
+        self.session_auth = PhemexFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
+        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        self.is_hedge_mode = True
+
+    def is_success(self, json):
+        if isinstance(json, dict):
+            if 'code' in json:
+                if json['code'] == 0:
+                    return True
+            if 'error' in json:
+                if json['error'] is None:
+                    return True
+            if 'data' in json:
+                return True
+        return False
+
+    def log(self, message=""):
+        """Short function for logging or printing messages."""
+        if self.logger:
+            self.logger.info(message)
+        else:
+            print(f"{message}")
+
+    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+        if self.is_show_error:
+            mess = f"*ERROR* {func} | {error}"
+            if html_error := self.extract_html_error(error):
+                mess += f" | html_error={html_error}"
+            if params:
+                mess += f" | params={params}"
+            self.log(mess)
+        elif func == 'place_order':
+            err = str(error).lower()
+            if "insufficient" in err or "balance" in err:
+                return self.skip_message
+            if "no position" in err or "position is available" in err:
+                return self.skip_message
+            if "minimum" in err:
+                return self.skip_message
+            if "leverage" in err:
+                return self.skip_message
+        if self.debug == False:
+            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+        return self.error_message
+
+    def convert_to_scaled_price(self, price, symbol):
+        """Convert price to scaled integer for Phemex API"""
+        if symbol not in self.price_scale:
+            return str(price)
+        scale = self.price_scale[symbol]
+        return str(int(float(price) * (10 ** scale)))
+
+    def convert_from_scaled_price(self, price_scaled, symbol):
+        """Convert scaled price from Phemex API to float"""
+        if symbol not in self.price_scale:
+            return float(price_scaled)
+        scale = self.price_scale[symbol]
+        return float(price_scaled) / (10 ** scale)
+
+    def convert_to_scaled_qty(self, qty, symbol):
+        """Convert quantity to scaled integer for Phemex API"""
+        if symbol not in self.qty_scale:
+            return str(qty)
+        scale = self.qty_scale[symbol]
+        return str(int(float(qty) * (10 ** scale)))
+
+    def convert_from_scaled_qty(self, qty_scaled, symbol):
+        """Convert scaled quantity from Phemex API to float"""
+        if symbol not in self.qty_scale:
+            return float(qty_scaled)
+        scale = self.qty_scale[symbol]
+        return float(qty_scaled) / (10 ** scale)
+
+    def my_position(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {'currency': 'USDT'}
+            response = self.session_auth.get_positions(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''), response, 30)
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_orderbook(self, symbol, limit=150, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_orderbook_normalize(self, symbol, limit=20):
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+
+            if not self.is_success(response):
+                return self.error_message
+
+            # Extract from nested structure
+            book = None
+            if 'result' in response:
+                if 'book' in response['result']:
+                    book = response['result']['book']
+                elif 'orderbook_p' in response['result']:
+                    book = response['result']['orderbook_p']
+
+            if not book:
+                return self.error_message
+
+            raw_bids = book.get('bids', [])
+            raw_asks = book.get('asks', [])
+
+            # Get price scale for this symbol
+            scale = self.price_scale.get(symbol, 8)
+            price_div = 10 ** scale
+
+            # Convert scaled prices to float
+            bids = sorted([[float(e[0]) / price_div, float(e[1])] for e in raw_bids], key=lambda x: x[0], reverse=True)
+            asks = sorted([[float(e[0]) / price_div, float(e[1])] for e in raw_asks], key=lambda x: x[0])
+
+            return {"bids": bids[:limit], "asks": asks[:limit]}
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate(self, symbol):
+        try:
+            params = {"symbol": symbol}
+            response = self.session_unauth.get_funding_rate(params)
+            if self.is_success(response):
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_market_trades(self, symbol, limit=100, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {"symbol": symbol}
+            response = self.session_unauth.get_market_trades(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol, response, 60)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_market_trades_normalize(self, symbol, limit=500):
+        """
+        Normalize market trades data to unified format.
+        Phemex Futures' public endpoint returns
+        `{'error': null, 'result': {'trades_p': [[ts_ns, side, priceEp, sizeRq], ...]}}`.
+        Each trade is a positional 4-tuple: [timestamp_ns, side, price_scaled, size_scaled].
+        Price and size are scaled by 1e8; taker side in [Buy, Sell] (case-sensitive).
+
+        Returns:
+            List of dicts: [{'price': float, 'quantity': float,
+                           'timestamp': int, 'is_buyer_maker': bool}, ...]
+        """
+        try:
+            response = self.get_market_trades(symbol, limit)
+            if not self.is_success(response):
+                return []
+            # Public Phemex envelope: result.trades_p is the list of positional tuples.
+            trades = self.unwrap_trades_response(
+                response, candidate_paths=[('result', 'trades_p'), ('result', 'trades')]
+            )
+            if not isinstance(trades, list):
+                return []
+
+            normalized = []
+            for trade in trades:
+                try:
+                    # Positional array: [timestamp_ns, side, price_scaled, size_scaled]
+                    if isinstance(trade, (list, tuple)) and len(trade) >= 4:
+                        ts_ns = int(trade[0])
+                        side = trade[1]
+                        # On the public `/md/v2/trade` endpoint, price and size
+                        # are passed as plain decimal numbers (no 1e8 scaling).
+                        # Use the dict fallback path to handle both shapes.
+                        try:
+                            price = float(trade[2])
+                            quantity = float(trade[3])
+                        except (TypeError, ValueError):
+                            price = float(trade[2]) / 1e8
+                            quantity = float(trade[3]) / 1e8
+                        timestamp = ts_ns // 1_000_000 if ts_ns > 10**12 else ts_ns
+                    else:
+                        # Fallback to dict form (older or alternate endpoint)
+                        ts_ns = int(trade.get('transTime', trade.get('time',
+                                      trade.get('timestamp', 0))))
+                        price = float(trade.get('price', 0)) / 1e8
+                        quantity = float(trade.get('size', trade.get('qty', 0))) / 1e8
+                        side = trade.get('side', 'Buy')
+                        timestamp = ts_ns // 1_000_000 if ts_ns > 10**12 else ts_ns
+
+                    is_buyer_maker = (str(side).lower() == 'sell')
+
+                    normalized.append({
+                        'price': price,
+                        'quantity': quantity,
+                        'timestamp': timestamp,
+                        'is_buyer_maker': is_buyer_maker
+                    })
+                except (KeyError, ValueError, TypeError):
+                    continue
+
+            return normalized
+
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_price(self, symbol, is_ask=True, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0
+                if float(cacheDict['value']['bid']) > float(cacheDict['value']['ask']):
+                    return 0
+                return float(cacheDict['value']['ask']) if is_ask else float(cacheDict['value']['bid'])
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                book = None
+                if 'result' in response:
+                    if 'orderbook_p' in response['result']:
+                        book = response['result']['orderbook_p']
+                    elif 'book' in response['result']:
+                        book = response['result']['book']
+                if book:
+                    if not book.get('asks') or not book.get('bids'):
+                        return 0
+                    bid = float(book['bids'][0][0])
+                    ask = float(book['asks'][0][0])
+                    if bid > ask:
+                        return 0
+                    self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                    if is_ask:
+                        return ask
+                    else:
+                        return bid
+        except Exception as e:
+            return self.log_error(e)
+
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None, is_hedge=False):
+        try:
+            time_in_force_map = {
+                'post_only': 'PostOnly',
+                'gtc': 'GoodTillCancel',
+                'ioc': 'ImmediateOrCancel',
+                'fok': 'FillOrKill'
+            }
+            time_in_force = time_in_force_map.get(force, 'GoodTillCancel')
+            ord_type = 'Market' if orderType == 'market' else 'Limit'
+            prefix = 'MARKET' if orderType == 'market' else 'LIMIT'
+            if clientOid is None:
+                clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
+            params = {
+                "symbol": symbol,
+                "side": side.capitalize(),
+                "orderQtyRq": str(size),
+                "ordType": ord_type,
+                "reduceOnly": reduce,
+                "timeInForce": time_in_force,
+                "clOrdID": clientOid,
+            }
+            if ord_type == 'Limit':
+                params['priceRp'] = str(price)
+            if is_hedge and self.is_hedge_mode:
+                if reduce:
+                    pos_side = 'Short' if side.lower() == 'buy' else 'Long'
+                else:
+                    pos_side = 'Long' if side.lower() == 'buy' else 'Short'
+                params['posSide'] = pos_side
+            else:
+                params['posSide'] = 'Merged'
+            response = self.session_auth.place_order(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_order(self, symbol, orderId=None, clientOid=None, delay=-1):
+        if delay > 0:
+            if orderId is not None or clientOid is not None:
+                cacheDict = self.redis_cache.get_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid))
+                if self._is_cache_valid(cacheDict, delay):
+                    return cacheDict['value']
+        try:
+            params = {"symbol": symbol}
+            if orderId is not None:
+                params['orderID'] = str(orderId)
+            elif clientOid is not None:
+                params['clOrdID'] = str(clientOid)
+            else:
+                raise Exception("Null Id and Oid")
+            response = self.session_auth.get_order(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), response, 300)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_pending_orders(self, symbol, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {"symbol": symbol}
+            response = self.session_auth.get_open_orders(params)
+            if self.is_success(response):
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def cancel_orders(self, symbol, orderId=[], clientOid=[]):
+        try:
+            if len(orderId) == 0 and len(clientOid) == 0:
+                raise Exception("Null Id and Oid")
+            if len(orderId) > 0:
+                order_ids = ','.join(str(oid) for oid in orderId)
+                params = {'symbol': symbol, 'orderID': order_ids, 'posSide': 'Merged'}
+                result = self.session_auth.bulk_cancel_orders(params)
+                if self.is_success(result):
+                    return result
+            elif len(clientOid) > 0:
+                cl_order_ids = ','.join(str(coid) for coid in clientOid)
+                params = {'symbol': symbol, 'clOrdID': cl_order_ids, 'posSide': 'Merged'}
+                result = self.session_auth.bulk_cancel_orders(params)
+                if self.is_success(result):
+                    return result
+            return self.error_message
+        except Exception as e:
+            return self.log_error(e)
+
+    def set_leverage(self, symbol, leverage):
+        try:
+            params = {"symbol": symbol, "leverageRr": str(leverage)}
+            response = self.session_auth.change_position_leverage(params)
+            if self.is_success(response):
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_symbol_details(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "")
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            response = self.session_auth.get_products()
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "", response, 9999)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_tickers(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "")
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            response = self.session_unauth.get_ticker_24hr_all()
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "", response, 9999)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_ticker_normalize(self, delay=-1):
+        """
+        Return all 24h tickers in the unified nexrade ticker schema.
+
+        Phemex "/md/v3/ticker/24hr/all" returns {"error": null, "id": 0,
+        "result": [...]} - the array sits at result, not under data.
+        Legacy /public/products wraps the list under data.perpProductsV2
+        (or data.products).
+
+        Note: Phemex scales prices and quantities by per-symbol priceScale /
+        qtyScale. We keep the raw scaled values in the output. Callers can
+        scale them by 10 ** (-price_scale[symbol]) when they need
+        human-readable numbers.
+
+        Field-name suffixes follow Phemex's Rp/Rv/Rq/Rr convention (price /
+        volume / quote-volume / rate).
+
+        Returns:
+            list[dict]: one dict per symbol, in the format described by
+                nexrade.utils.normalize._UNIFIED_TICKER_KEYS.
+                Empty list on error.
+        """
+        try:
+            raw = self.get_tickers(delay)
+            records = self.unwrap_tickers_response(
+                raw, candidate_paths=[("result",), ("data",)]
+            )
+            if not records and isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+                records = (
+                    raw["data"].get("perpProductsV2")
+                    or raw["data"].get("products")
+                    or []
+                )
+            normalized = [
+                self.normalize_ticker_record(
+                    r,
+                    last_keys=("lastPrice", "lastRp", "last", "price"),
+                    bid_keys=("bidPrice", "bidRp", "bestBidPrice", "bid"),
+                    ask_keys=("askPrice", "askRp", "bestAskPrice", "ask"),
+                    open_keys=("openPrice", "openRp", "open"),
+                    high_keys=("highPrice", "highRp", "high"),
+                    low_keys=("lowPrice", "lowRp", "low"),
+                    vol_keys=("volume", "turnoverRv", "v"),
+                    quote_vol_keys=("quoteVolume", "volumeRq", "amount", "qv"),
+                    ts_keys=("timestamp", "ts", "t"),
+                )
+                for r in records
+            ]
+            return [r for r in normalized if r]
+        except Exception as e:
+            return self.log_error(e) or []
+
+    def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
+        try:
+            timeframe_map = {
+                '1m': 60, '5m': 300, '15m': 900, '30m': 1800,
+                '1h': 3600, '4h': 14400, '1d': 86400,
+                '1w': 604800, '1M': 2592000
+            }
+            resolution = timeframe_map.get(timeframe, 60)
+            params = {"symbol": symbol, "resolution": resolution, "limit": limit}
+            response = self.session_unauth.get_kline(params)
+            if self.is_success(response):
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_kline_normalize(self, symbol, timeframe='1m', start_time=None, end_time=None, limit=200):
+        try:
+            if timeframe not in _TIMEFRAME_MAP:
+                return self.error_message
+            start_ms = self._to_ms(start_time)
+            end_ms = self._to_ms(end_time)
+            response = self.get_klines(symbol, timeframe, start_ms, end_ms, limit)
+            if not self.is_success(response):
+                return self.error_message
+            data = response.get('data', {}) or {}
+            rows = data.get('rows', []) if isinstance(data, dict) else []
+            scale = self.price_scale.get(symbol, 8) if hasattr(self, 'price_scale') else 8
+            try:
+                price_div = 10 ** int(scale)
+            except Exception:
+                price_div = 1
+            normalized = []
+            for c in rows:
+                if not c or len(c) < 7:
+                    continue
+                ts = int(c[0])
+                if ts < 10**12:
+                    ts *= 1000
+                normalized.append([
+                    ts,
+                    float(c[3]) / price_div if price_div else float(c[3]),
+                    float(c[4]) / price_div if price_div else float(c[4]),
+                    float(c[5]) / price_div if price_div else float(c[5]),
+                    float(c[6]) / price_div if price_div else float(c[6]),
+                    float(c[7]) if len(c) > 7 else 0.0,
+                    float(c[8]) if len(c) > 8 else 0.0,
+                    0,
+                ])
+            return sorted(normalized, key=lambda x: x[0])
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_precision(self, symbol_details=None):
+        if symbol_details is None:
+            symbol_details = self.get_symbol_details(999)
+        config = {}
+        if self.is_success(symbol_details) and 'data' in symbol_details:
+            products = symbol_details['data'].get('products', [])
+            if not products and 'perpProductsV2' in symbol_details['data']:
+                products = symbol_details['data']['perpProductsV2']
+            for info in products:
+                if info.get('type') != 'Perpetual':
+                    continue
+                symbol = info['symbol']
+                self.price_scale[symbol] = info.get('priceScale', 8)
+                self.qty_scale[symbol] = info.get('qtyScale', 8)
+                config[symbol] = {
+                    'mintradeUSDT': float(info.get('minOrderValue', 0)) if 'minOrderValue' in info else 0,
+                    'minLever': float(info.get('minLeverage', 1)) if 'minLeverage' in info else 1,
+                    'maxLever': float(info.get('maxLeverage', 100)) if 'maxLeverage' in info else 100,
+                    'maxtradingQty': None,
+                    'minStepQty': float(info.get('qtyStepSize', 1)) / (10 ** self.qty_scale[symbol]) if 'qtyStepSize' in info else 1,
+                    'minStepPrice': float(info.get('tickSize', 1)) / (10 ** self.price_scale[symbol]) if 'tickSize' in info else 0.5,
+                    'qtyPrecision': int(info.get('qtyPrecision', 0)) if 'qtyPrecision' in info else 0,
+                    'pricePrecision': int(info.get('pricePrecision', 2)) if 'pricePrecision' in info else 2,
+                    'priceScale': self.price_scale[symbol],
+                    'qtyScale': self.qty_scale[symbol]
+                }
+        return config
+
+    def get_account_wallet(self, delay=-1):
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.WALLET, self._cache_key(),self._user_key(''))
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {'currency': 'USDT'}
+            response = self.session_auth.get_account(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.WALLET, self._cache_key(),self._user_key(''), response, 9999)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def loop_cancel(self, symbol, orderid):
+        cancel_status = self.error_message
+        while cancel_status == self.error_message:
+            order = self.get_order(symbol, orderid)
+            if self.is_success(order):
+                if 'data' in order and 'ordStatus' in order['data']:
+                    if order['data']['ordStatus'] in ['Canceled', 'Rejected', 'Filled']:
+                        break
+            cancel_status = self.cancel_orders(symbol, [orderid])
+            if self.is_success(cancel_status):
+                break
+            sleep(1)
+
+    def cancel_all_orders(self):
+        try:
+            params = {'symbol': 'all'}
+            result_cancel = self.session_auth.cancel_all_orders(params)
+            if self.is_success(result_cancel):
+                return result_cancel
+        except Exception as e:
+            return self.log_error(e)
+
+    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
+        skipNewOrder = False
+        if all_order == {}:
+            all_order = self.get_pending_orders(symbol=symbol)
+        if not self.is_success(all_order):
+            sleep(0.5)
+            return skipNewOrder
+        if orders_id == [] or orders_id is None:
+            orders_id = []
+            orders = []
+            if 'data' in all_order:
+                if 'rows' in all_order['data']:
+                    orders = all_order['data']['rows']
+                elif isinstance(all_order['data'], list):
+                    orders = all_order['data']
+            for single_order in orders:
+                if single_order['symbol'] != symbol:
+                    continue
+                if single_order['side'].upper() != side.upper():
+                    continue
+                order_reduce = single_order.get('reduceOnly', False)
+                if order_reduce != reduce:
+                    continue
+                order_price = float(single_order.get('priceRp', 0))
+                if order_price == skip_price:
+                    continue
+                orders_id.append(single_order.get('orderID'))
+        if orders_id:
+            self.cancel_orders(symbol, orders_id)
+            sleep(0.5)
+
+    def loop_order_limit(self, symbol: str, qty: float, side: str, reduce: bool, price_precision: int, is_long: bool, temp_price=None):
+        placeOrder = self.error_message
+        currentPrice = 0
+        while placeOrder == self.error_message:
+            currentPrice = self.get_price(symbol, reduce if is_long else not reduce)
+            if currentPrice == 0:
+                sleep(0.5)
+                continue
+            currentPrice = common.compare_price(is_long, reduce, temp_price, currentPrice)
+            currentPrice = common.update_precision(float(currentPrice), price_precision)
+            placeOrder = self.place_order(symbol, qty, currentPrice, side, reduce)
+            sleep(1)
+        return placeOrder
+
+    def open_position_limit(self, symbol, qty, price_precision, price, is_long):
+        side = "buy" if is_long else "sell"
+        reduce = False
+        placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, price)
+        orderStatus = self.error_message
+        while True:
+            if placeOrder == self.skip_message:
+                break
+            sleep(1)
+            orderStatus = self.get_order(symbol, placeOrder.get('data', {}).get('orderID'))
+            if self.is_success(orderStatus):
+                status = orderStatus.get('data', {}).get('ordStatus', '')
+                if status in ['New', 'PartiallyFilled', 'Filled']:
+                    break
+                elif status in ['Canceled', 'Rejected']:
+                    placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
+        return orderStatus
+
+    def close_position_limit(self, symbol, qty, price_precision, ask_price, is_long):
+        side = "Buy" if is_long else "Sell"
+        reduce = True
+        placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, ask_price)
+        orderStatus = self.error_message
+        while True:
+            if placeOrder == self.skip_message:
+                break
+            sleep(1)
+            orderStatus = self.get_order(symbol, placeOrder.get('data', {}).get('orderID'))
+            if self.is_success(orderStatus):
+                status = orderStatus.get('data', {}).get('ordStatus', '')
+                if status in ['New', 'PartiallyFilled', 'Filled']:
+                    break
+                elif status in ['Canceled', 'Rejected']:
+                    placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
+        return orderStatus
+
+    def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
+        try:
+            params = {
+                'symbol': symbol,
+                'priceRp': str(newPrice),
+                'orderQtyRq': str(newSize)
+            }
+            if orderId:
+                params['orderID'] = str(orderId)
+            elif clientOid:
+                params['clOrdID'] = str(clientOid)
+            else:
+                raise Exception("Null Id and Oid")
+            response = self.session_auth.amend_order(params)
+            if self.is_success(response):
+                return response
+            return self.error_message
+        except Exception as e:
+            return self.log_error(e)
+
+    def loop_order_fill(self, symbol: str, qty: float, side: str, reduce: bool, price_precision: int, is_long: bool, is_market=True):
+        placeOrder = self.error_message
+        currentPrice = 0
+        time_in_force = 'post_only'
+        is_ask = reduce if is_long else not reduce
+        orderType = 'limit'
+        if is_market:
+            is_ask = not is_ask
+            time_in_force = "gtc"
+            orderType = 'market'
+        if not reduce:
+            time_in_force = 'gtc'
+        while placeOrder == self.error_message:
+            currentPrice = self.get_price(symbol, is_ask)
+            if currentPrice == 0:
+                sleep(0.4)
+                continue
+            currentPrice = common.update_precision(float(currentPrice), price_precision)
+            placeOrder = self.place_order(symbol, qty, currentPrice, side, reduce, time_in_force, orderType)
+            if placeOrder == self.skip_message:
+                return placeOrder
+            if not self.is_success(placeOrder):
+                placeOrder = self.error_message
+            sleep(0.09)
+        return placeOrder
+
+    def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
+        side = "buy" if is_long else "sell"
+        reduce = False
+        placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+        orderStatus = self.error_message
+        is_ask = reduce if is_long else not reduce
+        is_ask = not is_ask if is_market else is_ask
+        while True:
+            sleep(0.09)
+            if placeOrder == self.skip_message:
+                return self.skip_message
+            order_id = placeOrder.get('data', {}).get('orderID')
+            orderStatus = self.get_order(symbol, order_id)
+            if self.is_success(orderStatus):
+                status = orderStatus.get('data', {}).get('ordStatus', '')
+                if status == 'Filled':
+                    return orderStatus
+                elif status in ['Canceled', 'Rejected']:
+                    placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+                    continue
+                tempPrice = self.get_price(symbol, is_ask)
+                if tempPrice == 0:
+                    sleep(0.05)
+                    continue
+                if float(tempPrice) != float(orderStatus.get('data', {}).get('priceRp', 0)):
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), order_id, None, str(common.random_digits(5)))
+                    if replaceOrder == self.skip_message:
+                        return orderStatus
+
+    def close_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
+        side = "Buy" if is_long else "Sell"
+        reduce = True
+        placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+        orderStatus = self.error_message
+        is_ask = reduce if is_long else not reduce
+        is_ask = not is_ask if is_market else is_ask
+        while True:
+            sleep(0.05)
+            if placeOrder == self.skip_message:
+                break
+            order_id = placeOrder.get('data', {}).get('orderID')
+            orderStatus = self.get_order(symbol, order_id)
+            if self.is_success(orderStatus):
+                tempStatus = orderStatus.get('data', {}).get('ordStatus', '')
+                if tempStatus == 'Filled':
+                    break
+                elif tempStatus in ['Canceled', 'Rejected']:
+                    placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
+                    continue
+                tempPrice = self.get_price(symbol, is_ask)
+                if tempPrice == 0:
+                    sleep(0.4)
+                    continue
+                if float(tempPrice) != float(orderStatus.get('data', {}).get('priceRp', 0)):
+                    replaceOrder = self.modify_order(symbol, tempPrice, qty, order_id, None, str(common.random_digits(5)))
+                    if replaceOrder == self.skip_message:
+                        return orderStatus
+        return orderStatus
+
+    def get_historical_position(self, symbol=None, startTime=None, endTime=None, limit=100, delay=-1):
+        cache_key = self._user_key(symbol)
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key)
+            if self._is_cache_valid(cacheDict, delay):
+                return cacheDict['value']
+        try:
+            params = {"limit": limit}
+            if startTime and endTime:
+                params['start'] = int(startTime / 1000)
+                params['end'] = int(endTime / 1000)
+            if symbol:
+                params['symbol'] = symbol
+            response = self.session_auth.get_user_trades(params)
+            if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)
+                return response
+        except Exception as e:
+            return self.log_error(e)
+
+
+if __name__ == "__main__":
+    import env
+    import time
+    import pandas as pd
+    import numpy as np
+
+    phemex_future = PhemexFutureSdk(
+        {
+            'api_key': os.environ.get('API_KEY_FUTURE_PHEMEX_MAIN'),
+            'secret': os.environ.get('API_SECRET_FUTURE_PHEMEX_MAIN'),
+            'debug': True,
+        }
+    )
+
+    print(phemex_future.get_tickers(0))

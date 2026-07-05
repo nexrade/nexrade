@@ -1,0 +1,196 @@
+import hashlib
+import inspect
+import json
+import os
+
+from datetime import datetime, timedelta
+from time import sleep
+import re
+
+from nexrade.utils.normalize import (
+    unwrap_trades_response,
+    parse_buyer_maker,
+    normalize_ticker_record,
+    unwrap_tickers_response,
+    clean_symbol,
+)
+
+
+class Base:
+    def __init__(self):
+
+        self.is_stop = False
+        # self.update_time = datetime.now()
+        self.error_waiting = 30
+        self.title = ""
+        self.error_message= {'msg': 'failed'}
+        self.skip_message= {'msg': 'skip'}
+        self.logger =None
+        # Default: dump non-sensitive request context into error logs. Set False to silence.
+        self.is_show_error = True
+
+
+    # ── Cache-key helpers ──────────────────────────────────────────────────────
+    # `api_key` must NEVER appear in plaintext in Redis cache keys. Anyone with
+    # `redis-cli` access (or a shared Redis instance) would otherwise see user
+    # API keys in cleartext. `_user_key` returns a sha256-derived fingerprint
+    # scoped to the SDK instance's credentials, used as the per-account suffix
+    # in cache lookups.
+    def _user_key(self, suffix: str = '') -> str:
+        """
+        Build a per-account cache key suffix that does NOT contain the raw api_key.
+
+        Use this anywhere you'd otherwise embed ``self.api_key`` into a Redis
+        cache key:
+
+            self.redis_cache.get_data(TYPE, self._cache_key(), self._user_key(symbol))
+            self.redis_cache.save_data(TYPE, self._cache_key(), self._user_key(token), value, ttl)
+            cache_key = self._user_key(order_id or client_oid)
+
+        Two processes using different API keys against the same exchange get
+        separate cache entries without leaking the raw key.
+
+        Args:
+            suffix: Optional pair / token / order-id string to append. Use
+                    empty string (default) when the call already passes
+                    ``self._cache_key()`` as the second argument.
+
+        Returns:
+            A short string ``"<16-hex-hash>"`` or ``"<16-hex-hash>:<suffix>"``.
+        """
+        h = hashlib.sha256((getattr(self, 'api_key', '') or '').encode('utf-8')).hexdigest()[:16]
+        return f"{h}:{suffix}" if suffix else h
+
+    def _cache_key(self):
+        """Generate cache key prefix for this exchange and market type"""
+        return f"{self.exchange}-{self.market_type}"
+
+    def _to_ms(self, t):
+        """Convert datetime/int/float to milliseconds. None → None.
+        Ints > 10**12 are treated as already-ms; smaller ints are seconds.
+        """
+        if t is None:
+            return None
+        if hasattr(t, 'timestamp'):
+            return int(t.timestamp() * 1000)
+        v = int(t)
+        return v if v >= 10**12 else v * 1000
+    # `api_key`, `secret`, `signature`, `X-MBX-APIKEY`, etc., even when a
+    # SDK's _default_handle_error prints the full `params` dict.
+    _SENSITIVE_KEY_RE = re.compile(
+        r'(secret|signature|api_?key|access_?key|token|passphrase|password)',
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def redact_sensitive(cls, obj):
+        """Recursively replace values of sensitive keys with '***'.
+
+        Applied to ``local_vars`` before they reach ``handle_error``. Walks
+        dicts, lists, and tuples; everything else passes through unchanged.
+
+        Examples:
+            >>> Base.redact_sensitive({'api_key': 'abc', 'side': 'BUY'})
+            {'api_key': '***', 'side': 'BUY'}
+            >>> Base.redact_sensitive({'headers': {'X-MBX-APIKEY': 'x'}})
+            {'headers': {'X-MBX-APIKEY': '***'}}
+        """
+        if isinstance(obj, dict):
+            return {
+                k: ('***' if cls._SENSITIVE_KEY_RE.search(k) else cls.redact_sensitive(v))
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [cls.redact_sensitive(x) for x in obj]
+        if isinstance(obj, tuple):
+            return tuple(cls.redact_sensitive(x) for x in obj)
+        return obj
+
+    def log(self, message=""):
+        """Short function for logging or printing messages."""
+        if self.logger:
+            self.logger.info(message)
+        else:
+            print(f"{self.title}:{message}")
+
+    def log_error(self, error):
+        """Log an error, automatically detecting the calling function's name and its arguments.
+        Returns whatever handle_error returns, so callers can do: return self.log_error(e)
+
+        handle_error signature (both default and override):
+            func   (str)  – name of the method that raised the error
+            error         – the exception or error object
+            params (dict) – caller's local variables, with sensitive values
+                            (api_key, secret, signature, …) redacted to '***'.
+                            Only populated when is_show_error=True.
+
+        Sensitive values are ALWAYS redacted regardless of is_show_error;
+        is_show_error only controls whether non-sensitive context is shown
+        at all. Default is_show_error=True shows non-sensitive context; set
+        it False for a quiet, minimal-logging mode.
+        """
+        frame = inspect.currentframe().f_back
+        caller = frame.f_code.co_name
+        if not getattr(self, 'is_show_error', True):
+            return self.handle_error(caller, error, None)
+        try:
+            local_vars = {k: v for k, v in frame.f_locals.items() if k != 'self'}
+        except RuntimeError:
+            # Python 3.13+ can raise if locals mutated mid-flight
+            local_vars = None
+        if local_vars is not None:
+            local_vars = self.redact_sensitive(local_vars)
+        return self.handle_error(caller, error, local_vars)
+            
+    def extract_html_error(self,error):
+        if not isinstance(error, json.JSONDecodeError):
+            return None
+        try:
+            match = re.search(r'id="challenge-error-text"[^>]*>([^<]+)<', error.doc)
+            if match:
+                return match.group(1).strip()
+            clean = re.sub(r'<[^>]+>', ' ', error.doc)
+            clean = re.sub(r'\s+', ' ', clean).strip()
+            return clean[:200]
+        except Exception:
+            return None
+
+    def stop_trade(self):
+        self.is_stop = True
+
+    def last_time(self):
+        return self.update_time
+    
+    def _is_cache_valid(self, cache_dict, delay):
+        """Check if cached data is still valid"""
+        if not cache_dict or 'timestamp' not in cache_dict:
+            return False
+        return datetime.now() - cache_dict['timestamp'] <= timedelta(seconds=delay)
+
+    # ── Static helpers (re-exported from nexrade.utils.normalize) ──────────────
+    # These live in nexrade.utils.normalize for reuse, but are exposed on Base
+    # for backward compatibility with existing SDK callers.
+    unwrap_trades_response = staticmethod(unwrap_trades_response)
+    parse_buyer_maker = staticmethod(parse_buyer_maker)
+    normalize_ticker_record = staticmethod(normalize_ticker_record)
+    unwrap_tickers_response = staticmethod(unwrap_tickers_response)
+    clean_symbol = staticmethod(clean_symbol)
+
+    def sleep_custom(self, seconds, multi=1, step=5):
+        seconds = int(seconds * multi)
+        while seconds > 0:
+            if 'is_stop' in self.__dict__ and self.is_stop :
+                raise Exception("Trade stopped")
+            # send heartbeat to keep health checker happy
+            self.update_time = datetime.now()
+            try:
+                update_signal = getattr(self, 'update_signal', None)
+                if callable(update_signal):
+                    update_signal()
+            except Exception:
+                pass
+            chunk = min(seconds, step)
+            sleep(chunk)
+            seconds -= chunk
+
+

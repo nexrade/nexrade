@@ -1,0 +1,163 @@
+import time
+import hmac
+import hashlib
+import base64
+import threading
+import requests
+from urllib.parse import urlencode
+
+
+class KrakenFutureApi:
+    """Kraken Futures REST API v3 client.
+
+    Auth scheme (per https://docs.kraken.com/api/docs/guides/futures-rest):
+    sha256(postData + nonce + endpointPath), then hmac-sha512 with
+    base64-decoded api_secret, then base64-encode → Authent header.
+    """
+
+    MAINNET_URL = "https://futures.kraken.com"
+    TESTNET_URL = "https://demo-futures.kraken.com"
+    DERIV_PATH = "/derivatives/api/v3"
+    HISTORY_PATH = "/api/history/v3"
+    CHARTS_PATH = "/api/charts/v1"
+
+    def __init__(self, api_key, secret, passphrase=None, timeout=20,
+                 scraping=requests, proxies=None, save_header=False, testnet=False):
+        self.api_key = api_key or ""
+        self.secret = secret or ""
+        self.passphrase = passphrase
+        self.timeout = timeout
+        self.scraping = scraping
+        self.proxies = proxies or {}
+        self.save_header = save_header
+        self.header = {}
+        self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        # Decode the secret once; signing runs on every authenticated request.
+        try:
+            self._secret_decoded = base64.b64decode(self.secret) if self.secret else b""
+        except Exception:
+            self._secret_decoded = b""
+        self._nonce_lock = threading.Lock()
+        self._last_nonce = 0
+
+    def _nonce(self) -> str:
+        # Kraken requires a strictly monotonic nonce; time_ns() avoids the ms
+        # collisions that happen when two signed requests fire in the same ms.
+        with self._nonce_lock:
+            n = time.time_ns() // 1_000
+            if n <= self._last_nonce:
+                n = self._last_nonce + 1
+            self._last_nonce = n
+            return str(n)
+
+    def _sign(self, post_data: str, nonce: str, endpoint_path: str) -> str:
+        sha256_digest = hashlib.sha256((post_data + nonce + endpoint_path).encode("utf-8")).digest()
+        mac = hmac.new(self._secret_decoded, sha256_digest, hashlib.sha512).digest()
+        return base64.b64encode(mac).decode("utf-8")
+
+    def _request(self, method: str, full_path: str, params: dict, signed: bool):
+        params = params or {}
+        url = self.base_url + full_path
+        headers = {"Accept": "application/json"}
+
+        post_data = urlencode(params)
+        if signed:
+            nonce = self._nonce()
+            authent = self._sign(post_data, nonce, full_path)
+            headers["APIKey"] = self.api_key
+            headers["Authent"] = authent
+            headers["Nonce"] = nonce
+
+        try:
+            if method == "GET":
+                resp = self.scraping.get(
+                    url, params=params, headers=headers,
+                    timeout=self.timeout, proxies=self.proxies,
+                )
+            elif method == "PUT":
+                resp = self.scraping.put(
+                    url + (("?" + post_data) if post_data else ""),
+                    headers=headers, timeout=self.timeout, proxies=self.proxies,
+                )
+            else:
+                # Kraken Futures signs the URL-encoded query string, so POST params
+                # must travel in the URL (not the body) for Authent to validate.
+                resp = self.scraping.post(
+                    url + (("?" + post_data) if post_data else ""),
+                    headers=headers, timeout=self.timeout, proxies=self.proxies,
+                )
+            if self.save_header:
+                self.header = dict(resp.headers)
+            try:
+                return resp.json()
+            except Exception:
+                return {"error": resp.text}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def public_request(self, method: str, path: str, params: dict):
+        return self._request(method, path, params, signed=False)
+
+    def sign_request(self, method: str, path: str, params: dict):
+        return self._request(method, path, params, signed=True)
+
+    def get_orderbook(self, params):
+        return self.public_request("GET", f"{self.DERIV_PATH}/orderbook", params)
+
+    def get_tickers(self, params):
+        return self.public_request("GET", f"{self.DERIV_PATH}/tickers", params)
+
+    def get_instruments_info(self, params):
+        return self.public_request("GET", f"{self.DERIV_PATH}/instruments", params)
+
+    def get_kline(self, params):
+        tick_type = params.pop("tick_type", "trade")
+        symbol = params.pop("symbol", "")
+        resolution = params.pop("resolution", "1m")
+        path = f"{self.CHARTS_PATH}/{tick_type}/{symbol}/{resolution}"
+        return self.public_request("GET", path, params)
+
+    def get_funding_rate(self, params):
+        return self.public_request("GET", f"{self.DERIV_PATH}/historicalfundingrates", params)
+
+    def get_trades(self, params):
+        return self.public_request("GET", f"{self.DERIV_PATH}/history", params)
+
+    def place_order(self, params):
+        return self.sign_request("POST", f"{self.DERIV_PATH}/sendorder", params)
+
+    def cancel_order(self, params):
+        return self.sign_request("POST", f"{self.DERIV_PATH}/cancelorder", params)
+
+    def cancel_all_orders(self, params):
+        return self.sign_request("POST", f"{self.DERIV_PATH}/cancelallorders", params)
+
+    def amend_order(self, params):
+        return self.sign_request("POST", f"{self.DERIV_PATH}/editorder", params)
+
+    def get_open_orders(self, params):
+        return self.sign_request("GET", f"{self.DERIV_PATH}/openorders", params)
+
+    def get_order_status(self, params):
+        return self.sign_request("POST", f"{self.DERIV_PATH}/orders/status", params)
+
+    def get_order_history(self, params):
+        return self.sign_request("GET", f"{self.HISTORY_PATH}/orders", params)
+
+    def get_fills(self, params):
+        return self.sign_request("GET", f"{self.DERIV_PATH}/fills", params)
+
+    def get_positions(self, params):
+        return self.sign_request("GET", f"{self.DERIV_PATH}/openpositions", params)
+
+    def set_leverage(self, params):
+        return self._request("PUT", f"{self.DERIV_PATH}/leveragepreferences", params, signed=True)
+
+    def get_leverage(self, params):
+        return self.sign_request("GET", f"{self.DERIV_PATH}/leveragepreferences", params)
+
+    def get_close_pnl(self, params):
+        return self.sign_request("GET", f"{self.HISTORY_PATH}/account-log", params)
+
+    def get_wallet_balance(self, params):
+        return self.sign_request("GET", f"{self.DERIV_PATH}/accounts", params)

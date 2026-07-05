@@ -1,0 +1,66 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build
+/nexrade-cache
+
+# Prevent duplicates inside package directory
+/nexrade/build/
+/nexrade/object/
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+/.kilocode/
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+/nexrade.egg-info/
+
+# Tooling / agent artifacts (not part of the published library)
+.claude/
+.backup_root_dirs/
+.agents/
+.kilocode/
+
+# Internal docs (moved out of repo root; tracked on disk only)
+docs/internal/
+
+
+
+# IDE / editor
+.vscode/
+.idea/
+.history/
+.DS_Store
+*.swp
+
+# Logs
+logs/
+*.log
+
+# Local data / cache
+.pytest_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+
+# Cursor / tooling
+.cursor/
+
+# OS-specific
+Thumbs.db
+
+# Rust
+rust/*/target/
+rust/**/*.so
+rust/**/*.pyd
+rust/**/*.dll
+rust/**/Cargo.lock
+

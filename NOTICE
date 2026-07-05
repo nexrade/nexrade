@@ -1,0 +1,30 @@
+Nexrade
+Copyright (c) 2024-2026 vuongphu
+
+This product includes software developed by third parties:
+
+────────────────────────────────────────────────────────────────────────────
+pyureq
+────────────────────────────────────────────────────────────────────────────
+  Copyright (c) 2024-2026 vuongphu
+  License: MIT
+  Homepage: https://pypi.org/project/pyureq/
+  Used by:  nexrade.api.* (HTTP backend for signed requests)
+
+  A requests-compatible HTTP library powered by Rust's ureq crate.
+
+────────────────────────────────────────────────────────────────────────────
+nexrade_req
+────────────────────────────────────────────────────────────────────────────
+  Copyright (c) 2024-2026 vuongphu
+  License: MIT (or refer to its source distribution for the exact terms)
+  Used by:  nexrade.utils.req (the ``http()`` factory used for
+            rate-limit-bypassing scraping infrastructure)
+
+  A rate-limit-bypass HTTP client that fronts exchange public endpoints.
+
+────────────────────────────────────────────────────────────────────────────
+
+The MIT licence under which nexrade is distributed does not require
+attribution for these dependencies, but the project author would like to
+acknowledge them here as a matter of good citizenship.

@@ -1,0 +1,26 @@
+# ── Top-level docs shipped to users ─────────────────────────────────────────
+include README.md
+include LICENSE
+
+# ── Exclude ALL other markdown at the repo root ──────────────────────────────
+# Internal/AI dev notes live in docs/internal/ (gitignored) and are not part
+# of the published library.
+exclude *.md
+prune docs
+
+# ── Include indicator docs (one level deep under the package) ────────────────
+recursive-include nexrade/indicators *.md
+
+# ── Exclude development and build artifacts ──────────────────────────────────
+global-exclude *.pyc
+global-exclude *.pyo
+global-exclude __pycache__
+global-exclude .DS_Store
+global-exclude *.so
+prune nexrade/build
+prune nexrade/object
+prune nexrade/examples
+prune .git
+prune .pytest_cache
+prune .vscode
+prune .claude

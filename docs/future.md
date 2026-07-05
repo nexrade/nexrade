@@ -1,0 +1,354 @@
+# Futures trading
+
+Perpetual futures and delivery (coin-margined) trading, including leverage
+management, position lifecycle, and the multi-exchange `Futures` aggregator.
+
+If you're looking for spot trading, see [spot.md](spot.md). For shared
+infrastructure (env, error handling, caching, `nexrade_req`, supported
+exchanges matrix), see [configuration.md](configuration.md). For technical
+analysis helpers that work on both spot and futures normalized data, see
+[indicators.md](indicators.md).
+
+> **Status:** Functional and stable. See the README's futures column for current per-exchange coverage; some per-exchange methods may differ from spot — check the per-exchange source for the exact signature.
+
+---
+
+## Table of contents
+
+- [Quick start](#quick-start)
+- [Futures aggregator (`nexrade.Futures`)](#futures-aggregator-nexradefutures)
+- [Cross-exchange futures helpers](#cross-exchange-futures-helpers)
+- [Per-exchange futures methods](#per-exchange-futures-methods)
+- [Delivery SDK](#delivery-sdk)
+- [Examples](#examples)
+- [Supported exchanges (futures)](#supported-exchanges-futures)
+- [Troubleshooting (futures)](#troubleshooting-futures)
+
+---
+
+## Quick start
+
+### Single futures exchange
+
+```python
+import nexrade
+
+# Public only (no credentials)
+bybit = nexrade.BybitFuture({})
+print(bybit.get_price("BTCUSDT"))
+
+# Lazy pascal / snake access — both equivalent
+binance_f = nexrade.BinanceFuture({'api_key': '...', 'secret': '...'})
+mexc_f    = nexrade.mexc_future({'api_key': '...', 'secret': '...'})
+
+# Factory function (preferred when the exchange name is dynamic)
+client = nexrade.future_exchange('bybit', {'api_key': '...', 'secret': '...'})
+```
+
+### Multi-exchange futures aggregator
+
+```python
+import nexrade
+
+futures = nexrade.Futures({
+    'exchanges': ['bybit', 'gate', 'mexc'],
+    'scraping':  nexrade.http('API_KEY'),   # rate-limit bypass for public calls
+    # BOT_ACCOUNT env var should contain:
+    # {
+    #   "BYBIT_MAIN": {"API_KEY": "...", "API_SECRET": "..."},
+    #   "GATE_MAIN":  {"API_KEY": "...", "API_SECRET": "..."},
+    #   "MEXC_MAIN":  {"API_KEY": "...", "API_SECRET": "..."}
+    # }
+    'account_map': {
+        'prefix': '_MAIN',       # BYBIT_MAIN, GATE_MAIN, MEXC_MAIN
+        'bybit':  'BYBIT_BOT2',  # explicit override for one exchange
+    },
+})
+
+print(futures.list())              # {'bybit': 'auth', 'gate': 'auth', 'mexc': 'public'}
+print(futures.list_auth())         # ['bybit', 'gate']
+print(futures.best_ask('BTCUSDT')) # ('gate', 71080.4)
+print(futures.all_positions())     # {'bybit': [...], 'gate': [...], 'mexc': 'public'}
+
+# Access styles — all equivalent
+futures.bybit
+futures.bybit_future
+futures['gate']
+futures['gate_future']
+```
+
+> Pass `'exchanges': 'all'` to load every registered futures exchange
+> (see [Supported exchanges](../README.md#supported-exchanges)).
+
+---
+
+## Futures aggregator (`nexrade.Futures`)
+
+`nexrade.Futures` is the futures counterpart to `nexrade.Spot`. Same config
+shape, same `account_map` resolution, same access patterns.
+
+```python
+futures = nexrade.Futures({
+    'exchanges':     ['bybit', 'gate', 'mexc'],
+    'scraping':      req.client(),
+    'is_show_error': True,
+    'account_map': {
+        'prefix': '_MAIN',
+        'bybit':  'BYBIT_BOT2',
+    },
+})
+```
+
+The aggregator manages its own thread pool for cross-exchange parallel
+calls. Size it via `max_workers` (default: `min(32, cpu_count*4)`); pass
+`max_workers=0` to fall back to inline (sequential) execution — useful for
+tests and debugging.
+
+**Auth & access:**
+
+```python
+futures.list()           # {'bybit': 'auth', 'gate': 'auth', 'mexc': 'public'}
+futures.list_auth()      # ['bybit', 'gate']
+futures.list_public()    # ['mexc']
+futures.is_auth('gate')  # True
+
+futures.bybit            # bybit client (or .bybit_future)
+futures['gate']          # gate client (or futures['gate_future'])
+futures.has('mexc')      # True if loaded
+futures.close()          # shut down thread pool
+```
+
+---
+
+## Cross-exchange futures helpers
+
+| Method | Returns | Notes |
+|--------|---------|-------|
+| `futures.list()` | `{"bybit": "auth", "gate": "public", ...}` | Auth status per exchange |
+| `futures.list_auth()` | Exchange names with valid credentials | |
+| `futures.list_public()` | Exchange names with public-only access | |
+| `futures.is_auth("bybit")` | `True` / `False` | |
+| `futures.all_prices(symbol)` | `{"bybit": 71100.0, ...}` | Fetched in parallel |
+| `futures.best_ask(symbol)` | `("gate", 71080.4)` | Lowest ask across exchanges |
+| `futures.best_bid(symbol)` | `("bybit", 71129.2)` | Highest bid across exchanges |
+| `futures.all_positions(symbol=None)` | `{"bybit": [...], "gate": [...]}` | Positions per exchange (parallel) |
+| `futures.all_tickers_normalize()` | `{"bybit": [...], "gate": [...]}` | 24h tickers per exchange |
+| `futures.close()` | `None` | Shut down the thread pool |
+
+Pass `candidates=[...]` to `all_prices`, `best_ask`, `best_bid`, or
+`all_tickers_normalize` to restrict the scan to a subset of the loaded
+exchanges.
+
+---
+
+## Per-exchange futures methods
+
+Every futures exchange SDK exposes a consistent interface for market data
+and trading, but **extends** it with futures-specific methods (`set_leverage`,
+position lifecycle helpers, etc.). The set of extensions varies per
+exchange — see the per-exchange source in `nexrade/sdk/future/` for the
+exact surface.
+
+### Parameters: `delay`
+
+Most read methods accept a `delay` argument with the same semantics as
+spot: `delay=-1` (default) uses the SDK's per-method default from
+`config['delays']`; `delay=0` always goes to the network; `delay=N` caches
+the response for `N` seconds. See [spot.md → Parameters: `delay`](spot.md#parameters-delay).
+
+### Return conventions
+
+nexrade never raises from these methods. Every call returns either a real
+value or one of three sentinels: `0` / `(0, 0)` for numeric failures,
+`error_message` (a `dict`) when an order/position/wallet call fails, and
+`skip_message` (a `dict`) when the caller should NOT retry — e.g.
+"insufficient margin", "position already closed", "order not found".
+
+For `Raw`-return methods, check the response with `sdk.is_success(resp)`:
+
+```python
+position = bybit.my_position('BTCUSDT')
+if not bybit.is_success(position):
+    # error_message or skip_message — handle appropriately
+    ...
+```
+
+`get_balance` is not exposed by futures SDKs — use `get_account_wallet()`
+for the wallet snapshot and `my_position(symbol)` for position-level data.
+
+### Method reference
+
+The methods below are representative of the
+![Done](https://img.shields.io/badge/status-Done-brightgreen) exchanges
+(Bybit, Mexc, Gate, KuCoin, Bitget). Other exchanges implement most of
+these but may have minor signature differences.
+
+### Market data — public, no auth
+
+| Method | Signature | Return format | Returns |
+|--------|-----------|:---:|---------|
+| `get_price` | `(symbol, is_ask=True, delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `float` — ask or bid price; `0` on failure |
+| `get_orderbook` | `(symbol, limit=20, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw orderbook dict from exchange |
+| `get_orderbook_normalize` | `(symbol, limit=20)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{"bids": [[p,q],...], "asks": [[p,q],...]}` — canonical input for orderbook indicators |
+| `get_market_trades` | `(symbol, limit=1000, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw recent trades from exchange |
+| `get_market_trades_normalize` | `(symbol, limit=500)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Canonical input for trade-based indicators |
+| `get_klines` | `(symbol, timeframe='1m', start=None, end=None, limit=1000)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw klines array from exchange |
+| `get_kline_normalize` | `(symbol, timeframe='1m', start_time=None, end_time=None, limit=200)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | 8-field canonical kline shape — see [indicators.md](indicators.md) |
+| `get_tickers` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw tickers list/dict from exchange |
+| `get_ticker_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Unified 24h ticker schema |
+| `get_symbol_details` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw symbol info from exchange |
+| `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Per-symbol precision map (same shape as spot) |
+
+### Account & positions — auth required
+
+| Method | Signature | Return format | Returns |
+|--------|-----------|:---:|---------|
+| `get_account_wallet` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw wallet snapshot from exchange (includes unrealized PnL, margin used, etc.) |
+| `my_position` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Current position for the symbol (single-symbol). Includes size, entry price, unrealized PnL, leverage. |
+
+### Orders — auth required
+
+| Method | Signature | Return format | Returns |
+|--------|-----------|:---:|---------|
+| `place_order` | `(symbol, size, price, side, reduce, time_in_force='post_only', orderType='limit', marginMode='cross', clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw order response or `error_message`. `reduce=True` sends a reduce-only flag and will **not** flip the position on one-way accounts. `marginMode` is `'cross'` (full account margin) or `'isolated'` (position-only). |
+| `get_order` | `(symbol, orderId=None, clientOid=None, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw order status dict or `error_message` |
+| `get_pending_orders` | `(symbol, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw open orders list for the symbol |
+| `cancel_order` | `(symbol, orderId=None, clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw cancel response or `error_message` / `skip_message` |
+| `cancel_orders` | `(symbol)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw batch cancel response. Unlike spot, futures `cancel_orders` does **not** accept `order_ids`/`client_oids` — it always cancels everything on the symbol. For selective cancels, loop `cancel_order` per id. |
+| `cancel_all_orders` | `()` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw response for cancel-everything-across-symbols |
+| `modify_order` | `(symbol, newPrice=None, newSize=None, orderId=None, clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw amended-order response |
+| `get_historical_position` | `(symbol=None, limit=100, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Historical closed positions |
+
+### Position lifecycle helpers
+
+These are convenience wrappers around `place_order` / `cancel_order` for
+common position-management flows. Available on most
+![Done](https://img.shields.io/badge/status-Done-brightgreen) exchanges;
+check the per-exchange source if you don't see one.
+
+| Method | Signature | Return format | Returns |
+|--------|-----------|:---:|---------|
+| `set_leverage` | `(symbol, leverage)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw response from exchange. **Call before opening a position** — leverage is per-symbol, per-margin-mode. Bounds vary by exchange; check `get_symbol_details()` for the actual limits. |
+| `open_position_limit` | `(symbol, qty, price_precision, ask_price, is_long)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw limit-order entry response. `is_long=True` opens a long; `False` opens a short. |
+| `open_position_fill` | `(symbol, qty, price_precision, is_long, is_market=True)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw market-or-fill entry response |
+| `close_position_limit` | `(symbol, qty, price_precision, ask_price, is_long)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw limit-order close response. Pass the matching `is_long` for the position you're closing. |
+| `close_position_fill` | `(symbol, qty, price_precision, is_long, is_market=True)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw market-or-fill close response |
+| `loop_order_limit` | `(symbol, qty, side, reduce, price_precision, is_long, temp_price=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw final-order response after looping limit orders until filled |
+| `loop_order_fill` | `(symbol, qty, side, reduce, price_precision, is_long, is_market=True)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw final-order response after looping orders until filled |
+| `loop_cancel` | `(symbol, orderId)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw cancel confirmation after looping until confirmed |
+| `cancel_side_orders` | `(symbol, reduce=False, side='BUY', order_ids=None, skip_price=0, all_orders=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | No return value. `side='BUY'` cancels open long entries; `side='SELL'` cancels open short entries. Pass `order_ids` (snake_case) and `all_orders` as a list/dict or `None` — never `[]`/`{}` (mutable-default footgun). |
+
+### Cross-exchange helpers
+
+| Method | Signature | Return format | Returns |
+|--------|-----------|:---:|---------|
+| `futures.all_positions(symbol=None)` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: position_data, ...}` — fetched in parallel |
+| `futures.best_ask` / `best_bid` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `(exchange, price)` — same shape as spot |
+| `futures.all_prices` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: price, ...}` — same shape as spot |
+
+---
+
+## Delivery SDK
+
+Coin-margined delivery contracts live in `nexrade/sdk/delivery/`. Gate.io
+is the only currently-implemented delivery exchange — see the
+[supported-exchanges matrix](../README.md#supported-exchanges).
+
+API surface mirrors the futures SDK (same `get_price`, `place_order`,
+position helpers, etc.), but routes to Gate's delivery endpoints.
+
+```python
+import nexrade
+
+gate = nexrade.GateDelivery({'api_key': '...', 'secret': '...'})
+
+# Symbols are dated contracts: BTC_USDT_20260925, ETH_USDT_20251226, ...
+print(gate.get_price('BTC_USDT_20260925'))
+
+delivery = nexrade.Delivery({
+    'exchanges':    ['gate'],
+    'account_map':  {'prefix': '_MAIN'},
+})
+print(delivery.list())          # {'gate': 'auth'}
+print(delivery.gate.get_price('BTC_USDT_20260925'))
+```
+
+---
+
+## Examples
+
+Real-world futures strategies. See
+[examples/strategy/README.md](../examples/strategy/README.md) for detailed
+documentation.
+
+- **[Futures Arbitrage](../examples/strategy/arbitrage_future.py)** — Monitors
+  cross-exchange futures price spreads, validates margin, and executes
+  simultaneous long/short positions when profitable. Includes optional
+  funding-rate arbitrage (long on negative funding, short on positive
+  funding). Defaults to `dry_run=True` so you can scan without placing
+  real orders.
+
+```python
+import nexrade
+
+# From examples/strategy/arbitrage_future.py — initialization only
+strategy = StrategyTrading(
+    exchanges=['gate', 'bybit', 'bitget'],
+    symbols=['BTC_USDT', 'ETH_USDT'],
+    position_size_usdt=100,
+    leverage=1,
+    min_spread_percent=0.5,
+    trading_fee_percent=0.05,
+    scraping_key='YOUR_NEXRADE_REQ_KEY',
+    scan_interval=5,
+    dry_run=True,    # flip to False to actually trade
+)
+```
+
+---
+
+## Supported exchanges (futures)
+
+See the futures column of [README → Supported exchanges](../README.md#supported-exchanges) for the source of truth.
+
+---
+
+## Troubleshooting (futures)
+
+**`all_positions()` returns an exchange with value `'public'`.**
+
+The aggregator fetches positions only from authenticated exchanges. An
+exchange loaded without credentials (public-only) appears in the result
+with no entry, or is skipped — depending on which path the call takes. If
+you expect a position from `mexc` and don't see it, check `futures.list()`
+to confirm `mexc` shows `'auth'`, not `'public'`.
+
+**`set_leverage` fails with "leverage exceeds limit".**
+
+Each exchange enforces different leverage caps per symbol and per margin
+mode (cross vs isolated). Check the exchange's symbol info via
+`sdk.get_symbol_details(symbol)` for the actual limits, or call
+`sdk.get_precision()` to inspect the normalized precision map.
+
+**`place_order` returns `{'msg': 'failed'}` immediately.**
+
+The SDK's error handler short-circuits with `error_message` on
+authentication, lot-size, price-tick, or balance failures. Check
+`is_show_error=True` logs for the underlying exchange error message. See
+[Configuration → Error handling](configuration.md#error-handling) for the
+`handle_error` callback shape.
+
+**Order rejected for "position would cross".**
+
+On most exchanges you need to set the leverage first via
+`sdk.set_leverage(symbol, leverage)` and then place the order. Some
+exchanges also require you to switch the position's margin mode
+(`cross` ↔ `isolated`) before opening.
+
+For all other shared concerns (Redis, `BOT_ACCOUNT` resolution, testnet
+URLs, rate limits, error silencing) see
+[Configuration → Troubleshooting (shared)](configuration.md#troubleshooting-shared).
+
+---
+
+See also: [Configuration](configuration.md) · [Indicators](indicators.md) · [Spot](spot.md) · [README](../README.md)

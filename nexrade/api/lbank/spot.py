@@ -9,7 +9,7 @@ class LBankSpotApi:
     BASE_URL = "https://api.lbkex.com"
 
     def __init__(self, api_key, secret, timeout=15,
-                 scraping=requests, proxies=None, save_header=False):
+                 scraping=requests, proxies=None, save_header=False, testnet=False):
         self.api_key = api_key
         self.secret = secret
         self.timeout = timeout

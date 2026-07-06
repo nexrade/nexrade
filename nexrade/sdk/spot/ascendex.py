@@ -1164,11 +1164,11 @@ self._user_key(''),
 
 
 if __name__ == "__main__":
-    import env
-    import json
-    # Example usage
-    from private import builder
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['ASCENDEX_MAIN']
+    # import env
+    # import json
+    # # Example usage
+    # from private import builder
+    # account_api = json.loads(os.environ['BOT_ACCOUNT'])['ASCENDEX_MAIN']
     ascendex_client = AscendexSpotSdk(
         {
             'api_key':  account_api['API_KEY'],

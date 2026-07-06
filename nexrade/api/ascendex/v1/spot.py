@@ -7,8 +7,8 @@ import requests
 from urllib.parse import urlencode
 import pyureq 
 class AscendEXSpotApi:
-    MAINNET_URL = "https://api.ascendex.com"
-    TESTNET_URL = "https://api.ascendex.com"
+    MAINNET_URL = "https://ascendex.com"
+    TESTNET_URL = "https://ascendex.com"
     """
     AscendEX Spot API client
     

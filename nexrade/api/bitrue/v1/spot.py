@@ -19,8 +19,8 @@ if project_root not in sys.path:
 import pyureq 
 
 class BitrueSpotApi:
-    MAINNET_URL = "https://api.bitrue.com"
-    TESTNET_URL = "https://api.bitrue.com"
+    MAINNET_URL = "https://openapi.bitrue.com"
+    TESTNET_URL = "https://openapi.bitrue.com"
 
     def __init__(self, api_key=None, api_secret=None, timeout=20, scraping=requests, proxies=None,save_header=False, testnet=False):
         self.api_key = api_key

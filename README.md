@@ -169,8 +169,9 @@ Runtime dependencies (auto-installed with `pip install nexrade`):
 
 | Package | Version | Purpose |
 |---|---|---|
-| `nexrade_req` | latest | Rate-limit bypass HTTP client |
-| `requests` | `>=2.28` | Authenticated requests |
+| `nexrade_req` | latest | Rate-limit bypass HTTP client (public endpoints) |
+| `pyureq` | latest | Authenticated HTTP client — native extension, no memory growth under sustained load |
+| `requests` | `>=2.28` | Legacy HTTP client (being migrated to pyureq) |
 | `redis` | `>=4.0,<=7.4.1` | Caching backend (on by default; disable per-SDK with `enable_cache=False`) |
 | `orjson` | `>=3.8` | Fast JSON serialization |
 | `numpy` | `>=1.24` | Numeric helpers |

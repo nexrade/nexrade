@@ -45,7 +45,33 @@ def spot_all() -> nexrade.Spot:
     })
 
 
-# ── 1. Package meta ─────────────────────────────────────────────────────
+def test_spot_all_skips_ascendex_by_default() -> None:
+    spot = nexrade.Spot({
+        "exchanges": "all",
+        "is_show_error": False,
+        "max_workers": 0,
+    })
+    assert "ascendex" not in spot.list()
+
+
+def test_spot_skip_exchanges_flag() -> None:
+    spot = nexrade.Spot({
+        "exchanges": ["mexc", "bybit", "gate"],
+        "skip_exchanges": ["bybit", "gate_spot"],
+        "is_show_error": False,
+        "max_workers": 0,
+    })
+    assert list(spot.list()) == ["mexc"]
+
+
+def test_spot_skip_exchange_alias_and_opt_in() -> None:
+    spot = nexrade.Spot({
+        "exchanges": ["mexc", "bybit"],
+        "skip_exchange": "mexc",
+        "is_show_error": False,
+        "max_workers": 0,
+    })
+    assert list(spot.list()) == ["bybit"]
 
 def test_package_meta() -> None:
     assert hasattr(nexrade, "__version__")

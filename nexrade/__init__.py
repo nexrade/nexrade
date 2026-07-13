@@ -87,7 +87,7 @@ if TYPE_CHECKING:
 Coingecko     = CoingeckoSDK      # nexrade.Coingecko({...})
 CoinMarketCap = CoinmarketCapSDK  # nexrade.CoinMarketCap({...})
 
-__version__ = '0.1.5'
+__version__ = '0.1.6'
 
 # ── exchange() — single spot exchange factory ────────────────────────────────
 def exchange(name: str, config: dict | None = None) -> '_BaseSdk':

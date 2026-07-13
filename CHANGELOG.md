@@ -4,6 +4,17 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] — 2026-07-13
+
+### Added
+
+- **`Base.gc_collect(force=False)` classmethod** ([nexrade/sdk/base.py](/nexrade/sdk/base.py)) — rate-limited `gc.collect()` helper with a 60 s cooldown. Walking the full object graph on a multi-GB worker process can take 50-300 ms, so a per-call `gc.collect()` on a hot path (per-message, per-tick) would stall the process. This helper lets low-frequency callers (UI `QTimer` ticks, periodic worker-loop calls) reclaim the heap without paying collection cost on every message. Pass `force=True` to bypass the cooldown. Returns `True` when a collection actually ran, `False` when skipped.
+- **`Spot` aggregator `skip_exchanges` / `skip_exchange` config** ([nexrade/sdk/spot/nexrade.py](/nexrade/sdk/spot/nexrade.py)) — exclude specific exchanges after resolution. Accepts a list or a single string (`skip_exchange` is the singular alias). Default skip list is `['ascendex']` because AscendEX spot is shut down; loading it via `exchanges='all'` only produced noisy init/API failures. Pass `skip_exchanges=[]` to opt back in explicitly. Normalizes scalars, lists, and `'gate_spot'`-style aliases through `_as_list` + `_resolve` before filtering.
+
+### Fixed
+
+- **Tests for skip-exchanges behavior** ([tests/test_nexrade_spot.py](/tests/test_nexrade_spot.py)) — coverage for the default AscendEX skip, the list-form `skip_exchanges`, and the singular `skip_exchange` alias + opt-in (`skip_exchanges=[]`) path.
+
 ## [0.1.5] — 2026-07-05
 
 ### Added

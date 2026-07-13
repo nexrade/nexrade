@@ -2,6 +2,7 @@ import hashlib
 import inspect
 import json
 import os
+import time
 
 from datetime import datetime, timedelta
 from time import sleep
@@ -17,6 +18,13 @@ from nexrade.utils.normalize import (
 
 
 class Base:
+    # Class-level state shared by every Base subclass. Tracks the timestamp of
+    # the most recent full-heap collection so callers firing on a hot path
+    # (per-message, per-tick) can't accidentally stall the process by paying
+    # for a full gc.collect() walk on every call.
+    _gc_last_collected_at: float = 0.0
+    _gc_min_interval_seconds: float = 60.0
+
     def __init__(self):
 
         self.is_stop = False
@@ -28,6 +36,40 @@ class Base:
         self.logger =None
         # Default: dump non-sensitive request context into error logs. Set False to silence.
         self.is_show_error = True
+
+    @classmethod
+    def gc_collect(cls, force: bool = False) -> bool:
+        """
+        Run a full-heap ``gc.collect()`` with a small cooldown guard.
+
+        Walking the full object graph on a multi-GB worker process can take
+        50-300 ms, so this helper is rate-limited: a call within
+        ``cls._gc_min_interval_seconds`` of the previous one is a no-op
+        (returns ``False``). The default cooldown is 60 s.
+
+        Use ``force=True`` to bypass the cooldown (e.g. immediately after
+        dropping a large graph, like a force-restart path that just did
+        ``strategy.__dict__.clear()``).
+
+        Returns ``True`` if a collection actually ran, ``False`` if skipped.
+
+        Typical use sites:
+          * UI process: a low-frequency ``QTimer`` (``timeout.connect(Base.gc_collect)``)
+            reclaims the UI heap (SymbolLogger pipelines, log HTML strings,
+            status-table items) without imposing cost on a per-event path.
+          * Worker process: a periodic call from a long-running ``main()``
+            loop. Already wired into the WS utility examples.
+          * Force-restart: keep the immediate ``gc.collect()`` in
+            ``process_worker._handle_force_restart_command`` — that one is
+            intentional and does not need this helper.
+        """
+        now = time.monotonic()
+        if not force and now - cls._gc_last_collected_at < cls._gc_min_interval_seconds:
+            return False
+        cls._gc_last_collected_at = now
+        import gc
+        gc.collect()
+        return True
 
 
     # ── Cache-key helpers ──────────────────────────────────────────────────────

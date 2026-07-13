@@ -51,7 +51,12 @@ _PROVIDERS = {
 }
 
 # Keys consumed by Spot itself — NOT forwarded to exchange configs
-_MIXED_ONLY = {'exchanges', 'account_map', 'env_data'}
+_MIXED_ONLY = {'exchanges', 'skip_exchanges', 'skip_exchange', 'account_map', 'env_data'}
+
+# Exchanges skipped by default when the caller does not provide skip_exchanges.
+# Ascendex spot is shut down, so loading it from exchanges='all' only creates
+# noisy init/API failures. Pass skip_exchanges=[] to opt back in explicitly.
+_DEFAULT_SKIP_EXCHANGES = {'ascendex'}
 
 # Extra fields to pull from the env account dict per exchange.
 # Format: {exchange: {config_key: env_account_key}}
@@ -69,6 +74,10 @@ class Spot(Base):
     -----------
     exchanges     : list of exchange names, or 'all' to load every registered exchange.
                     Default: 'all'
+    skip_exchanges: list/string of exchange names to exclude after resolving exchanges.
+                    Default: ['ascendex'] because Ascendex spot is shut down.
+                    Pass [] to opt back in explicitly. 'skip_exchange' is accepted
+                    as an alias.
     account_map   : dict controlling which env account key maps to which exchange.
                     'prefix'  — suffix appended to exchange name to find env key (default '_MAIN')
                                 e.g. prefix='_MAIN' → looks for 'MEXC_MAIN', 'GATE_MAIN', ...
@@ -151,7 +160,11 @@ class Spot(Base):
         if exchanges_cfg == 'all' or exchanges_cfg == ['all']:
             exchanges = list(_REGISTRY.keys())
         else:
-            exchanges = [e.lower() for e in exchanges_cfg]
+            exchanges = [self._resolve(e) for e in self._as_list(exchanges_cfg)]
+
+        skip_cfg = config.get('skip_exchanges', config.get('skip_exchange', _DEFAULT_SKIP_EXCHANGES))
+        skip_exchanges = {self._resolve(e) for e in self._as_list(skip_cfg)}
+        exchanges = [e for e in exchanges if e not in skip_exchanges]
 
         # ── Build shared config (everything except mixed-only keys) ───────────
         shared = {k: v for k, v in config.items() if k not in _MIXED_ONLY}
@@ -214,6 +227,15 @@ class Spot(Base):
         if exchange in account_map and exchange != 'prefix':
             return [account_map[exchange]]
         return [f'{upper}{prefix}', upper]
+
+    @staticmethod
+    def _as_list(value):
+        """Normalize scalar/list config values into a list."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        return list(value)
 
     # ── Access ─────────────────────────────────────────────────────────────────
     def _resolve(self, key: str) -> str:

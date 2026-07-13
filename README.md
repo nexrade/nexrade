@@ -1,6 +1,6 @@
 # nexrade
 
-[![PyPI version](https://img.shields.io/badge/pypi-0.1.3-blue.svg)](https://pypi.org/project/nexrade/)
+[![PyPI version](https://img.shields.io/badge/pypi-0.1.6-blue.svg)](https://pypi.org/project/nexrade/)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CHANGELOG](https://img.shields.io/badge/CHANGELOG-md-orange.svg)](CHANGELOG.md)

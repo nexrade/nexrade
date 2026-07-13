@@ -1,0 +1,189 @@
+#!/bin/bash
+
+# Pre-commit hook for nexrade project
+# Prevents committing code with critical vulnerabilities
+#
+# Install (required once per clone — .git/hooks is not tracked):
+#   cp scripts/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+
+set -e
+
+echo "Running pre-commit checks..."
+
+# Get list of staged Python files
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep "\.py$" || true)
+
+if [ -z "$STAGED_FILES" ]; then
+    echo "No Python files to check"
+    exit 0
+fi
+
+echo "Checking ${STAGED_FILES} for critical issues..."
+
+ERRORS=0
+
+# Check for vulnerable cache pattern
+echo ""
+echo "1. Checking for vulnerable cache patterns..."
+for file in $STAGED_FILES; do
+    # Skip test files: they legitimately reference the vulnerable pattern
+    # inside assertions that verify the cache key is NOT that pattern.
+    case "$file" in
+        tests/*|*/tests/*|test_*|*/test_*) continue ;;
+    esac
+    if grep -n 'f"{token}"' "$file" 2>/dev/null; then
+        if grep -n "BALANCE" "$file" 2>/dev/null; then
+            echo "❌ CRITICAL: Vulnerable cache key pattern found in $file"
+            echo "   Use self._user_key(token) instead of f\"{token}\""
+            ERRORS=$((ERRORS + 1))
+        fi
+    fi
+done
+
+if [ $ERRORS -eq 0 ]; then
+    echo "✅ No vulnerable cache patterns"
+fi
+
+# Check for signature exposure
+echo ""
+echo "2. Checking for signature exposure..."
+SIGNATURE_WARNS=0
+for file in $STAGED_FILES; do
+    if grep -n 'print.*signature' "$file" 2>/dev/null | grep -v "#" | grep -v ".pyc"; then
+        echo "⚠️  WARNING: Potential signature exposure in $file"
+        SIGNATURE_WARNS=$((SIGNATURE_WARNS + 1))
+    fi
+done
+
+if [ $SIGNATURE_WARNS -eq 0 ]; then
+    echo "✅ No signature exposure"
+fi
+
+# Check for hardcoded SHA512 hash
+echo ""
+echo "3. Checking for hardcoded hashes..."
+for file in $STAGED_FILES; do
+    if grep -n "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce" "$file" 2>/dev/null; then
+        echo "❌ CRITICAL: Hardcoded SHA512 hash found in $file"
+        echo "   Use hashlib.sha512(b'').hexdigest() instead"
+        ERRORS=$((ERRORS + 1))
+    fi
+done
+
+if [ $ERRORS -eq 0 ]; then
+    echo "✅ No hardcoded hashes"
+fi
+
+# Check for dangerous Redis connection settings
+echo ""
+echo "4. Checking Redis connection pool settings..."
+for file in $STAGED_FILES; do
+    if echo "$file" | grep -q "redis_cache.py"; then
+        if grep -n "max_connections.*=.*5000" "$file" 2>/dev/null; then
+            echo "❌ CRITICAL: Dangerous max_connections=5000 in $file"
+            echo "   Use max_connections=50 instead"
+            ERRORS=$((ERRORS + 1))
+        fi
+        if grep -n "max_connections.*=.*10000" "$file" 2>/dev/null; then
+            echo "❌ CRITICAL: Dangerous max_connections=10000 in $file"
+            echo "   Use max_connections=50 instead"
+            ERRORS=$((ERRORS + 1))
+        fi
+    fi
+done
+
+if [ $ERRORS -eq 0 ]; then
+    echo "✅ Connection pool settings OK"
+fi
+
+# Check for bare except clauses
+echo ""
+echo "5. Checking for bare except clauses..."
+BARE_EXCEPT=0
+for file in $STAGED_FILES; do
+    if grep -n "except:" "$file" 2>/dev/null | grep -v "#" | grep -v "except Exception:"; then
+        echo "⚠️  WARNING: Bare except clause in $file"
+        BARE_EXCEPT=$((BARE_EXCEPT + 1))
+    fi
+done
+
+if [ $BARE_EXCEPT -eq 0 ]; then
+    echo "✅ No bare except clauses"
+fi
+
+# Run cache isolation tests if SDK files changed
+echo ""
+echo "6. Running cache isolation tests..."
+SDK_CHANGED=$(echo "$STAGED_FILES" | grep "nexrade/sdk/" || true)
+if [ -n "$SDK_CHANGED" ]; then
+    echo "SDK files changed, running tests..."
+    if ! python tests/test_cache_isolation_integration.py > /dev/null 2>&1; then
+        echo "❌ CRITICAL: Cache isolation tests failed!"
+        echo "   Run: python tests/test_cache_isolation_integration.py"
+        ERRORS=$((ERRORS + 1))
+    else
+        echo "✅ Cache isolation tests passed"
+    fi
+else
+    echo "✅ No SDK files changed, skipping tests"
+fi
+
+# Check env.py files for credential leaks
+echo ""
+echo "7. Checking env.py files for credential leaks..."
+ENV_FILES=$(echo "$STAGED_FILES" | grep -E "(^|/)env\.py$" || true)
+if [ -n "$ENV_FILES" ]; then
+    # Use the dedicated checker script (avoids bash heredoc escaping bugs).
+    CHECKER="nexrade/utils/check_env_leaks.py"
+    if [ ! -f "$CHECKER" ]; then
+        echo "⚠️  WARNING: env leak checker not found at $CHECKER"
+    else
+        for file in $ENV_FILES; do
+            # Use the staged (index) version of the file so we catch exactly
+            # what is about to be committed, not the working-tree copy.
+            CHECK_FILE=$(mktemp)
+            if git show ":$file" > "$CHECK_FILE" 2>/dev/null; then
+                :
+            else
+                # Brand-new file (not yet in any commit) — use working copy
+                cp "$file" "$CHECK_FILE"
+            fi
+
+            # Disable set -e around the python call so we can capture its
+            # exit code without the outer script aborting on the leak signal.
+            set +e
+            LEAKS_OUTPUT=$(python "$CHECKER" "$CHECK_FILE" 2>&1)
+            LEAKS_RC=$?
+            set -e
+            rm -f "$CHECK_FILE"
+
+            if [ "$LEAKS_RC" -ne 0 ]; then
+                echo "❌ CRITICAL: Credential leak found in $file"
+                echo "$LEAKS_OUTPUT" | tail -n +2 | sed 's/^/    /'
+                echo ""
+                echo "   Fix: Set API_KEY, API_SECRET, and PASSPHRASE to empty strings or None."
+                echo "   Real credentials should NEVER be committed to git."
+                ERRORS=$((ERRORS + 1))
+            else
+                echo "✅ $file has no credential leaks"
+            fi
+        done
+    fi
+else
+    echo "✅ No env.py files to check"
+fi
+
+# Summary
+echo ""
+echo "================================================"
+if [ $ERRORS -gt 0 ]; then
+    echo "❌ PRE-COMMIT FAILED: $ERRORS critical issue(s) found"
+    echo "================================================"
+    echo ""
+    echo "Fix the issues above and try again."
+    exit 1
+else
+    echo "✅ PRE-COMMIT PASSED: All checks successful"
+    echo "================================================"
+    exit 0
+fi

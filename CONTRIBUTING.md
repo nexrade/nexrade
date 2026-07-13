@@ -26,6 +26,10 @@ git clone https://github.com/nexrade/nexrade.git
 cd nexrade
 pip install -e .[dev]
 
+# Install the pre-commit hook (required once per clone — .git/hooks is not tracked)
+cp scripts/pre-commit .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+
 # Verify the install
 python -c "import nexrade; print(nexrade.__version__)"
 ```
@@ -35,6 +39,23 @@ Requirements:
 - Python ≥ 3.9
 - A reachable Redis instance (the default `RedisCacheManager.get_instance(0)` connects to `localhost:6379`)
 - Optional: a `BOT_ACCOUNT` env var with exchange credentials for integration testing
+
+### Pre-commit hook
+
+The tracked hook lives at [`scripts/pre-commit`](scripts/pre-commit). Git does **not**
+ship hooks with the clone, so every developer must install it once after
+cloning (see the `cp` step above). The hook blocks commits that:
+
+1. Use the vulnerable balance cache-key pattern (`f"{token}"` instead of `_user_key`)
+2. Print raw signatures
+3. Hardcode known empty SHA512 digests
+4. Raise Redis `max_connections` to dangerous values
+5. Introduce bare `except:` clauses (warning)
+6. Break cache-isolation tests when SDK files change
+7. Leak non-empty `API_KEY` / `API_SECRET` / `PASSPHRASE` values in any staged `env.py`
+
+If the hook is missing, the credential-leak check will not run. Install it
+before your first commit.
 
 ## Running tests
 

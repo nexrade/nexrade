@@ -65,6 +65,12 @@ class GateFutureSdk(Base):
         self.session_unauth = GateFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = GateFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        # Gate's dual-mode (hedge) uses the same signed-size convention as
+        # one-way mode (buy=+size, sell=-size; see place_order) -- there is
+        # no separate positionSide/posSide field to derive, so this flag is
+        # tracked only for interface consistency with the other exchange
+        # SDKs. https://www.gate.com/docs/developers/apiv4/en/futures
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         if isinstance(json, dict):

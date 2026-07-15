@@ -68,7 +68,7 @@ class OkxFutureSdk(Base):
         self.session_unauth = OkxFutureApi("", "", "", self.timeout, scraping=self.scraping, save_header=self.save_header, testnet=self.testnet)
         self.session_auth = OkxFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies, save_header=self.save_header, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = True
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         if not isinstance(json, dict):
@@ -291,8 +291,9 @@ class OkxFutureSdk(Base):
         return f"{cleaned}{random_suffix}"
 
     def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit',
-                    marginMode='cross', clientOid=None, is_hedge=False):
+                    marginMode='cross', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             re_symbol = self.reformat_symbol(symbol)
             ord_type = orderType.lower()
             if ord_type == 'limit' and force in ('post_only', 'fok', 'ioc'):
@@ -312,7 +313,7 @@ class OkxFutureSdk(Base):
             if ord_type != 'market':
                 params['px'] = common.float_to_str(price)
 
-            if is_hedge and self.is_hedge_mode:
+            if hedged:
                 if reduce:
                     params['posSide'] = 'short' if side.lower() == 'buy' else 'long'
                 else:

@@ -4,6 +4,26 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] — 2026-07-15
+
+### Added
+
+- **Configurable `is_hedge_mode` across 13 futures SDKs** (`aster`, `binance`, `bingx`, `bitget`, `bybit`, `coinex`, `cryptocom`, `gate`, `htx`, `kucoin`, `okx`, `phemex`, `whitebit`) — previously hardcoded per-exchange (some defaulted `True`, some `False`, inconsistently), now reads `config.get('is_hedge_mode', False)` so callers can opt in per-instance. `hyperliquid` stays hardcoded `False` — the exchange has no hedge mode (`clearinghouseState` always reports `{"type": "oneWay"}`).
+- **`place_order(..., is_hedge=None)` per-call override** — every affected SDK now accepts an explicit `is_hedge` argument that falls back to `self.is_hedge_mode` when omitted, so hedge/one-way can be mixed per-call without reconstructing the client.
+- **`CoinexFutureApi.close_position`** ([nexrade/api/coinex/v2/future.py](nexrade/api/coinex/v2/future.py)) — new `POST /v2/futures/close-position` endpoint wrapper.
+
+### Fixed
+
+- **Hedge-mode position-side params were missing or wrong on 9 exchanges.** Each futures SDK now builds the exchange-correct field for its hedge-mode API instead of relying on `reduceOnly` alone (which several exchanges reject once hedge mode is active):
+  - `bitget` — `side` no longer conflated with `tradeSide`; hedge mode now sends leg-identity `side` + `tradeSide=open/close`, one-way mode flips `side` to the literal closing action instead.
+  - `bybit` — `positionIdx` (1=long, 2=short) computed from `side`/`reduce` instead of hardcoded `0`; `reduceOnly` is now only sent in one-way mode.
+  - `htx` — `offset` is `open`/`close` in hedge mode, `both` + `reduce_only` in one-way mode (previously always sent `offset` regardless of mode).
+  - `kucoin` — `positionSide` (LONG/SHORT) added for hedge mode per KuCoin's `positionSide/dual` docs; removed unconditional `closeOrder` field that had no effect in one-way mode.
+  - `whitebit` — `positionSide` added for hedge mode (WhiteBit error 114 without it); `reduceOnly` moved to the one-way-only branch.
+  - `aster`, `binance`, `bingx` — same `positionSide` LONG/SHORT derivation as bitget/bybit, gated on the new configurable `is_hedge_mode`.
+  - `okx`, `phemex` — `is_hedge` call-site override wired to `self.is_hedge_mode` instead of being hardcoded to check both flags redundantly.
+- **crypto.com `POST_ONLY`/`REDUCE_ONLY` now sent as `exec_inst` array entries** ([nexrade/sdk/future/cryptocom.py](nexrade/sdk/future/cryptocom.py)) — previously `reduce_only`/`post_only` were sent as separate top-level fields, which crypto.com's futures order endpoint does not recognize; both belong inside `exec_inst`.
+
 ## [0.1.6] — 2026-07-13
 
 ### Added

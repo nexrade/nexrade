@@ -81,9 +81,8 @@ class BingXFutureSdk(Base):
         self.session_unauth = BingXFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = BingXFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        # BingX defaults to one-way position mode; place_order relies on
-        # side + reduceOnly and does not send positionSide.
-        self.is_hedge_mode = False
+        # BingX defaults to one-way position mode (positionSide=BOTH).
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     # ── core infra ──────────────────────────────────────────────────────
     def is_success(self, json):
@@ -452,23 +451,31 @@ class BingXFutureSdk(Base):
             return self.log_error(e)
 
     # ── orders ──────────────────────────────────────────────────────────
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            side = side.upper()
             re_symbol = self.reformat_symbol(symbol)
             if clientOid is None:
                 prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
                 clientOid = (prefix + re.sub(r'[^0-9a-zA-Z]', '', symbol) + str(common.random_digits(10)))[:32]
             params = {
                 'symbol': re_symbol,
-                'side': side.upper(),          # BUY / SELL
+                'side': side,                  # BUY / SELL
                 'type': orderType.upper(),     # LIMIT / MARKET
                 'quantity': common.float_to_str(size),
                 'newClientOrderId': clientOid,
             }
             if orderType.lower() == 'limit':
                 params['price'] = common.float_to_str(price)
-            if reduce:
-                params['reduceOnly'] = 'true'
+            if hedged:
+                # positionSide identifies the leg being touched, independent of open/close.
+                is_long_leg = (side == 'BUY') != reduce
+                params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
+            else:
+                params['positionSide'] = 'BOTH'
+                if reduce:
+                    params['reduceOnly'] = 'true'
             if force == 'post_only':
                 params['postOnly'] = 'true'
             response = self.session_auth.place_order(params)

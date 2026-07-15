@@ -131,6 +131,9 @@ class CoinexFutureApi:
     def place_order(self, params):
         return self.sign_request('POST', '/v2/futures/order', data=params)
 
+    def close_position(self, params):
+        return self.sign_request('POST', '/v2/futures/close-position', data=params)
+
     def modify_order(self, params):
         return self.sign_request('POST', '/v2/futures/modify-order', data=params)
 

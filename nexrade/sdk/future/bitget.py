@@ -70,7 +70,7 @@ class BitgetFutureSdk(Base):
         self.session_auth = BitgetFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
             testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = True
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         if json is None:
@@ -285,12 +285,10 @@ class BitgetFutureSdk(Base):
         return f"{_cleaned_symbols}{random_suffix}"
     
     '''Support hedge-mode'''
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None, is_hedge=False):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None, is_hedge=None):
         try:
-            if reduce == False:
-                tradeSide = 'open'
-            else:
-                tradeSide = 'close'
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            leg_side = side.lower()  # 'buy' = long leg, 'sell' = short leg (callers already send it this way)
             prefix = 'MARKET'
             if force == 'post_only' and reduce or force == 'gtc' and not reduce:
                 prefix = 'LIMIT'
@@ -299,9 +297,7 @@ class BitgetFutureSdk(Base):
             params = {
                 "symbol": symbol,
                 "size": str(size),
-                "side": side.lower(),
                 "price": str(price),
-                "tradeSide": tradeSide,
                 "clientOid": clientOid,
                 "force": force,
                 "orderType": orderType,
@@ -309,10 +305,19 @@ class BitgetFutureSdk(Base):
                 "marginMode": marginMode,
                 "productType": "USDT-FUTURES",
             }
-            if not is_hedge or not self.is_hedge_mode:
-                del params['tradeSide']
             if reduce:
-                params['reduceOnly'] = 'YES'
+                if hedged:
+                    # hedge-mode: side keeps leg identity, tradeSide carries close
+                    params['side'] = leg_side
+                    params['tradeSide'] = 'close'
+                else:
+                    # one-way mode: flip leg identity to the literal closing action
+                    params['side'] = 'sell' if leg_side == 'buy' else 'buy'
+                    params['reduceOnly'] = 'YES'
+            else:
+                params['side'] = leg_side
+                if hedged:
+                    params['tradeSide'] = 'open'
             response = self.session_auth.mix_place_order(params)
             if self.is_success(response):
                 return response

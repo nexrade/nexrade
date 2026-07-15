@@ -66,7 +66,10 @@ class AsterFutureSdk(Base):
                                            self.timeout, proxies=self.proxies, testnet=self.testnet)
 
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = True
+        # Aster is a Binance-Futures-API clone with real account-level hedge
+        # mode (POST /fapi/v3/positionSide/dual). Default to one-way, same
+        # as nexrade's binance.py, unless the caller opts in.
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         """Check if API response is successful"""
@@ -452,32 +455,40 @@ class AsterFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         """Place a new order"""
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            side = side.upper()
             if clientOid is None:
                 prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
                 clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
-            
+
             # Map force to Aster time-in-force
             tif_map = {'post_only': 'GTX', 'gtc': 'GTC', 'ioc': 'IOC', 'fok': 'FOK'}
             tif = tif_map.get(force.lower(), 'GTC')
-            
+
             params = {
                 'symbol': symbol,
-                'side': side.upper(),
+                'side': side,
                 'type': orderType.upper(),
                 'quantity': common.float_to_str(size),
                 'timeInForce': tif,
                 'newClientOrderId': clientOid
             }
-            
+
             if orderType.lower() == 'limit':
                 params['price'] = common.float_to_str(price)
-            
-            if reduce:
+
+            if hedged:
+                # Aster is a Binance-Futures-API clone: positionSide (LONG/SHORT)
+                # is required per-order in hedge mode via /fapi/v3/positionSide/dual,
+                # and reduceOnly is rejected outright when positionSide is set.
+                is_long_leg = (side == 'BUY') != reduce
+                params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
+            elif reduce:
                 params['reduceOnly'] = 'true'
-            
+
             response = self.session_auth.place_order(params)
             if self.is_success(response):
                 return response

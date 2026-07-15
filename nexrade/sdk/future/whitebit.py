@@ -70,7 +70,7 @@ class WhiteBitFutureSdk(Base):
             testnet=self.testnet)
         self.session_auth = WhiteBitFutureApi(self.api_key, self.secret, "", self.timeout, proxies=self.proxies, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = False
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def reformat_symbol(self, symbol):
         if not symbol:
@@ -294,18 +294,27 @@ class WhiteBitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            side = side.lower()
             if clientOid is None:
                 prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
                 clientOid = prefix + re.sub(r'[^0-9a-zA-Z_-]', '', symbol) + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
             re_symbol = self.reformat_symbol(symbol)
             params = {
                 'market': re_symbol,
-                'side': side.lower(),
+                'side': side,
                 'amount': common.float_to_str(size),
                 'clientOrderId': clientOid,
             }
+            if hedged:
+                # WhiteBit docs: positionSide (LONG/SHORT) is required in hedge
+                # mode (error 114 otherwise); it must be omitted in one-way mode.
+                is_long_leg = (side == 'buy') != reduce
+                params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
+            elif reduce:
+                params['reduceOnly'] = True
             if orderType.lower() == 'market':
                 response = self.session_auth.place_market_order(params)
             else:

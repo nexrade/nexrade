@@ -72,7 +72,7 @@ class KuCoinFutureSdk(Base):
         self.session_auth = KuCoinFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
             testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = False  # KuCoin uses one-way position mode
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         if json is  None:
@@ -321,9 +321,10 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
-    def place_order(self, symbol, size, price, side, reduce, force='gtc', orderType='limit', marginMode='CROSS', clientOid=None, is_hedge=False):
+    def place_order(self, symbol, size, price, side, reduce, force='gtc', orderType='limit', marginMode='CROSS', clientOid=None, is_hedge=None):
         """Place an order"""
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             re_symbol = self.reformat_symbol(symbol)
 
             time_in_force_map = {
@@ -343,9 +344,15 @@ self._user_key(''),
                 "type": ord_type,
                 "qty": float(size),
                 "reduceOnly": reduce,
-                "closeOrder": reduce,
                 "marginMode": marginMode,
             }
+            if hedged:
+                # KuCoin docs: positionSide (LONG/SHORT) is required when
+                # hedge mode is enabled via /api/v2/position/switchPositionMode.
+                if reduce:
+                    params['positionSide'] = 'LONG' if side.lower() == 'sell' else 'SHORT'
+                else:
+                    params['positionSide'] = 'LONG' if side.lower() == 'buy' else 'SHORT'
             if ord_type == 'limit':
                 params['price'] = str(price)
                 if force == 'post_only':

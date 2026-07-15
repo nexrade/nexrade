@@ -68,7 +68,7 @@ class HTXFutureSdk(Base):
             testnet=self.testnet)
         self.session_auth = HTXFutureApi(self.api_key, self.secret, "", self.timeout, proxies=self.proxies, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = False
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def reformat_symbol(self, symbol):
         """HTX uses BTC-USDT format. Convert from canonical BTCUSDT."""
@@ -292,15 +292,15 @@ class HTXFutureSdk(Base):
 
     # ── Trading ───────────────────────────────────────────────────────────
 
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             re_symbol = self.reformat_symbol(symbol)
             order_price_type = 'post_only' if force == 'post_only' else 'limit'
             if orderType == 'market':
                 order_price_type = 'optimal_5'
             elif force == 'gtc':
                 order_price_type = 'limit'
-            offset = 'close' if reduce else 'open'
             if clientOid is None:
                 prefix = 'MARKET' if orderType == 'market' else 'LIMIT'
                 clientOid = prefix + re.sub(r'[^0-9a-zA-Z_-]', '', symbol) + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
@@ -309,14 +309,21 @@ class HTXFutureSdk(Base):
                 'contract_code': re_symbol,
                 'volume': float(size),
                 'direction': side.lower(),
-                'offset': offset,
                 'order_price_type': order_price_type,
                 'client_order_id': client_order_id,
             }
             if orderType != 'market':
                 params['price'] = float(price)
-            if reduce:
-                params['reduce_only'] = 1
+            if hedged:
+                # HTX docs: offset is required in hedge mode (open/close);
+                # reduce_only is invalid there.
+                params['offset'] = 'close' if reduce else 'open'
+            else:
+                # HTX docs: in one-way mode offset must be 'both' if filled;
+                # reduce_only carries the close intent instead.
+                params['offset'] = 'both'
+                if reduce:
+                    params['reduce_only'] = 1
             response = self.session_auth.place_order(params)
             if self.is_success(response):
                 return response

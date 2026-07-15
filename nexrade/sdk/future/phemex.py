@@ -75,7 +75,7 @@ class PhemexFutureSdk(Base):
         self.session_unauth = PhemexFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = PhemexFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = True
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         if isinstance(json, dict):
@@ -331,8 +331,9 @@ class PhemexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None, is_hedge=False):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             time_in_force_map = {
                 'post_only': 'PostOnly',
                 'gtc': 'GoodTillCancel',
@@ -355,7 +356,7 @@ class PhemexFutureSdk(Base):
             }
             if ord_type == 'Limit':
                 params['priceRp'] = str(price)
-            if is_hedge and self.is_hedge_mode:
+            if hedged:
                 if reduce:
                     pos_side = 'Short' if side.lower() == 'buy' else 'Long'
                 else:

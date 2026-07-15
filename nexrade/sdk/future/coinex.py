@@ -276,19 +276,33 @@ class CoinexFutureSdk(Base):
             prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
             if clientOid is None:
                 clientOid = prefix + re.sub(r'[^0-9a-zA-Z_-]', '', symbol) + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
-            params = {
-                "market": symbol,
-                "market_type": _MARKET_TYPE,
-                "side": side.lower(),
-                "type": orderType.lower(),
-                "amount": common.float_to_str(size),
-                "client_id": clientOid,
-            }
-            if orderType.lower() == 'limit':
-                params['price'] = common.float_to_str(price)
+            # CoinEx futures has no hedge mode and no reduceOnly flag on
+            # /futures/order (not in the docs, silently ignored by the
+            # exchange). Reducing/closing a position is a separate endpoint
+            # that doesn't take `side` -- it closes whatever position exists.
             if reduce:
-                params['is_reduce_only'] = True
-            response = self.session_auth.place_order(params)
+                params = {
+                    "market": symbol,
+                    "market_type": _MARKET_TYPE,
+                    "type": orderType.lower(),
+                    "amount": common.float_to_str(size),
+                    "client_id": clientOid,
+                }
+                if orderType.lower() == 'limit':
+                    params['price'] = common.float_to_str(price)
+                response = self.session_auth.close_position(params)
+            else:
+                params = {
+                    "market": symbol,
+                    "market_type": _MARKET_TYPE,
+                    "side": side.lower(),
+                    "type": orderType.lower(),
+                    "amount": common.float_to_str(size),
+                    "client_id": clientOid,
+                }
+                if orderType.lower() == 'limit':
+                    params['price'] = common.float_to_str(price)
+                response = self.session_auth.place_order(params)
             if self.is_success(response):
                 return response
             raise Exception(response)

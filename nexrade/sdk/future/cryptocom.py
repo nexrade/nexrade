@@ -324,10 +324,16 @@ class CryptocomFutureSdk(Base):
             }
             if order_type == 'LIMIT':
                 params["price"] = common.float_to_str(price)
-                if force_lc == 'post_only':
-                    params["exec_inst"] = ["POST_ONLY"]
+            # crypto.com docs: REDUCE_ONLY/POST_ONLY are values inside the
+            # exec_inst array, not standalone top-level fields. There is no
+            # positionSide/hedge-mode field on this endpoint.
+            exec_inst = []
+            if order_type == 'LIMIT' and force_lc == 'post_only':
+                exec_inst.append("POST_ONLY")
             if reduce:
-                params["reduce_only"] = True
+                exec_inst.append("REDUCE_ONLY")
+            if exec_inst:
+                params["exec_inst"] = exec_inst
             response = self.session_auth.create_order(params)
             if self.is_success(response):
                 return response

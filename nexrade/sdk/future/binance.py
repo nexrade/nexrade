@@ -79,7 +79,7 @@ class BinanceFutureSdk(Base):
             testnet=self.testnet
         )
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = False  # Binance one-way mode by default
+        self.is_hedge_mode = config.get('is_hedge_mode', False)  # Binance one-way mode by default
 
     def is_success(self, json):
         if isinstance(json, list):
@@ -286,8 +286,10 @@ self._user_key(''), response, 30,
 
     def place_order(self, symbol, size, price, side, reduce,
                     force='post_only', orderType='limit',
-                    marginMode='cross', clientOid=None):
+                    marginMode='cross', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            side = side.upper()
             if clientOid is None:
                 prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
                 clientOid = (
@@ -303,7 +305,7 @@ self._user_key(''), response, 30,
                 tif = 'GTC'
             params = {
                 'symbol': symbol,
-                'side': side.upper(),
+                'side': side,
                 'type': ordType,
                 'quantity': common.float_to_str(size),
                 'newClientOrderId': clientOid,
@@ -311,7 +313,12 @@ self._user_key(''), response, 30,
             if ordType == 'LIMIT':
                 params['price'] = common.float_to_str(price)
                 params['timeInForce'] = tif
-            if reduce:
+            if hedged:
+                # positionSide identifies the leg being touched, independent of open/close.
+                # Binance rejects reduceOnly outright in dual/hedge mode, so it's omitted here.
+                is_long_leg = (side == 'BUY') != reduce
+                params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
+            elif reduce:
                 params['reduceOnly'] = 'true'
             response = self.session_auth.place_order(params)
             if self.is_success(response):

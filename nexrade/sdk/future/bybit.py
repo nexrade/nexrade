@@ -71,6 +71,7 @@ class BybitFutureSdk(Base):
         self.session_auth = BybitFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
             testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
         if not isinstance(json, dict):
@@ -246,23 +247,35 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         try:
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            side = side.capitalize()
+            if hedged:
+                # positionIdx identifies the leg being touched, independent of open/close:
+                # Buy-to-open or Buy-to-close-a-short both act on the long leg (1); mirror for short (2).
+                is_long_leg = (side == 'Buy') != reduce
+                positionIdx = 1 if is_long_leg else 2
+            else:
+                positionIdx = 0
             if clientOid is None:
                 prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
                 clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
             params = {
                 "category": "linear",
                 "symbol": symbol,
-                "side": side.capitalize(),
+                "side": side,
                 "orderType": orderType.capitalize(),
                 "qty": str(size),
                 "price": str(price),
                 "timeInForce": "PostOnly" if force == 'post_only' else "GTC",
-                "positionIdx": 0,
+                "positionIdx": positionIdx,
                 "orderLinkId": clientOid,
-                "reduceOnly": reduce
             }
+            if not hedged:
+                # In hedge mode positionIdx alone conveys close intent (matches ccxt);
+                # reduceOnly is only meaningful in one-way mode.
+                params['reduceOnly'] = reduce
             response = self.session_auth.place_order(params)
             if self.is_success(response):
                 return response

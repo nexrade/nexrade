@@ -69,7 +69,10 @@ class HyperliquidFutureSdk(Base):
         self.symbol_to_asset = {}
         self.asset_to_symbol = {}
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        self.is_hedge_mode = True
+        # Hyperliquid has no hedge mode: clearinghouseState always reports
+        # positions as {"type": "oneWay"} and the order schema has no
+        # position-side field. One position per asset, full stop.
+        self.is_hedge_mode = False
 
     def is_success(self, json):
         """Check if API response is successful"""

@@ -102,7 +102,7 @@ class BingXFutureApi:
 
     def get_kline(self, params):
         """K-line / candlesticks. params: symbol, interval, startTime, endTime, limit."""
-        return self.public_request("GET", "/openApi/swap/v2/quote/kline", params)
+        return self.public_request("GET", "/openApi/swap/v2/quote/klines", params)
 
     def get_trades(self, params):
         """Recent market trades. params: symbol, limit."""

@@ -832,8 +832,10 @@ self._user_key(''),
         try:
             params = {}
             if startTime and endTime:
-                params['from'] = int(startTime / 1000)
-                params['to'] = int(endTime / 1000)
+                # KuCoin futures /api/v1/history-positions expects from/to in
+                # milliseconds (13-digit epoch), not seconds.
+                params['from'] = int(startTime)
+                params['to'] = int(endTime)
             if symbol:
                 params['symbol'] = symbol
             response = self.session_auth.get_position_history(params)

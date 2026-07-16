@@ -477,9 +477,10 @@ class CryptocomFutureSdk(Base):
         BTCUSDPERP. Note that Crypto.com perpetuals settle in USD (not
         USDT), so BTCUSD-PERP becomes BTCUSDPERP rather than BTCUSDT.
 
-        Crypto.com uses single-letter field names where c means last
-        price, b is bid, k is ask, h/l are 24h high/low, v is base
-        volume, a is quote volume, t is timestamp.
+        Crypto.com uses single-letter field names where a means the
+        latest trade price, b is best bid, k is best ask, h/l are 24h
+        high/low, v is base volume, vv is quote volume (value), c is
+        the 24h change percentage, t is timestamp.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -495,14 +496,14 @@ class CryptocomFutureSdk(Base):
                 self.normalize_ticker_record(
                     r,
                     symbol_keys=("i", "symbol", "instrument_name"),
-                    last_keys=("lastPrice", "k", "last", "price"),
+                    last_keys=("lastPrice", "a", "last", "price"),
                     bid_keys=("bidPrice", "b", "bid", "best_bid"),
-                    ask_keys=("askPrice", "a", "ask", "best_ask"),
+                    ask_keys=("askPrice", "k", "ask", "best_ask"),
                     high_keys=("highPrice", "h", "high"),
                     low_keys=("lowPrice", "l", "low"),
                     vol_keys=("volume", "v", "vol"),
-                    quote_vol_keys=("quoteVolume", "a", "quote_volume",
-                                    "volValue", "vv"),
+                    quote_vol_keys=("quoteVolume", "vv", "quote_volume",
+                                    "volValue"),
                     change_pct_keys=("priceChangePercent", "c", "changePct",
                                      "change_percent", "changeRate"),
                     ts_keys=("timestamp", "t", "time"),
@@ -735,7 +736,7 @@ class CryptocomFutureSdk(Base):
             if orderId:
                 params['order_id'] = str(orderId)
             elif clientOid:
-                params['client_oid'] = str(clientOid)
+                params['orig_client_oid'] = str(clientOid)
             else:
                 raise Exception("Null Id and Oid")
             response = self.session_auth.amend_order(params)

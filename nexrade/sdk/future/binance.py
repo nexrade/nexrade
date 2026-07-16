@@ -403,9 +403,6 @@ self._user_key(''), response, 30,
             response = self.session_auth.set_leverage(params)
             if self.is_success(response):
                 return response
-            # -4046 "no need to change leverage" — already set, treat as success
-            if isinstance(response, dict) and response.get('code') == -4046:
-                return response
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -598,10 +595,20 @@ self._user_key(''), response, 9999,
             sleep(1)
 
     def cancel_all_orders(self):
+        # Binance's DELETE /fapi/v1/allOpenOrders requires a `symbol` — there is
+        # which raises ArgumentsRequired without a symbol, and by the official
+        # docs listing `symbol` as mandatory). Fan out across every symbol with
+        # an open order so this still cancels everything account-wide.
         try:
-            result_cancel = self.session_auth.cancel_all_orders({})
-            if self.is_success(result_cancel):
-                return result_cancel
+            open_orders = self.session_auth.get_open_orders({})
+            if not self.is_success(open_orders):
+                raise Exception(open_orders)
+            symbols = sorted({o.get('symbol') for o in open_orders if o.get('symbol')})
+            results = []
+            for sym in symbols:
+                result_cancel = self.session_auth.cancel_all_orders({'symbol': sym})
+                results.append(result_cancel)
+            return results
         except Exception as e:
             return self.log_error(e)
 

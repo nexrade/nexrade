@@ -118,6 +118,9 @@ class WhiteBitFutureApi:
     def cancel_order(self, params):
         return self.sign_request('/api/v4/order/cancel', params)
 
+    def cancel_all_orders(self, params=None):
+        return self.sign_request('/api/v4/order/cancel/all', params)
+
     def get_open_orders(self, params=None):
         return self.sign_request('/api/v4/orders', params)
 

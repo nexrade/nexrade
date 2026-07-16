@@ -160,21 +160,25 @@ class HyperliquidFutureSdk(Base):
         if not self.is_success(symbol_details):
             return config
 
+        # Hyperliquid's `universe` entries only expose name/szDecimals/
+        # maxLeverage/onlyIsolated — there is no tickSize or minSize field.
+        # Price precision is derived as (MAX_DECIMALS - szDecimals), where
+        # MAX_DECIMALS is 6 for perpetuals, and the size step is 10**-szDecimals.
+        MAX_DECIMALS = 6
         universe = symbol_details.get('universe', [])
         for idx, item in enumerate(universe):
             symbol = item.get('name', '')
             sz_decimals = int(item.get('szDecimals', 0))
-
-            # Get tick size from string like "0.1" or "0.01"
-            tick_size_str = str(item.get('tickSize', '0.01'))
-            price_decimals = common.decimals_from_step(tick_size_str)
+            price_decimals = max(MAX_DECIMALS - sz_decimals, 0)
+            step_qty = 10 ** (-sz_decimals) if sz_decimals > 0 else 1.0
+            step_price = 10 ** (-price_decimals) if price_decimals > 0 else 1.0
 
             config[symbol] = {
                 'pricePrecision': price_decimals,
                 'qtyPrecision': sz_decimals,
-                'minStepPrice': float(tick_size_str),
-                'minStepQty': float(item.get('minSize', 0)),
-                'sizeMultiplier': float(item.get('minSize', 0)),
+                'minStepPrice': step_price,
+                'minStepQty': step_qty,
+                'sizeMultiplier': step_qty,
                 'mintradeUSDT': 10.0,  # Default minimum
                 'minLever': 1,
                 'maxLever': int(item.get('maxLeverage', 50)),
@@ -638,20 +642,26 @@ class HyperliquidFutureSdk(Base):
             
             if not orderId and not clientOid:
                 raise Exception("Need orderId or clientOid")
-            
-            # Get order details if needed
+
+            # Fetch the existing order so we preserve its direction and
+            # reduce-only intent. Hardcoding is_buy=True / reduce_only=False
+            # would flip a reduce-only SELL close into an opening BUY.
+            order = self.get_order(symbol, orderId, clientOid, -1)
+            if not self.is_success(order):
+                raise Exception(order)
             if not orderId:
-                order = self.get_order(symbol, None, clientOid, -1)
-                if self.is_success(order):
-                    orderId = order.get('oid')
-            
+                orderId = order.get('oid')
+            # Hyperliquid encodes side as "B" (bid/buy) or "A" (ask/sell).
+            is_buy = str(order.get('side', 'B')).upper() in ('B', 'BUY')
+            reduce_only = bool(order.get('reduceOnly', False))
+
             params = {
                 'order_id': orderId,
                 'asset_id': asset_id,
-                'is_buy': True,  # Will be determined from existing order
+                'is_buy': is_buy,
                 'size': common.float_to_str(newSize),
                 'price': common.float_to_str(newPrice),
-                'reduce_only': False,
+                'reduce_only': reduce_only,
                 'order_type': {'limit': {'tif': 'Gtc'}}
             }
             
@@ -730,11 +740,14 @@ class HyperliquidFutureSdk(Base):
             orders_id = []
             for single_order in all_order:
                 order_coin = single_order.get('coin', '')
-                order_side = single_order.get('side', '').upper()
+                # Hyperliquid encodes side as "B" (bid/buy) or "A" (ask/sell);
+                # map to canonical BUY/SELL before comparing.
+                raw_side = str(single_order.get('side', '')).upper()
+                order_side = {'B': 'BUY', 'A': 'SELL'}.get(raw_side, raw_side)
                 order_reduce = single_order.get('reduceOnly', False)
                 order_price = float(single_order.get('limitPx', 0))
                 order_id = single_order.get('oid')
-                
+
                 if order_coin != symbol:
                     continue
                 if order_side != side.upper():

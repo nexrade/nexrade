@@ -18,9 +18,13 @@ from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cac
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
 
+# HTX linear-swap kline periods: 1min/5min/15min/30min/60min/4hour/1day/
+# 1week/1mon. HTX has NO 3min/2hour/6hour/12hour periods, so they are
+# intentionally absent (must match get_klines' own map or normalize would
+# accept a timeframe that get_klines then sends raw and HTX rejects).
 _TIMEFRAME_MAP = {
-    '1m': '1min', '3m': '3min', '5m': '5min', '15m': '15min', '30m': '30min',
-    '1h': '60min', '2h': '2hour', '4h': '4hour', '6h': '6hour', '12h': '12hour',
+    '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min',
+    '1h': '60min', '4h': '4hour',
     '1d': '1day', '1w': '1week', '1M': '1mon',
 }
 
@@ -586,7 +590,10 @@ class HTXFutureSdk(Base):
 
     def loop_cancel(self, symbol, orderid):
         cancel_status = self.error_message
-        terminal_states = {4, 5, 6, 7}  # cancelled / filled / cancelling
+        # HTX order status: 4 = partial-filled (STILL OPEN), 5 = partial-filled
+        # then canceled, 6 = fully filled, 7 = canceled. Only 5/6/7 are terminal;
+        # status 4 still needs cancelling.
+        terminal_states = {5, 6, 7}
         while cancel_status == self.error_message:
             order = self.get_order(symbol, orderid)
             if self.is_success(order):
@@ -618,7 +625,10 @@ class HTXFutureSdk(Base):
                     continue
                 order_side = single_order.get('direction', '').upper()
                 order_offset = single_order.get('offset', '')
-                order_reduce = order_offset == 'close'
+                # Hedge mode marks a close with offset=='close'; one-way mode
+                # uses offset=='both' + reduce_only=1. Honour both so reduce
+                # orders are detected regardless of position mode.
+                order_reduce = (order_offset == 'close') or bool(single_order.get('reduce_only', 0))
                 if order_side != side.upper():
                     continue
                 if order_reduce != reduce:

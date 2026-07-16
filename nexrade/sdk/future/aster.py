@@ -161,8 +161,10 @@ class AsterFutureSdk(Base):
                     tick_size = float(f.get('tickSize', 0.01))
                 elif f.get('filterType') == 'LOT_SIZE':
                     min_qty = float(f.get('minQty', 0.001))
-                elif f.get('filterType') == 'MIN_NOTIONAL':
-                    min_notional = float(f.get('minNotional', 10.0))
+                elif f.get('filterType') in ('MIN_NOTIONAL', 'NOTIONAL'):
+                    # Binance-futures (and Aster, its clone) name the field
+                    # `notional`; spot uses `minNotional`. Read both.
+                    min_notional = float(f.get('notional', f.get('minNotional', 10.0)))
 
             config[symbol] = {
                 'pricePrecision': price_precision,

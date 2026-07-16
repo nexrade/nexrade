@@ -236,16 +236,26 @@ class HyperliquidFutureApi:
     # ── Position & Account ──
 
     def get_positions(self, params):
-        """Get open positions"""
+        """Get open positions.
+
+        ``clearinghouseState`` is the current request type for a perp
+        account summary (``userState`` is the deprecated alias). Returns
+        ``assetPositions`` + margin summary.
+        """
         return self.public_request("/info", {
-            "type": "userState",
+            "type": "clearinghouseState",
             "user": params.get("user", self.api_key)
         })
 
     def get_open_orders(self, params):
-        """Get open orders"""
+        """Get open orders.
+
+        Uses ``frontendOpenOrders`` (not plain ``openOrders``) because only
+        the frontend variant carries ``reduceOnly`` and ``cloid`` — fields
+        the SDK relies on in get_order / cancel_side_orders.
+        """
         return self.public_request("/info", {
-            "type": "openOrders",
+            "type": "frontendOpenOrders",
             "user": params.get("user", self.api_key)
         })
 
@@ -260,9 +270,13 @@ class HyperliquidFutureApi:
         return self.sign_request("/exchange", {"action": action})
 
     def get_wallet_balance(self, params):
-        """Get wallet balance"""
+        """Get wallet balance.
+
+        ``clearinghouseState`` (current type; ``userState`` is deprecated)
+        carries the margin summary / withdrawable balance.
+        """
         return self.public_request("/info", {
-            "type": "userState",
+            "type": "clearinghouseState",
             "user": params.get("user", self.api_key)
         })
 

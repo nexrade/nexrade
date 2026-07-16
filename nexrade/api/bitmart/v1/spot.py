@@ -274,7 +274,6 @@ class BitmartSpotApi:
         """Make withdrawal """
         return self.sign_request('POST', '/spot/v1/submit_withdraw', params)
 
-    # Additional CCXT-style methods
     def fetch_deposit_withdraw_fees(self, params=None):
         """Get deposit/withdrawal fees"""
         return self.sign_request('GET', '/spot/v1/withdraw_charge', params)

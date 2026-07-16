@@ -463,7 +463,7 @@ class CoinexFutureSdk(Base):
                     bid_keys=('bidPrice', 'bid1_price', 'bestBidPrice', 'bid'),
                     ask_keys=('askPrice', 'ask1_price', 'bestAskPrice', 'ask'),
                     vol_keys=('volume', 'volume24h', 'vol'),
-                    quote_vol_keys=('quoteVolume', 'amount24h', 'amount', 'qv'),
+                    quote_vol_keys=('quoteVolume', 'value', 'amount24h', 'amount', 'qv'),
                     change_keys=('priceChange', 'sign', 'change'),
                     change_pct_keys=('priceChangePercent', 'changePct',
                                      'change_percent'),
@@ -514,8 +514,8 @@ class CoinexFutureSdk(Base):
                     float(c.get('high', 0)),
                     float(c.get('low', 0)),
                     float(c.get('close', 0)),
-                    float(c.get('volume', 0)),
                     float(c.get('value', 0)),
+                    float(c.get('volume', 0)),
                     0,
                 ])
             return sorted(normalized, key=lambda x: x[0])
@@ -770,6 +770,8 @@ class CoinexFutureSdk(Base):
                 params['market'] = symbol
             if startTime:
                 params['start_time'] = int(startTime)
+            if endTime:
+                params['end_time'] = int(endTime)
             response = self.session_auth.get_finished_position(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)

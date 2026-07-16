@@ -234,12 +234,16 @@ class GateFutureSdk(Base):
                     if timestamp > 0 and timestamp < 10000000000:
                         timestamp = timestamp * 1000
 
+                    # Gate futures public trades carry NO `side` field; the
+                    # taker side is encoded as the sign of `size` (buy=+,
+                    # sell=-). A negative size == a sell-side (maker was buyer).
+                    raw_size = float(trade.get('size', 0))
                     normalized.append({
                         'price': float(trade.get('price', 0)),
                         # size is signed (buy=+, sell=-); magnitude is the qty.
-                        'quantity': abs(float(trade.get('size', 0))),
+                        'quantity': abs(raw_size),
                         'timestamp': int(timestamp),
-                        'is_buyer_maker': trade.get('side', '').lower() == 'sell'
+                        'is_buyer_maker': raw_size < 0
                     })
                 except (KeyError, ValueError, TypeError):
                     continue
@@ -442,18 +446,16 @@ class GateFutureSdk(Base):
                 symbol = r.get('contract')
                 if symbol:
                     r = {**r, 'symbol': self.clean_symbol(symbol)}
-                # Gate returns change_percentage as a decimal (e.g. 0.0123 = +1.23%);
-                # the unified schema expects a percent (e.g. 1.23), so multiply.
-                cp = r.get('change_percentage')
-                if cp is not None:
-                    r = {**r, 'priceChangePercent': float(cp) * 100}
+                # Gate returns change_percentage already as a percent value
+                # (e.g. "-7.45" = -7.45%), so feed it straight through without
+                # rescaling. https://www.gate.com/docs/developers/apiv4/en/
                 rec = self.normalize_ticker_record(
                     r,
                     symbol_keys=('symbol', 'contract'),
                     vol_keys=('volume', 'volume_24h', 'v'),
                     quote_vol_keys=('quoteVolume', 'volume_24h_quote',
                                     'amount', 'qv'),
-                    change_pct_keys=('priceChangePercent',),
+                    change_pct_keys=('change_percentage', 'priceChangePercent'),
                     ts_keys=('timestamp', 'ts', 't'),
                 )
                 if rec:
@@ -464,17 +466,20 @@ class GateFutureSdk(Base):
 
     def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
         try:
-            timeframe_map = {
-                '1m': 1, '5m': 5, '15m': 15, '30m': 30,
-                '1h': 60, '2h': 120, '4h': 240, '6h': 360, '8h': 480, '12h': 720,
-                '1d': 1440, '1w': 10080
+            # Gate futures candlesticks expect named intervals
+            # (10s,1m,5m,15m,30m,1h,4h,8h,1d,7d); minute strings like
+            # "120m"/"240m" are rejected for hour+ timeframes.
+            native_interval_map = {
+                '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m',
+                '1h': '1h', '4h': '4h', '8h': '8h',
+                '1d': '1d', '1w': '1w'
             }
-            granularity = timeframe_map.get(timeframe, 1)
+            native_interval = native_interval_map.get(timeframe, '1m')
             from_time = int(start_time / 1000)
             to_time = int(end_time / 1000)
             candlestick_params = {
                 'contract': symbol,
-                'interval': str(granularity) + 'm',
+                'interval': native_interval,
                 'from_time': from_time,
                 'to_time': to_time
             }

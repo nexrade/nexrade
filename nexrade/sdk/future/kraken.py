@@ -470,14 +470,26 @@ self._user_key(''), response, 30,
             return self.log_error(e)
 
     def cancel_orders(self, symbol, orderId=None, clientOid=None):
-        # Kraken's batch endpoint cancels every order on the symbol; orderId/clientOid
-        # lists are ignored. Use cancel_order for a single-order cancel.
+        # Cancel only the specified orders. Kraken's cancel-all endpoint would
+        # wipe EVERY order on the symbol, so iterate the id/cliOrdId lists and
+        # cancel each individually (batch-cancel-by-id semantics).
+        # Use cancel_all_orders() for an intentional cancel-all.
         try:
-            params = {'symbol': self.reformat_symbol(symbol)}
-            response = self.session_auth.cancel_all_orders(params)
-            if self.is_success(response):
-                return response
-            raise Exception(response)
+            orderId = orderId or []
+            clientOid = clientOid or []
+            if len(orderId) == 0 and len(clientOid) == 0:
+                raise Exception("Null Id and Oid")
+            results = []
+            if len(orderId) > 0:
+                for oid in orderId:
+                    results.append(self.session_auth.cancel_order({'order_id': str(oid)}))
+            else:
+                for coid in clientOid:
+                    results.append(self.session_auth.cancel_order({'cliOrdId': str(coid)}))
+            for result in results:
+                if self.is_success(result):
+                    return {'result': 'success', 'data': results}
+            return self.error_message
         except Exception as e:
             return self.log_error(e)
 
@@ -571,9 +583,13 @@ self._user_key(''), response, 30,
                     r = {**r, 'symbol': self.clean_symbol(self.unformat_symbol(native))}
                 rec = self.normalize_ticker_record(
                     r,
-                    vol_keys=('volume', 'volume24h', 'v'),
-                    quote_vol_keys=('quoteVolume', 'volumeQuote', 'amount', 'qv'),
-                    change_keys=('priceChange', 'change24h', 'change'),
+                    open_keys=('openPrice', 'open24h', 'open'),
+                    # Kraken derivatives ticker uses vol24h (base volume) and
+                    # volumeQuote (quote volume); change24h is the 24h PERCENT
+                    # change, so it must not feed the absolute-change slot.
+                    vol_keys=('vol24h', 'volume', 'volume24h', 'v'),
+                    quote_vol_keys=('volumeQuote', 'quoteVolume', 'amount', 'qv'),
+                    change_keys=('priceChange', 'change'),
                     change_pct_keys=('priceChangePercent', 'change24h',
                                      'changePct', 'change_percent'),
                     ts_keys=('timestamp', 'ts', 't', 'lastTime'),

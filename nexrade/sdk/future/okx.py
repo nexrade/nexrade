@@ -527,14 +527,19 @@ class OkxFutureSdk(Base):
                 ts = int(c[0])
                 if ts < 10**12:
                     ts *= 1000
+                # OKX candle fields: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm].
+                # vol (index 5) is raw contract count; volCcy (index 6) is the
+                # base-currency amount. parse_ohlcv uses volCcy (index 6) as
+                # "volume" for non-spot markets, matching the base-volume convention
+                # every other exchange SDK in this repo uses for unified index 5.
                 normalized.append([
                     ts,
                     float(c[1]),
                     float(c[2]),
                     float(c[3]),
                     float(c[4]),
-                    float(c[5]),
                     float(c[6]) if len(c) > 6 else 0.0,
+                    float(c[7]) if len(c) > 7 else 0.0,
                     0,
                 ])
             return sorted(normalized, key=lambda x: x[0])
@@ -612,9 +617,25 @@ class OkxFutureSdk(Base):
 
     def cancel_all_orders(self):
         try:
-            result_cancel = self.session_auth.batch_cancel_order({})
-            if self.is_success(result_cancel):
-                return result_cancel
+            pending = self.get_pending_orders()
+            if not self.is_success(pending):
+                raise Exception(pending)
+            orders = pending.get('data', [])
+            batch_params = [
+                {"instId": o['instId'], "ordId": o['ordId']}
+                for o in orders if o.get('instId') and o.get('ordId')
+            ]
+            if not batch_params:
+                return {"code": "0", "data": [], "msg": ""}
+            results = []
+            # OKX cancel-batch-orders accepts a JSON array of order objects,
+            # max 20 per request (see docs-v5 Cancel multiple orders).
+            for i in range(0, len(batch_params), 20):
+                chunk = batch_params[i:i + 20]
+                result_cancel = self.session_auth.batch_cancel_order(chunk)
+                if self.is_success(result_cancel):
+                    results.extend(result_cancel.get('data', []))
+            return {"code": "0", "data": results, "msg": ""}
         except Exception as e:
             return self.log_error(e)
 

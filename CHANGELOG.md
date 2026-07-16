@@ -4,6 +4,64 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] — 2026-07-16
+
+### Fixed
+
+- **`cancel_all_orders` corrected across 6 futures SDKs** where the raw call
+  either errored or silently cancelled nothing:
+  - `binance` — `DELETE /fapi/v1/allOpenOrders` requires a `symbol`; now fans
+    out across every symbol that has an open order so the call still cancels
+    account-wide.
+  - `bybit` — V5 `category=linear` requires one of `symbol`/`baseCoin`/
+    `settleCoin`; now sends `settleCoin='USDT'` (was erroring 10001).
+  - `okx` — replaced the empty `batch_cancel_order({})` (a no-op) with a real
+    fan-out over pending orders, chunked at 20 per request per the docs.
+  - `phemex` — dropped the bogus `{'symbol': 'all'}` param.
+  - `whitebit` — now calls the new `cancel_all_orders` endpoint with
+    `type=['futures']` instead of `cancel_order({})`.
+  - `kraken` — `cancel_orders(symbol, orderId, clientOid)` now cancels only the
+    listed orders individually instead of wiping every order on the symbol; the
+    account-wide behavior moved to `cancel_all_orders()`.
+- **New API endpoint** `WhiteBitFutureApi.cancel_all_orders`
+  (`POST /api/v4/order/cancel/all`).
+- **Cancel-by-client-id used the wrong field on 3 exchanges** — `bitget`
+  (`clientOid`, not `orderId`), `cryptocom` (`orig_client_oid`), and `whitebit`
+  `get_order` now resolves by scanning open orders then executed history.
+- **Hyperliquid**:
+  - `get_positions` / `get_wallet_balance` now use `clearinghouseState`
+    (the deprecated `userState` alias was returning stale/empty summaries).
+  - `get_open_orders` uses `frontendOpenOrders` so `reduceOnly`/`cloid` are
+    present for `get_order`/`cancel_side_orders`.
+  - `modify_order` preserves the existing order's side and `reduceOnly` instead
+    of hardcoding `is_buy=True`/`reduce_only=False` (which flipped a reduce-only
+    SELL close into an opening BUY).
+  - `cancel_side_orders` maps Hyperliquid's `B`/`A` side codes to `BUY`/`SELL`.
+  - precision derived as `MAX_DECIMALS(6) - szDecimals` since `universe` entries
+    expose no `tickSize`/`minSize`.
+- **Kline / interval fixes**:
+  - `bingx` API kline path corrected to `/openApi/swap/v2/quote/klines`.
+  - `gate` futures klines now send named intervals (`1h`,`4h`,`8h`,`1d`,`1w`)
+    instead of rejected minute strings like `120m`/`240m`.
+  - `htx` `_TIMEFRAME_MAP` pruned to periods HTX actually supports (removed
+    `3m`/`2h`/`6h`/`12h`); `loop_cancel` terminal states fixed to `{5,6,7}`
+    (status 4 is partial-filled and still open).
+  - `whitebit` klines convert `start`/`end` to seconds and omit them when unset.
+- **Ticker / OHLCV normalization fixes** — `gate` change-percent no longer
+  double-scaled; `coinex`, `cryptocom`, `kraken`, `okx` volume/price field
+  mappings corrected (base vs quote volume, bid/ask/last single-letter fields,
+  OKX `volCcy` base-volume convention).
+- **`gate` futures trades** derive taker side from the sign of `size` (public
+  trades carry no `side` field).
+- **`bitget` `modify_order`** auto-generates `newClientOid` when omitted (Bitget
+  requires it on every call).
+- **`binance` `set_leverage`** no longer special-cases `-4046`.
+- **`aster`** reads the futures `NOTIONAL`/`notional` min-notional field.
+- **`coinex`** finished-position query now forwards `end_time`.
+- **`kucoin`** position-history `from`/`to` sent in milliseconds.
+- **`phemex`** orderbook/trade price scale defaults to `0` (PerpetualV2
+  USDT-margined contracts report plain decimals, not legacy Ep-scaling).
+
 ## [0.1.7] — 2026-07-15
 
 ### Added

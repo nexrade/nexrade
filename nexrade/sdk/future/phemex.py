@@ -197,8 +197,12 @@ class PhemexFutureSdk(Base):
             raw_bids = book.get('bids', [])
             raw_asks = book.get('asks', [])
 
-            # Get price scale for this symbol
-            scale = self.price_scale.get(symbol, 8)
+            # Get price scale for this symbol. Modern USDT-margined perpetuals
+            # (PerpetualV2) report priceScale=0 (plain decimal priceRp, no
+            # scaling) — that's the common case here, so default to 0 rather
+            # than assuming legacy Ep-scaled contracts when get_precision()
+            # hasn't populated self.price_scale yet.
+            scale = self.price_scale.get(symbol, 0)
             price_div = 10 ** scale
 
             # Convert scaled prices to float
@@ -538,7 +542,9 @@ class PhemexFutureSdk(Base):
                 return self.error_message
             data = response.get('data', {}) or {}
             rows = data.get('rows', []) if isinstance(data, dict) else []
-            scale = self.price_scale.get(symbol, 8) if hasattr(self, 'price_scale') else 8
+            # See get_orderbook_normalize: PerpetualV2 (USDT-margined) contracts
+            # report priceScale=0 (plain decimal), so default to 0 rather than 8.
+            scale = self.price_scale.get(symbol, 0) if hasattr(self, 'price_scale') else 0
             try:
                 price_div = 10 ** int(scale)
             except Exception:
@@ -621,7 +627,7 @@ class PhemexFutureSdk(Base):
 
     def cancel_all_orders(self):
         try:
-            params = {'symbol': 'all'}
+            params = {}
             result_cancel = self.session_auth.cancel_all_orders(params)
             if self.is_success(result_cancel):
                 return result_cancel

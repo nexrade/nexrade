@@ -369,7 +369,7 @@ class BitgetFutureSdk(Base):
             if len(orderId) > 0:
                 orderIdList = [{"orderId": str(id)} for id in orderId]
             elif len(clientOid) > 0:
-                orderIdList = [{"orderId": str(id)} for id in clientOid]
+                orderIdList = [{"clientOid": str(id)} for id in clientOid]
             else:
                 raise Exception("Null Id and Oid")
             params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'marginCoin': 'USDT', 'orderIdList': orderIdList}
@@ -654,6 +654,10 @@ class BitgetFutureSdk(Base):
 
     def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
         try:
+            if newClientOid is None:
+                # Bitget requires newClientOid on every modify-order call; auto-generate
+                # one when the caller doesn't supply it 
+                newClientOid = str(common.random_digits(10))
             params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'newPrice': newPrice, 'newClientOid': newClientOid, 'newSize': newSize}
             if orderId:
                 params['orderId'] = orderId

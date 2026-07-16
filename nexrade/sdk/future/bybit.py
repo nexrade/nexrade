@@ -273,7 +273,6 @@ class BybitFutureSdk(Base):
                 "orderLinkId": clientOid,
             }
             if not hedged:
-                # In hedge mode positionIdx alone conveys close intent (matches ccxt);
                 # reduceOnly is only meaningful in one-way mode.
                 params['reduceOnly'] = reduce
             response = self.session_auth.place_order(params)
@@ -541,7 +540,10 @@ class BybitFutureSdk(Base):
 
     def cancel_all_orders(self):
         try:
-            params = {'category': 'linear'}
+            # Bybit V5 requires one of symbol/baseCoin/settleCoin for
+            # category=linear (confirmed by official docs  which
+            # defaults settleCoin to 'USDT'). Without it the call errors 10001.
+            params = {'category': 'linear', 'settleCoin': 'USDT'}
             result_cancel = self.session_auth.cancel_all_orders(params)
             if self.is_success(result_cancel):
                 return result_cancel

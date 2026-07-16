@@ -230,7 +230,7 @@ class WhiteBitFutureSdk(Base):
                 return cacheDict['value']
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'market': re_symbol, 'type': 'buy'}
+            params = {'market': re_symbol}
             response = self.session_unauth.get_trades(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol, response, 60)
@@ -338,18 +338,39 @@ class WhiteBitFutureSdk(Base):
                     return cacheDict['value']
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'market': re_symbol}
-            if orderId is not None:
-                params['orderId'] = int(orderId) if str(orderId).isdigit() else orderId
-            elif clientOid is not None:
-                params['clientOrderId'] = clientOid
-            else:
+            target_id = str(orderId) if orderId is not None else None
+            target_oid = str(clientOid) if clientOid is not None else None
+            if target_id is None and target_oid is None:
                 raise Exception("Null Id and Oid")
-            response = self.session_auth.get_order(params)
-            if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), response, 300)
-                return response
-            raise Exception(response)
+
+            def _match(o):
+                if not isinstance(o, dict):
+                    return False
+                if target_id is not None and str(o.get('orderId', o.get('id', ''))) == target_id:
+                    return True
+                if target_oid is not None and str(o.get('clientOrderId', '')) == target_oid:
+                    return True
+                return False
+
+            # Active orders first: /api/v4/orders returns a flat list of open orders.
+            active = self.session_auth.get_open_orders({'market': re_symbol})
+            if isinstance(active, list):
+                for o in active:
+                    if _match(o):
+                        self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), o, 300)
+                        return o
+
+            # Fall back to executed history: object keyed by market -> list of orders.
+            history = self.session_auth.get_order_history({'market': re_symbol})
+            if isinstance(history, dict):
+                for _market, orders in history.items():
+                    if not isinstance(orders, list):
+                        continue
+                    for o in orders:
+                        if _match(o):
+                            self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), o, 300)
+                            return o
+            raise Exception(active if not self.is_success(active) else history)
         except Exception as e:
             return self.log_error(e)
 
@@ -468,8 +489,9 @@ class WhiteBitFutureSdk(Base):
                     open_keys=('openPrice', 'open_price', 'open'),
                     high_keys=('highPrice', 'high_price', 'high'),
                     low_keys=('lowPrice', 'low_price', 'low'),
-                    vol_keys=('volume', 'vol'),
-                    quote_vol_keys=('quoteVolume', 'volume_quote', 'amount', 'qv'),
+                    vol_keys=('volume', 'vol', 'stock_volume', 'base_volume'),
+                    quote_vol_keys=('quoteVolume', 'volume_quote', 'money_volume',
+                                    'quote_volume', 'amount', 'qv'),
                     change_keys=('priceChange', 'change'),
                     change_pct_keys=('priceChangePercent', 'change_percent',
                                      'changePct'),
@@ -484,13 +506,17 @@ class WhiteBitFutureSdk(Base):
     def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
         try:
             re_symbol = self.reformat_symbol(symbol)
+            start_ms = self._to_ms(start_time)
+            end_ms = self._to_ms(end_time)
             params = {
                 'market': re_symbol,
                 'interval': timeframe,
-                'start': int(start_time),
-                'end': int(end_time),
                 'limit': int(limit),
             }
+            if start_ms:
+                params['start'] = int(start_ms / 1000)
+            if end_ms:
+                params['end'] = int(end_ms / 1000)
             response = self.session_unauth.get_kline(params)
             if self.is_success(response):
                 return response
@@ -622,7 +648,7 @@ class WhiteBitFutureSdk(Base):
 
     def cancel_all_orders(self):
         try:
-            result_cancel = self.session_auth.cancel_order({})
+            result_cancel = self.session_auth.cancel_all_orders({'type': ['futures']})
             if self.is_success(result_cancel):
                 return result_cancel
         except Exception as e:

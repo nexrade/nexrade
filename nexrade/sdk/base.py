@@ -14,6 +14,8 @@ from nexrade.utils.normalize import (
     normalize_ticker_record,
     unwrap_tickers_response,
     clean_symbol,
+    normalize_position_record,
+    unwrap_positions_response,
 )
 
 
@@ -217,6 +219,8 @@ class Base:
     normalize_ticker_record = staticmethod(normalize_ticker_record)
     unwrap_tickers_response = staticmethod(unwrap_tickers_response)
     clean_symbol = staticmethod(clean_symbol)
+    normalize_position_record = staticmethod(normalize_position_record)
+    unwrap_positions_response = staticmethod(unwrap_positions_response)
 
     def sleep_custom(self, seconds, multi=1, step=5):
         seconds = int(seconds * multi)

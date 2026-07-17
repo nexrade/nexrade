@@ -146,6 +146,46 @@ class BitmartFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # Bitmart: size is unsigned; position_type is numeric
+                    # (1=long, 2=short).
+                    rec = self.normalize_position_record(
+                        r,
+                        size_keys=('current_amount',),
+                        side_from_sign=False,
+                        side_keys=('position_type',),
+                        side_map={'1': 'long', '2': 'short', 1: 'long', 2: 'short'},
+                        entry_keys=('entry_price',),
+                        mark_keys=('mark_price',),
+                        leverage_keys=('leverage',),
+                        pnl_keys=('unrealized_value', 'unrealisedPnl'),
+                        notional_keys=('current_value', 'position_value'),
+                        margin_mode_keys=('margin_type',),
+                        margin_mode_map={'1': 'long', '2': 'short'},
+                        ts_keys=('timestamp', 'update_time'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=50, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

@@ -160,6 +160,36 @@ class WhiteBitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(raw)
+            out = []
+            for r in records:
+                try:
+                    # Whitebit has no explicit ``side`` field; ``amount`` is signed.
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('market',),
+                        size_keys=('amount',),
+                        mark_keys=('mark_price', 'markPrice'),
+                        liq_keys=('liquidationPrice', 'liquidation_price'),
+                        notional_keys=('margin', 'value', 'position_value'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

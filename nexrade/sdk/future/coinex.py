@@ -138,6 +138,42 @@ class CoinexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # CoinEx: signed ``amount`` (key alias close_avbl).
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('market',),
+                        size_keys=('close_avbl', 'amount'),
+                        side_keys=('side',),
+                        side_map={'long': 'long', 'short': 'short'},
+                        entry_keys=('avg_price',),
+                        mark_keys=('mark_price',),
+                        leverage_keys=('leverage',),
+                        notional_keys=('settle_value', 'position_value', 'value'),
+                        margin_mode_keys=('margin_mode',),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=50, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

@@ -450,6 +450,63 @@ class HyperliquidFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            # Hyperliquid's clearinghouseState wraps each position under
+            # ``assetPositions[i].position``, and leverage lives under
+            # ``position.leverage.{value,type}``. We flatten inline before
+            # calling the shared helper so it stays flat-in/flat-out.
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('assetPositions',)],
+            )
+            flat = []
+            for e in records:
+                if not isinstance(e, dict):
+                    continue
+                p = e.get('position')
+                if not isinstance(p, dict):
+                    continue
+                lev = p.get('leverage') or {}
+                lev_val = lev.get('value') if isinstance(lev, dict) else None
+                lev_type = lev.get('type') if isinstance(lev, dict) else ''
+                flat.append({
+                    **p,
+                    'leverageValue': lev_val,
+                    'marginModeType': lev_type,
+                })
+            out = []
+            for r in flat:
+                try:
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('coin',),
+                        size_keys=('szi',),
+                        side_from_sign=True,
+                        entry_keys=('entryPx',),
+                        mark_keys=('markPx', 'mark_price'),
+                        leverage_keys=('leverageValue',),
+                        pnl_keys=('unrealizedPnl', 'unrealisedPnl'),
+                        liq_keys=('liquidationPx',),
+                        notional_keys=('positionValue', 'value', 'notional'),
+                        margin_mode_keys=('marginModeType',),
+                        margin_mode_map={'cross': 'cross', 'isolated': 'isolated'},
+                        ts_keys=('updatedTime', 'updateTime', 'timestamp'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_historical_position(self, symbol=None, startTime=None, endTime=None, limit=100, delay=-1):
         """Get historical position/PnL data"""
         cache_key = self._user_key(symbol or '')

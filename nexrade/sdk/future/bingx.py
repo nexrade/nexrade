@@ -450,6 +450,35 @@ class BingXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',), ('data', 'positions')],
+            )
+            out = []
+            for r in records:
+                try:
+                    rec = self.normalize_position_record(
+                        r,
+                        side_keys=('positionSide', 'side'),
+                        pnl_keys=('unrealizedProfit', 'unRealizedProfit', 'upl', 'unrealisedPnl'),
+                        notional_keys=('positionValue', 'notional', 'value'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     # ── orders ──────────────────────────────────────────────────────────
     def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         try:

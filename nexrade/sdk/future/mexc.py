@@ -132,6 +132,45 @@ class MexcFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # MEXC: size is unsigned; positionType numeric (1=long, 2=short);
+                    # openType numeric (1=isolated, 2=cross).
+                    rec = self.normalize_position_record(
+                        r,
+                        size_keys=('holdVol', 'total', 'size'),
+                        side_from_sign=False,
+                        side_keys=('positionType', 'holdSide'),
+                        side_map={'1': 'long', '2': 'short', 1: 'long', 2: 'short',
+                                  'long': 'long', 'short': 'short'},
+                        entry_keys=('openAvgPrice', 'holdAvgPrice'),
+                        mark_keys=(),  # mexc futures have no mark_price in position payload
+                        notional_keys=(),  # and no notional either
+                        margin_mode_keys=('openType',),
+                        margin_mode_map={'1': 'isolated', '2': 'cross'},
+                        ts_keys=('updateTime', 'updatedAt'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=150, precision='step0', delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

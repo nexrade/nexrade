@@ -317,6 +317,20 @@ class Futures(Base):
         valid = [n for n in targets if n in self._clients and hasattr(self._clients[n], 'get_ticker_normalize')]
         return self._run_parallel(lambda client, _: client.get_ticker_normalize(), valid)
 
+    def all_positions_normalize(self, candidates: list = None) -> dict:
+        """Returns ``{exchange: [normalized_position, ...]}`` across auth exchanges.
+
+        Each position dict conforms to the unified nexrade position schema (see
+        ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``). Only exchanges
+        with credentials AND a ``my_position_normalize`` method are queried.
+        Exchanges that fail (network / no method / no creds) are silently
+        omitted from the result dict.
+        """
+        targets = [self._resolve(e) for e in candidates] if candidates else list(self._clients)
+        valid = [n for n in targets if n in self._clients and n in self._auth
+                 and hasattr(self._clients[n], 'my_position_normalize')]
+        return self._run_parallel(lambda client, _: client.my_position_normalize(), valid)
+
     # ── Config builder ──────────────────────────────────────────────────────
     def _build_config(self, exchange: str, env_data: dict, shared: dict,
                       account_map: dict, prefix: str) -> dict:

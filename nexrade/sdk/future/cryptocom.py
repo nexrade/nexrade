@@ -154,6 +154,44 @@ class CryptocomFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('result', 'data'), ('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # Crypto.com futures: signed ``quantity`` carries side, but
+                    # ``position_side`` is also explicit. No leverage field.
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('instrument_name',),
+                        size_keys=('quantity',),
+                        side_keys=('side', 'position_side'),
+                        entry_keys=('open_price', 'cost_open', 'entry_price'),
+                        mark_keys=('mark_price', 'markPrice'),
+                        leverage_keys=(),  # crypto.com futures don't expose leverage in position
+                        notional_keys=('notional', 'position_value'),
+                        margin_mode_keys=('margin_type',),
+                        margin_mode_map={'isolated': 'isolated', 'cross': 'cross'},
+                        ts_keys=('update_time',),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=50, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

@@ -173,6 +173,45 @@ self._user_key(''), response, 30,
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('openPositions',), ('result',), ('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # Kraken Futures wraps the actual fields under
+                    # ``raw['position']`` — nested_key merges them up before
+                    # the helper reads.
+                    rec = self.normalize_position_record(
+                        r,
+                        nested_key='position',
+                        size_keys=('size',),
+                        side_from_sign=False,
+                        side_keys=('side', 'posSide'),
+                        side_map={'long': 'long', 'short': 'short'},
+                        entry_keys=('price', 'entryPrice'),
+                        leverage_keys=('maxFixedLeverage', 'leverage'),
+                        pnl_keys=('pnl', 'unrealisedFunding', 'unrealisedPnl'),
+                        notional_keys=('positionValue', 'value', 'notional', 'marketValue'),
+                        ts_keys=('fillTime', 'timestamp', 'updateTime'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=150, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(

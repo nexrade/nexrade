@@ -143,6 +143,45 @@ class BitgetFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # Bitget: size is unsigned; side is explicit holdSide (long/short).
+                    rec = self.normalize_position_record(
+                        r,
+                        size_keys=('total', 'openTotalPos', 'size'),
+                        side_from_sign=False,
+                        side_keys=('holdSide', 'side'),
+                        side_map={'long': 'long', 'short': 'short'},
+                        entry_keys=('openPriceAvg', 'openAvgPrice', 'avgPrice'),
+                        mark_keys=('markPrice', 'mark_price'),
+                        leverage_keys=('leverage',),
+                        pnl_keys=('unrealizedPL', 'unrealisedPnl'),
+                        notional_keys=('marketValue', 'positionValue', 'notional'),
+                        margin_mode_keys=('marginMode',),
+                        margin_mode_map={'crossed': 'cross'},
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
+
     def get_orderbook(self, symbol, limit=150, precision='step0', delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

@@ -419,6 +419,33 @@ class AsterFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(raw)
+            out = []
+            for r in records:
+                try:
+                    rec = self.normalize_position_record(
+                        r,
+                        side_keys=('positionSide',),
+                        side_map={'both': None, None: '', 'long': 'long', 'short': 'short'},
+                        margin_mode_map={'crossed': 'cross'},
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_historical_position(self, symbol=None, startTime=None, endTime=None, limit=100, delay=-1):
         """Get historical position/PnL data"""
         cache_key = self._user_key(symbol or '')

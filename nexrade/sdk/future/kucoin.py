@@ -158,6 +158,45 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # KuCoin: signed ``currentQty`` carries side; marginMode is
+                    # string CROSS/ISOLATED; crossMode is a bool fallback.
+                    rec = self.normalize_position_record(
+                        r,
+                        size_keys=('currentQty',),
+                        leverage_keys=('realLeverage', 'leverage'),
+                        notional_keys=('markValue', 'posCost', 'positionValue'),
+                        margin_mode_keys=('marginMode', 'crossMode'),
+                        margin_mode_map={
+                            'CROSS': 'cross', 'ISOLATED': 'isolated',
+                            'cross': 'cross', 'isolated': 'isolated',
+                            True: 'isolated', False: 'cross',
+                        },
+                        ts_keys=('updatedTime', 'updateTime', 'timestamp'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
+
     def get_orderbook(self, symbol, limit=150, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

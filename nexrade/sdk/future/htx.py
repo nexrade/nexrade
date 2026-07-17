@@ -148,6 +148,45 @@ class HTXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # HTX: size is unsigned; side is explicit direction buy/sell.
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('contract_code',),
+                        size_keys=('volume', 'hold_amount'),
+                        side_from_sign=False,
+                        side_keys=('direction',),
+                        side_map={'buy': 'long', 'sell': 'short'},
+                        entry_keys=('cost_open', 'open_avg_price', 'avg_price'),
+                        mark_keys=('mark_price', 'last_price'),
+                        leverage_keys=('lever_rate',),
+                        pnl_keys=('profit_unreal',),
+                        notional_keys=('position_value', 'value', 'notional'),
+                        margin_mode_keys=('margin_mode', 'margin_type'),
+                        ts_keys=('updated_at', 'update_time'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     # ── Market Data ───────────────────────────────────────────────────────
 
     def get_orderbook(self, symbol, limit=20, delay=-1):

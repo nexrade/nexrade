@@ -152,6 +152,40 @@ class OkxFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # OKX: instId is ``BTC-USDT-SWAP``; ``pos`` is signed;
+                    # ``posSide`` is net/long/short; ``mgnMode`` is the string
+                    # 'cross' or 'isolated'.
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('instId',),
+                        leverage_keys=('lever', 'leverage'),
+                        liq_keys=('liqPx', 'liquidationPrice'),
+                        notional_keys=('notionalUsd', 'notional', 'positionValue'),
+                        ts_keys=('uTime', 'updateTime', 'timestamp'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_orderbook(self, symbol, limit=150, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)

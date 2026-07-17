@@ -4,6 +4,33 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] — 2026-07-17
+
+### Added
+
+- **Unified position schema + normalization helpers**
+  ([nexrade/utils/normalize.py](nexrade/utils/normalize.py)) —
+  `normalize_position_record()` converts one raw exchange position dict into the
+  canonical `_UNIFIED_POSITION_KEYS` shape (`symbol`, `side`, `positionSide`,
+  `contracts`, `entryPrice`, `markPrice`, `leverage`, `unrealizedPnl`,
+  `liquidationPrice`, `notional`, `marginMode`, `timestamp`). Side is canonical
+  `long`/`short` — derived from an explicit side field or the sign of the size,
+  with `contracts` always the unsigned magnitude. `unwrap_positions_response()`
+  pulls the positions list out of a wrapped envelope (mirrors
+  `unwrap_tickers_response`). Both are exposed as `Base` staticmethods.
+- **`my_position_normalize(delay=-1)` on all 17 futures SDKs** (`aster`,
+  `binance`, `bingx`, `bitget`, `bitmart`, `bybit`, `coinex`, `cryptocom`,
+  `gate`, `htx`, `hyperliquid`, `kraken`, `kucoin`, `mexc`, `okx`, `phemex`,
+  `whitebit`) — returns open positions in the unified schema, empty list on
+  error or no positions. Each SDK maps its exchange-specific field names,
+  side encodings, and margin-mode values through the shared helper.
+- **`Futures.all_positions_normalize(candidates=None)` aggregator**
+  ([nexrade/sdk/future/nexrade.py](nexrade/sdk/future/nexrade.py)) — returns
+  `{exchange: [normalized_position, ...]}` in parallel across authenticated
+  exchanges that expose `my_position_normalize`.
+- **Position-normalization test suite**
+  ([tests/test_position_normalize_future.py](tests/test_position_normalize_future.py)).
+
 ## [0.1.8] — 2026-07-16
 
 ### Fixed

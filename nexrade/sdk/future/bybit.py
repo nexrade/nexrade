@@ -133,6 +133,47 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw, candidate_paths=[('result', 'list'), ('list',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    # Bybit: size is unsigned; side is explicit Buy/Sell;
+                    # tradeMode is numeric (0=cross, 1=isolated).
+                    rec = self.normalize_position_record(
+                        r,
+                        size_keys=('size',),
+                        side_from_sign=False,
+                        side_keys=('side',),
+                        side_map={'buy': 'long', 'sell': 'short'},
+                        entry_keys=('avgPrice', 'entryPrice'),
+                        mark_keys=('markPrice', 'mark_price'),
+                        leverage_keys=('leverage',),
+                        pnl_keys=('unrealisedPnl', 'unrealizedPnl'),
+                        liq_keys=('liqPrice', 'liquidationPrice'),
+                        notional_keys=('positionValue', 'value', 'notional'),
+                        margin_mode_keys=('tradeMode',),
+                        margin_mode_map={'0': 'cross', '1': 'isolated'},
+                        ts_keys=('updatedTime', 'updateTime', 'timestamp'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_price(self, symbol, is_ask=True, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)

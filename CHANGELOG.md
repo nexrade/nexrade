@@ -4,6 +4,42 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-07-22
+
+### Added
+
+- **GRVT futures SDK** — full 31-method futures implementation for
+  [grvt.io](https://grvt.io) (zkSync L2 hybrid-DEX), registered in the
+  `Futures` aggregator as `'grvt'`:
+  - API client ([nexrade/api/grvt/v1/future.py](nexrade/api/grvt/v1/future.py)) —
+    dual-host REST (market-data / trade-data / edge), session-cookie auth
+    (`POST /auth/api_key/login` → `gravity` cookie + `X-Grvt-Account-Id`
+    header, auto-refreshed 5 s before expiry), and **full EIP-712 order
+    signing** via `eth_account` (lazy-imported, same pattern as Hyperliquid /
+    Aster). Domain: `name="GRVT Exchange"`, `version="0"`,
+    `chainId=325` (mainnet) / `326` (testnet).
+  - SDK wrapper ([nexrade/sdk/future/grvt.py](nexrade/sdk/future/grvt.py)) —
+    all `BaseFuture.REQUIRED_METHODS` plus `my_position_normalize` and
+    singular `cancel_order`. Symbol mapping `BTCUSDT` ↔ `BTC_USDT_Perp`
+    via `reformat_symbol` / `unformat_symbol`. One-way positions only
+    (`is_hedge_mode=False`). Config credentials reuse the standard
+    3-field layout: `api_key` (session login), `secret` (sub-account
+    id), `passphrase` (EVM private key for EIP-712).
+  - All endpoints are `POST /full/v1/*` with a JSON body; market-data
+    host `market-data.grvt.io`, trade-data host `trades.grvt.io`, edge
+    host `edge.grvt.io` (testnet inserts `.testnet.`).
+- **GRVT coverage in every futures test suite** —
+  `test_position_normalize_future`, `test_ticker_normalize_future`,
+  `test_kline_normalize_future`, `test_orderbook_normalize_future`,
+  `test_trades_normalize_future`, and a full §11 GRVT section in
+  `test_nexrade_future` (lazy class loading, factory, registry entry,
+  aggregator listing/has, symbol reformat round-trip, hedge-mode-off
+  check, plus integration smoke for price/tickers/orderbook).
+- **BingX restored to the remaining normalize `_SDKS` lists**
+  (`test_ticker` / `test_kline` / `test_orderbook` / `test_trades`
+  normalize futures) — previously only present in the position-normalize
+  suite and the registry. Native symbol form is `BTC-USDT`.
+
 ## [0.1.9] — 2026-07-17
 
 ### Added

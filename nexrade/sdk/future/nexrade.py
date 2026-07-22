@@ -30,6 +30,7 @@ _REGISTRY = {
     'phemex': ('nexrade.sdk.future.phemex', 'PhemexFutureSdk'),
     'hyperliquid': ('nexrade.sdk.future.hyperliquid', 'HyperliquidFutureSdk'),
     'aster': ('nexrade.sdk.future.aster', 'AsterFutureSdk'),
+    'grvt': ('nexrade.sdk.future.grvt', 'GrvtFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs

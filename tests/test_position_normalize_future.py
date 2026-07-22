@@ -52,7 +52,7 @@ UNIFIED_KEYS: Dict[str, type] = {
 }
 
 
-# (module, class) pairs — one per future exchange SDK. 17 entries.
+# (module, class) pairs — one per future exchange SDK. 18 entries.
 _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.binance",     "BinanceFutureSdk"),
     ("nexrade.sdk.future.bybit",       "BybitFutureSdk"),
@@ -71,6 +71,7 @@ _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.hyperliquid", "HyperliquidFutureSdk"),
     ("nexrade.sdk.future.aster",       "AsterFutureSdk"),
     ("nexrade.sdk.future.bingx",       "BingXFutureSdk"),
+    ("nexrade.sdk.future.grvt",        "GrvtFutureSdk"),
 ]
 
 

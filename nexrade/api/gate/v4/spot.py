@@ -23,7 +23,7 @@ import pyureq
 
 class GateSpotApi:
     MAINNET_URL = "https://api.gateio.ws"
-    TESTNET_URL = "https://fx-api-testnet.gateio.ws"
+    TESTNET_URL = "https://api.gateio.ws"
 
     def __init__(self, api_key=None, api_secret=None, timeout=20, scraping=requests, proxies=None,save_header=False, testnet=False):
         self.api_key = api_key

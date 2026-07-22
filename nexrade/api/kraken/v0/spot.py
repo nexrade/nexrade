@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 class KrakenSpotApi:
     MAINNET_URL = "https://api.kraken.com"
-    TESTNET_URL = "https://demo-futures.kraken.com"
+    TESTNET_URL = "https://api.kraken.com"
 
     def __init__(self, api_key=None, api_secret=None, timeout=20, scraping=requests, proxies=None, save_header=False, testnet=False):
         self.api_key = api_key

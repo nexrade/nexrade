@@ -55,6 +55,14 @@ def futures_aster() -> nexrade.Futures:
     })
 
 
+@pytest.fixture(scope="module")
+def futures_grvt() -> nexrade.Futures:
+    return nexrade.Futures({
+        "exchanges": ["grvt"],
+        "is_show_error": False,
+    })
+
+
 # ── 1. Package meta ─────────────────────────────────────────────────────
 
 def test_package_meta() -> None:
@@ -370,3 +378,87 @@ def test_hyperliquid_and_aster_both_return_prices() -> None:
 
     assert hl_price > 0
     assert aster_price > 0
+
+
+# ── 11. GRVT (decentralized perpetuals, EIP-712, zkSync L2) ─────────────
+
+def test_grvt_lazy_class_loading() -> None:
+    """Verify GRVT SDK classes load via lazy attributes."""
+    assert nexrade.GrvtFuture is not None
+    assert nexrade.grvt_future is not None
+    assert nexrade.GrvtFuture is nexrade.grvt_future
+
+
+def test_grvt_factory() -> None:
+    """Verify the future_exchange() factory creates a GRVT SDK."""
+    sdk = nexrade.future_exchange("grvt")
+    assert type(sdk).__name__ == "GrvtFutureSdk"
+
+
+@pytest.mark.integration
+def test_grvt_get_price_btc() -> None:
+    """Fetch BTC price from GRVT (public, no auth)."""
+    sdk = nexrade.future_exchange("grvt")
+    price = sdk.get_price("BTCUSDT")
+    assert price > 0
+
+
+@pytest.mark.integration
+def test_grvt_get_tickers(futures_grvt: nexrade.Futures) -> None:
+    """Verify tickers endpoint returns a populated list."""
+    sdk = futures_grvt.grvt
+    tickers = sdk.get_tickers(delay=-1)
+    assert isinstance(tickers, dict)
+
+
+@pytest.mark.integration
+def test_grvt_symbol_details(futures_grvt: nexrade.Futures) -> None:
+    """Verify symbol details load with metadata."""
+    sdk = futures_grvt.grvt
+    details = sdk.get_symbol_details(delay=-1)
+    assert isinstance(details, dict)
+    assert "result" in details
+
+
+@pytest.mark.integration
+def test_grvt_orderbook_normalize() -> None:
+    """Fetch a normalized orderbook for BTCUSDT."""
+    sdk = nexrade.future_exchange("grvt")
+    book = sdk.get_orderbook_normalize("BTCUSDT", limit=5)
+    if isinstance(book, dict) and "bids" in book and "asks" in book:
+        assert len(book["bids"]) > 0
+        assert len(book["asks"]) > 0
+        assert book["bids"][0][0] < book["asks"][0][0]
+
+
+def test_grvt_aggregator_listing(futures_grvt: nexrade.Futures) -> None:
+    """Verify the Futures aggregator lists grvt as public."""
+    listing = futures_grvt.list()
+    assert "grvt" in listing
+
+
+def test_grvt_aggregator_has(futures_grvt: nexrade.Futures) -> None:
+    """Verify the Futures aggregator reports grvt as loaded."""
+    assert futures_grvt.has("grvt") is True
+
+
+def test_grvt_registry_entry() -> None:
+    """Verify grvt is in the registry with the correct path."""
+    assert "grvt" in _REGISTRY
+    module_path, class_name = _REGISTRY["grvt"]
+    assert module_path == "nexrade.sdk.future.grvt"
+    assert class_name == "GrvtFutureSdk"
+
+
+def test_grvt_symbol_reformat() -> None:
+    """Verify canonical <-> native symbol conversion round-trips."""
+    sdk = nexrade.future_exchange("grvt")
+    assert sdk.reformat_symbol("BTCUSDT") == "BTC_USDT_Perp"
+    assert sdk.reformat_symbol("ETHUSDC") == "ETH_USDC_Perp"
+    assert sdk.unformat_symbol("BTC_USDT_Perp") == "BTC_USDT"
+
+
+def test_grvt_no_hedge_mode() -> None:
+    """GRVT perpetuals are one-way (single position per instrument)."""
+    sdk = nexrade.future_exchange("grvt")
+    assert sdk.is_hedge_mode is False

@@ -59,11 +59,15 @@ class BingXSpotSdk(Base):
         self.market_type = 'SPOT'
         self.exchange = EXCHANGE
         self.testnet = config.get('testnet', False)
+        # BingXSpotApi supports ``save_header`` (mirrors BingXFutureApi);
+        # the value is forwarded to both sessions so callers can inspect
+        # response headers (e.g. rate-limit, timestamps) when enabled.
+        self.save_header = config.get('save_header', False)
         self.redis_index = config.get('redis_index', 0)
         self.redis_cache = resolve_cache(config)
         self.qtyPrecisions = {}
-        self.session_unauth = BingXSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
-        self.session_auth = BingXSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
+        self.session_unauth = BingXSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet, save_header=self.save_header)
+        self.session_auth = BingXSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet, save_header=self.save_header)
 
     def is_success(self, json):
         if 'bids' in json and 'asks' in json:

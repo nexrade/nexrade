@@ -106,6 +106,37 @@ def cache() -> RedisCache:
     return RedisCache(host="localhost", port=6379, db=0)
 
 
+def _spy_pipeline_expire(
+    cache: RedisCache, monkeypatch: pytest.MonkeyPatch
+) -> List[Any]:
+    """Record every ``expire()`` issued on a pipeline built by ``cache``.
+
+    Several write paths (``save_data``, ``save_profit``) batch their
+    hset/set + expire into one pipeline for a single round trip. A spy on
+    ``cache.redis_client.expire`` therefore never fires, and an assertion
+    that it was *not* called passes vacuously. Wrapping the pipeline
+    factory keeps those assertions meaningful.
+
+    Returns the list the calls are appended to (mutated in place).
+    """
+    expire_calls: List[Any] = []
+    orig_pipeline = cache.redis_client.pipeline
+
+    def spy_pipeline(*args: Any, **kwargs: Any) -> Any:
+        pipe = orig_pipeline(*args, **kwargs)
+        orig_expire = pipe.expire
+
+        def spy_expire(*a: Any, **kw: Any) -> Any:
+            expire_calls.append((a, kw))
+            return orig_expire(*a, **kw)
+
+        monkeypatch.setattr(pipe, "expire", spy_expire)
+        return pipe
+
+    monkeypatch.setattr(cache.redis_client, "pipeline", spy_pipeline)
+    return expire_calls
+
+
 # ─────────────────────────────────────────────────────── _safe_dumps (pure)
 # These don't touch Redis — they validate the JSON path that the rest of
 # the SDK relies on for serializing exchange responses (HTX trade IDs are
@@ -468,7 +499,7 @@ class TestProfit:
     def test_save_profit_expire_none_skips_redis_expire(
         self, cache: RedisCache, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """C8 fix: ``expire=None`` must not call ``redis.expire`` at all.
+        """C8 fix: ``expire=None`` must not issue an ``expire`` at all.
 
         Previously, the production code called ``redis.expire(key, None)``
         unconditionally, which the server rejected (silently under the
@@ -476,15 +507,13 @@ class TestProfit:
         the caller asking for "no expiry" — which is actually the correct
         behaviour, but the implementation was wrong. Now ``expire=None``
         skips the call entirely.
+
+        ``save_profit`` batches hset+expire into a single pipeline, so the
+        spy must sit on the pipeline rather than on ``redis_client``.
+        Spying on the client directly would make this test pass
+        vacuously — the client's ``expire`` is never called either way.
         """
-        expire_calls: List[Any] = []
-        orig = cache.redis_client.expire
-
-        def spy_expire(*args: Any, **kwargs: Any) -> Any:
-            expire_calls.append((args, kwargs))
-            return orig(*args, **kwargs)
-
-        monkeypatch.setattr(cache.redis_client, "expire", spy_expire)
+        expire_calls = _spy_pipeline_expire(cache, monkeypatch)
 
         ts = int(datetime.now().timestamp())
         ok = cache.save_profit("binance", "BTCUSDT", 50.0, expire=None,
@@ -494,20 +523,19 @@ class TestProfit:
             "expire() must NOT be called when expire=None; "
             f"observed calls: {expire_calls}"
         )
+        # And the key really does persist with no TTL (-1).
+        assert cache.redis_client.ttl("PROFIT:binance:BTCUSDT") == -1
 
     def test_save_profit_explicit_expire_sets_ttl(
         self, cache: RedisCache, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """C8 fix: when ``expire`` is provided, the TTL must be set on the
-        resulting key."""
-        expire_calls: List[Any] = []
-        orig = cache.redis_client.expire
+        resulting key.
 
-        def spy_expire(*args: Any, **kwargs: Any) -> Any:
-            expire_calls.append((args, kwargs))
-            return orig(*args, **kwargs)
-
-        monkeypatch.setattr(cache.redis_client, "expire", spy_expire)
+        See the note above: the spy goes on the pipeline, because
+        ``save_profit`` batches hset+expire into one round trip.
+        """
+        expire_calls = _spy_pipeline_expire(cache, monkeypatch)
 
         ts = int(datetime.now().timestamp())
         ok = cache.save_profit("binance", "BTCUSDT", 50.0, expire=3600,
@@ -688,10 +716,24 @@ class TestErrorHandling:
     def test_save_profit_returns_false_on_connection_error(
         self, cache: RedisCache, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def boom(*args: Any, **kwargs: Any) -> None:
-            raise _redis_pkg.RedisError("simulated failure")
+        """``save_profit`` degrades to False rather than raising.
 
-        monkeypatch.setattr(cache.redis_client, "hset", boom)
+        The write goes through a pipeline, so the failure must be injected
+        at ``pipeline.execute()`` — patching ``redis_client.hset`` would
+        never be reached and the call would wrongly report success.
+        """
+        orig_pipeline = cache.redis_client.pipeline
+
+        def boom_pipeline(*args: Any, **kwargs: Any) -> Any:
+            pipe = orig_pipeline(*args, **kwargs)
+
+            def boom_execute(*a: Any, **kw: Any) -> None:
+                raise _redis_pkg.RedisError("simulated failure")
+
+            monkeypatch.setattr(pipe, "execute", boom_execute)
+            return pipe
+
+        monkeypatch.setattr(cache.redis_client, "pipeline", boom_pipeline)
         assert cache.save_profit("binance", "BTC", 1.0) is False
 
 

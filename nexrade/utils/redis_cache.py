@@ -695,8 +695,13 @@ class RedisCache:
 
             data, ttl = results[0], results[1]
 
-            # Reject if data missing or key expired/doesn't exist
-            if not data or ttl <= 0:
+            # Redis TTL return codes: -2 = key does not exist, -1 = key
+            # exists with no expiry set, >= 0 = seconds remaining.
+            # Only -2 (and a missing value) mean "no data"; -1 is a valid
+            # persist-forever key written via ``save_data(..., expire=None)``.
+            # Treating -1 as expired made every no-TTL key permanently
+            # unreadable even though it was stored correctly.
+            if not data or ttl == -2:
                 return None
 
             try:
@@ -705,7 +710,8 @@ class RedisCache:
                 return None
 
             parsed_data['timestamp'] = datetime.fromtimestamp(parsed_data['timestamp'])
-            parsed_data['ttl'] = ttl
+            # Normalize "no expiry" to None, matching get_all_data / get_ttl.
+            parsed_data['ttl'] = ttl if ttl >= 0 else None
             return parsed_data
         except redis.RedisError as e:
             print(f"Error retrieving {data_type} for {exchange}:{pair}: {e}")

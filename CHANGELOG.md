@@ -4,6 +4,58 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-08-03
+
+### Added
+
+- **`get_close_order_side(is_long)` on `bitget`, `mexc`, and `phemex` futures
+  SDKs** — returns the `side` (`'BUY'`/`'SELL'`) that a reduce-only order for
+  an `is_long` position is actually stored with on that exchange. Pass the
+  position's own side, the same convention `close_position_limit` /
+  `close_position_market` already use.
+- **`cancel_side_orders(..., reduce=True, side=...)` now accepts the position's
+  leg on those three SDKs** and translates it internally, so cancel-then-close
+  no longer needs per-exchange side knowledge at the call site:
+
+  ```python
+  side = "BUY" if is_long else "SELL"          # the position's own leg
+  client.cancel_side_orders(symbol, True, side, [], 0, {})
+  client.close_position_limit(symbol, qty, price_precision, price, is_long)
+  ```
+
+  The translation is gated on `reduce=True`, so the `reduce=False`
+  (open-order) path is unchanged.
+
+  **Scope:** these three exchanges only. They are the ones that don't follow
+  the usual convention — `bitget` keeps leg identity in hedge mode
+  (`tradeSide=close` carries the close intent) and flips in one-way mode;
+  `mexc` keeps leg identity via `tradeSide`; `phemex` passes the leg straight
+  through to `place_order`. Every other futures SDK matches `side` literally,
+  so closing a long there still means passing `'SELL'`.
+- **Test coverage** ([tests/test_close_order_side_future.py](tests/test_close_order_side_future.py))
+  — 40 offline tests: the helper agrees with the side `close_position_limit`
+  actually sends, `bitget` hedge/one-way both cancel the correct leg through
+  the real matching logic, `reduce=False` never translates, and guards that
+  the other 15 futures SDKs have not gained the translation while their
+  callers still pass a literal close side.
+
+### Fixed
+
+- **`RedisCache.get_data` rejected every key stored without a TTL**
+  ([nexrade/utils/redis_cache.py](nexrade/utils/redis_cache.py)) — the guard
+  tested `ttl <= 0`, but Redis returns `-1` for "key exists, no expiry" and
+  `-2` for "key does not exist". Any key written via
+  `save_data(..., expire=None)` was stored correctly and then permanently
+  unreadable, so callers saw a cache miss on every read and fell through to
+  the live API. Now guards on `ttl == -2` and normalizes the reported ttl to
+  `None` when there is no expiry, matching `get_all_data` and `get_ttl`.
+- **Three `save_profit` tests asserted against a stale implementation** —
+  `save_profit` was refactored to batch `hset`+`expire` into one pipeline, so
+  spies on `redis_client.expire`/`hset` never fired: the explicit-expire and
+  connection-error tests failed against correct code, and the `expire=None`
+  test passed vacuously. A shared `_spy_pipeline_expire` helper now wraps the
+  pipeline factory so all three assert on what is actually issued.
+
 ## [0.2.0] — 2026-07-22
 
 ### Added

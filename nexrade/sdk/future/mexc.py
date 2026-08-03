@@ -599,7 +599,30 @@ class MexcFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_close_order_side(self, is_long):
+        """Order ``side`` a reduce-only order for an ``is_long`` position carries.
+
+        Pass the position's OWN side (``is_long=True`` for a long) — the same
+        convention ``close_position_limit`` uses. ``cancel_side_orders``
+        calls this itself when ``reduce=True``, so callers just pass the leg.
+
+        MEXC keeps the leg identity on the order and carries the close intent
+        in ``tradeSide='close'`` (see ``place_order``), so a long closes with
+        ``'BUY'`` — the opposite of the flip-style default.
+        """
+        return 'BUY' if is_long else 'SELL'
+
     def cancel_side_orders(self, symbol, reduce=False, side='BUY', ordersID=[], skipPrice=0, all_order={}):
+        if reduce == True:
+            # This exchange doesn't follow the plain flip convention, so
+            # `side` here is the POSITION's own leg ('BUY'=long,
+            # 'SELL'=short) and gets translated to the side the exchange
+            # actually stores the reduce-only order with.
+            #
+            # Only bitget/mexc/phemex do this -- the other futures SDKs match
+            # `side` literally, so a caller closing a long passes 'SELL'
+            # there and 'BUY' here.
+            side = self.get_close_order_side(str(side).upper() == 'BUY')
         skipNewOrder = False
         if all_order == {}:
             all_order = self.get_pending_orders(symbol=symbol)

@@ -52,7 +52,7 @@ UNIFIED_KEYS: Dict[str, type] = {
 }
 
 
-# (module, class) pairs — one per future exchange SDK. 18 entries.
+# (module, class) pairs — one per future exchange SDK. 20 entries.
 _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.binance",     "BinanceFutureSdk"),
     ("nexrade.sdk.future.bybit",       "BybitFutureSdk"),
@@ -72,6 +72,8 @@ _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.aster",       "AsterFutureSdk"),
     ("nexrade.sdk.future.bingx",       "BingXFutureSdk"),
     ("nexrade.sdk.future.grvt",        "GrvtFutureSdk"),
+    ("nexrade.sdk.future.xt",          "XtFutureSdk"),
+    ("nexrade.sdk.future.bitrue",      "BitrueFutureSdk"),
 ]
 
 
@@ -648,20 +650,28 @@ def test_my_position_normalize_mexc_e2e() -> None:
 
 
 def test_my_position_normalize_kraken_e2e() -> None:
-    """Kraken: openPositions envelope, fields under nested 'position'."""
+    """Kraken: openPositions envelope with FLAT rows.
+
+    The rows are flat - there is no nested ``position`` sub-dict, and the
+    fields are ``price``/``size``/``fillTime`` (per Kraken's own docs sample
+    and reference client), not ``entryPrice``/``markPrice``/``positionValue``.
+    ``symbol`` also arrives lowercase on this endpoint, and ``fillTime`` is an
+    ISO-8601 string rather than an epoch number.
+    """
     from nexrade.sdk.future.kraken import KrakenFutureSdk
 
     sdk = KrakenFutureSdk({})
     raw = {
         'result': 'success',
         'openPositions': [{
-            'symbol': 'PF_XBTUSD',
-            'position': {
-                'size': '5000', 'side': 'long',
-                'entryPrice': '50000', 'markPrice': '50100',
-                'maxFixedLeverage': 50, 'pnl': '50',
-                'liquidationThreshold': '49000', 'positionValue': '250500',
-            },
+            'side': 'long',
+            'symbol': 'pf_xbtusd',
+            'price': 50000,
+            'size': 5000,
+            'unrealizedPnl': 50,
+            'unrealizedFunding': -0.0073,
+            'maxFixedLeverage': 50,
+            'fillTime': '2023-02-22T11:37:16.685Z',
         }],
     }
     sdk.my_position = MagicMock(return_value=raw)
@@ -669,10 +679,47 @@ def test_my_position_normalize_kraken_e2e() -> None:
     out = sdk.my_position_normalize()
     assert len(out) == 1
     _validate_schema(out[0], 'KrakenFutureSdk')
-    assert out[0]['symbol'] == 'PFXBTUSD'  # clean_symbol strips _
+    assert out[0]['symbol'] == 'BTCUSDT'   # lowercase pf_xbtusd -> canonical
     assert out[0]['side'] == 'long'
     assert out[0]['contracts'] == 5000.0
     assert out[0]['leverage'] == 50.0
+    assert out[0]['entryPrice'] == 50000.0
+    assert out[0]['unrealizedPnl'] == 50.0          # not the funding value
+    assert out[0]['timestamp'] == 1677065836685     # ISO-8601 parsed
+    assert out[0]['notional'] == 5000.0 * 50000.0   # derived: |size| * price
+
+
+def test_my_position_normalize_xt_e2e() -> None:
+    """XT: result envelope, unsigned size with the leg in positionSide.
+
+    XT carries no mark price or notional on a position record, so those stay 0
+    while the leg and margin mode come from the string enums.
+    """
+    from nexrade.sdk.future.xt import XtFutureSdk
+
+    sdk = XtFutureSdk({'enable_cache': False})
+    raw = {
+        'returnCode': 0,
+        'result': [{
+            'symbol': 'btc_usdt', 'positionSide': 'LONG', 'positionSize': 120,
+            'entryPrice': 60000, 'positionType': 'CROSSED', 'leverage': 20,
+        }, {
+            'symbol': 'eth_usdt', 'positionSide': 'SHORT', 'positionSize': 50,
+            'entryPrice': 3000, 'positionType': 'ISOLATED', 'leverage': 10,
+        }],
+    }
+    sdk.my_position = MagicMock(return_value=raw)
+    out = sdk.my_position_normalize()
+    assert len(out) == 2
+    for record in out:
+        _validate_schema(record, 'XtFutureSdk')
+    assert out[0]['symbol'] == 'BTCUSDT'  # clean_symbol strips the _
+    assert out[0]['side'] == 'long'
+    assert out[0]['contracts'] == 120.0
+    assert out[0]['entryPrice'] == 60000.0
+    assert out[0]['marginMode'] == 'cross'
+    assert out[1]['side'] == 'short'
+    assert out[1]['marginMode'] == 'isolated'
 
 
 def test_my_position_normalize_empty_raw_returns_empty_list() -> None:

@@ -63,6 +63,22 @@ def futures_grvt() -> nexrade.Futures:
     })
 
 
+@pytest.fixture(scope="module")
+def futures_xt() -> nexrade.Futures:
+    return nexrade.Futures({
+        "exchanges": ["xt"],
+        "is_show_error": False,
+    })
+
+
+@pytest.fixture(scope="module")
+def futures_bitrue() -> nexrade.Futures:
+    return nexrade.Futures({
+        "exchanges": ["bitrue"],
+        "is_show_error": False,
+    })
+
+
 # ── 1. Package meta ─────────────────────────────────────────────────────
 
 def test_package_meta() -> None:
@@ -462,3 +478,1106 @@ def test_grvt_no_hedge_mode() -> None:
     """GRVT perpetuals are one-way (single position per instrument)."""
     sdk = nexrade.future_exchange("grvt")
     assert sdk.is_hedge_mode is False
+
+
+# ── 12. XT (USDT-M perpetuals, positionSide legs, contract-denominated qty) ──
+
+def test_xt_lazy_class_loading() -> None:
+    """Verify XT SDK classes load via lazy attributes."""
+    assert nexrade.XtFuture is not None
+    assert nexrade.xt_future is not None
+    assert nexrade.XtFuture is nexrade.xt_future
+
+
+def test_xt_factory() -> None:
+    """Verify the future_exchange() factory creates an XT SDK."""
+    sdk = nexrade.future_exchange("xt")
+    assert type(sdk).__name__ == "XtFutureSdk"
+
+
+def test_xt_registry_entry() -> None:
+    """Verify xt is in the registry with the correct path."""
+    assert "xt" in _REGISTRY
+    module_path, class_name = _REGISTRY["xt"]
+    assert module_path == "nexrade.sdk.future.xt"
+    assert class_name == "XtFutureSdk"
+
+
+def test_xt_aggregator_listing(futures_xt: nexrade.Futures) -> None:
+    """Verify the Futures aggregator lists xt."""
+    assert "xt" in futures_xt.list()
+
+
+def test_xt_aggregator_has(futures_xt: nexrade.Futures) -> None:
+    """Verify the Futures aggregator reports xt as loaded."""
+    assert futures_xt.has("xt") is True
+
+
+def test_xt_symbol_reformat() -> None:
+    """XT futures uses lowercase + underscore, and the mapping is idempotent.
+
+    A wrong mapping here is silent: XT answers 200 with an empty payload for a
+    non-existent contract rather than erroring.
+    """
+    sdk = nexrade.future_exchange("xt")
+    assert sdk.reformat_symbol("BTCUSDT") == "btc_usdt"
+    assert sdk.reformat_symbol("ETHUSDC") == "eth_usdc"
+    # Already native / mixed case must pass through unchanged.
+    assert sdk.reformat_symbol("btc_usdt") == "btc_usdt"
+    assert sdk.reformat_symbol("BTC_USDT") == "btc_usdt"
+    for symbol in ("BTCUSDT", "ETHUSDC", "1000PEPEUSDT", "BTCUSD"):
+        once = sdk.reformat_symbol(symbol)
+        assert sdk.reformat_symbol(once) == once, symbol
+
+
+def test_xt_is_always_hedge_mode() -> None:
+    """``is_hedge_mode`` is a fixed trait on XT, not an account setting.
+
+    XT exposes no position-mode endpoint: ``positionSide`` is mandatory on
+    every order and its only values are LONG/SHORT (no BOTH), so an XT account
+    is always two-way. The flag is therefore hardcoded True — same convention
+    as grvt / kraken / bitmart, which hardcode False. A caller passing
+    ``is_hedge_mode=False`` must NOT be able to fake a one-way account, since
+    the API has no way to honour it.
+    """
+    assert nexrade.future_exchange("xt").is_hedge_mode is True
+    from nexrade.sdk.future.xt import XtFutureSdk
+    ignored = XtFutureSdk({'enable_cache': False, 'is_hedge_mode': False})
+    assert ignored.is_hedge_mode is True
+
+
+def test_xt_place_order_accepts_is_hedge_without_changing_payload() -> None:
+    """``place_order`` takes ``is_hedge`` for signature parity only.
+
+    kucoin/bitget branch their payload on the flag; XT cannot. Both legs of
+    the flag must produce a byte-identical request, or callers written against
+    the shared signature would get silently different orders.
+    """
+    from nexrade.sdk.future.xt import XtFutureSdk
+    import inspect
+
+    sdk = XtFutureSdk({'enable_cache': False})
+    # Signature parity with kucoin/bitget/binance/bybit.
+    assert 'is_hedge' in inspect.signature(sdk.place_order).parameters
+
+    sent = []
+    sdk.session_auth.place_order = lambda params: sent.append(params) or {
+        'returnCode': 0, 'result': {'orderId': '1'}}
+    for flag in (None, True, False):
+        sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False,
+                        clientOid='FIXED', is_hedge=flag)
+    assert len(sent) == 3
+    assert sent[0] == sent[1] == sent[2], sent
+    # The leg is still resolved from side+reduce, never from is_hedge.
+    assert sent[0]['positionSide'] == 'LONG'
+    assert sent[0]['orderSide'] == 'BUY'
+
+
+def test_xt_position_side_mapping() -> None:
+    """Opening maps BUY->LONG; a reduce-only order keeps the leg it closes.
+
+    Closing a long is SELL+LONG, so the reduce flip must land back on the
+    original leg — otherwise a close would open an opposing position.
+    """
+    sdk = nexrade.future_exchange("xt")
+    assert sdk._position_side("BUY", False) == "LONG"
+    assert sdk._position_side("SELL", False) == "SHORT"
+    assert sdk._position_side("SELL", True) == "LONG"
+    assert sdk._position_side("BUY", True) == "SHORT"
+
+
+def test_xt_is_success_envelope() -> None:
+    """XT wraps every response in returnCode; only 0 means success."""
+    sdk = nexrade.future_exchange("xt")
+    assert sdk.is_success({"returnCode": 0}) is True
+    assert sdk.is_success({"returnCode": "0"}) is True
+    assert sdk.is_success({"returnCode": 1}) is False
+    for bad in (None, [], "x", {}, {"returnCode": None}):
+        assert sdk.is_success(bad) is False
+
+
+@pytest.mark.integration
+def test_xt_get_price_btc() -> None:
+    """Fetch BTC price from XT (public, no auth)."""
+    sdk = nexrade.future_exchange("xt")
+    price = sdk.get_price("BTCUSDT")
+    assert price > 0
+
+
+@pytest.mark.integration
+def test_xt_get_tickers(futures_xt: nexrade.Futures) -> None:
+    """Verify tickers endpoint returns a populated envelope."""
+    sdk = futures_xt.xt
+    tickers = sdk.get_tickers(delay=-1)
+    assert isinstance(tickers, dict)
+    assert isinstance(tickers.get("result"), list)
+    assert len(tickers["result"]) > 0
+
+
+@pytest.mark.integration
+def test_xt_symbol_details(futures_xt: nexrade.Futures) -> None:
+    """Verify symbol details load; XT nests them under result.symbols."""
+    sdk = futures_xt.xt
+    details = sdk.get_symbol_details(delay=-1)
+    assert isinstance(details, dict)
+    assert len(details["result"]["symbols"]) > 0
+
+
+@pytest.mark.integration
+def test_xt_orderbook_normalize() -> None:
+    """Fetch a normalized orderbook for BTCUSDT.
+
+    XT's docs label the depth keys backwards (``a`` as "Buy"), so this also
+    guards that bids stay strictly below asks.
+    """
+    sdk = nexrade.future_exchange("xt")
+    book = sdk.get_orderbook_normalize("BTCUSDT", limit=5)
+    assert isinstance(book, dict) and "bids" in book and "asks" in book
+    assert len(book["bids"]) > 0
+    assert len(book["asks"]) > 0
+    assert book["bids"][0][0] < book["asks"][0][0]
+
+
+@pytest.mark.integration
+def test_xt_precision_contract_size() -> None:
+    """XT quantities are integer contract counts, not coin amounts.
+
+    ``qtyPrecision`` must therefore be 0 and ``contractSize`` must be exposed
+    so callers can convert a coin amount into contracts.
+    """
+    sdk = nexrade.future_exchange("xt")
+    precision = sdk.get_precision()
+    assert "BTCUSDT" in precision
+    btc = precision["BTCUSDT"]
+    assert btc["qtyPrecision"] == 0
+    assert btc["contractSize"] > 0
+    assert btc["sizeMultiplier"] == btc["contractSize"]
+    assert btc["pricePrecision"] > 0
+    assert btc["minStepPrice"] > 0
+
+
+@pytest.mark.integration
+def test_xt_volume_is_coin_denominated() -> None:
+    """XT reports volume in contracts; the SDK must scale it to base coin.
+
+    The exchange identity is ``turnover == contracts * contractSize * price``,
+    so unscaled contracts would overstate BTC volume by 10,000x. Verify the
+    normalized base volume reconciles against the quote turnover.
+    """
+    sdk = nexrade.future_exchange("xt")
+    candles = sdk.get_kline_normalize("BTCUSDT", "1h", limit=3)
+    assert isinstance(candles, list) and len(candles) > 0
+    for ts, o, high, low, close, base_vol, quote_vol, _trades in candles:
+        if base_vol <= 0 or quote_vol <= 0:
+            continue
+        implied_price = quote_vol / base_vol
+        mid = (high + low) / 2
+        assert 0.95 < implied_price / mid < 1.05, (
+            f"base volume not coin-denominated: implied {implied_price} vs mid {mid}"
+        )
+
+
+# ── 13. Bitrue futures SDK ──────────────────────────────────────────────
+
+
+def test_bitrue_lazy_class_loading() -> None:
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+    assert BitrueFutureSdk is not None
+
+
+def test_bitrue_factory() -> None:
+    sdk = nexrade.future_exchange("bitrue")
+    assert type(sdk).__name__ == "BitrueFutureSdk"
+    assert sdk.exchange == "bitrue"
+    assert sdk.market_type == "FUTURE"
+
+
+def test_bitrue_registry_entry() -> None:
+    from nexrade.sdk.future.nexrade import _REGISTRY
+    module_path, class_name = _REGISTRY["bitrue"]
+    assert module_path == "nexrade.sdk.future.bitrue"
+    assert class_name == "BitrueFutureSdk"
+
+
+def test_bitrue_aggregator_listing(futures_bitrue: nexrade.Futures) -> None:
+    assert "bitrue" in futures_bitrue.list()
+
+
+def test_bitrue_aggregator_has(futures_bitrue: nexrade.Futures) -> None:
+    assert futures_bitrue.has("bitrue") is True
+
+
+def test_bitrue_symbol_reformat() -> None:
+    """Bitrue contracts are ``E-BTC-USDT``; the mapping must round-trip.
+
+    A wrong mapping is silent here - the exchange answers a bad contractName
+    with ``{"code": "-1121"}`` rather than an HTTP error, so a broken symbol
+    just looks like an empty market.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    assert sdk.reformat_symbol("BTCUSDT") == "E-BTC-USDT"
+    assert sdk.reformat_symbol("ETHUSDC") == "E-ETH-USDC"
+    # Already native, and partially native, pass through.
+    assert sdk.reformat_symbol("E-BTC-USDT") == "E-BTC-USDT"
+    assert sdk.reformat_symbol("BTC-USDT") == "E-BTC-USDT"
+    assert sdk.reformat_symbol("btcusdt") == "E-BTC-USDT"
+    for symbol in ("BTCUSDT", "ETHUSDC", "1000PEPEUSDT"):
+        once = sdk.reformat_symbol(symbol)
+        assert sdk.reformat_symbol(once) == once, symbol
+    assert sdk.reformat_symbol("") == ""
+    assert sdk.reformat_symbol(None) is None
+
+
+def test_bitrue_canonical_symbol_strips_contract_prefix() -> None:
+    """``E-BTC-USDT`` -> ``BTCUSDT``, NOT ``EBTCUSDT``.
+
+    ``clean_symbol`` alone would fold the ``E-`` contract-type prefix into the
+    symbol and yield ``EBTCUSDT``, which no other exchange would match - so
+    cross-exchange lookups would silently miss every Bitrue symbol.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    assert sdk.canonical_symbol("E-BTC-USDT") == "BTCUSDT"
+    assert sdk.canonical_symbol("E-1000PEPE-USDT") == "1000PEPEUSDT"
+    assert sdk.canonical_symbol("H-HT-USDT") == "HTUSDT"
+    assert sdk.clean_symbol("E-BTC-USDT") == "EBTCUSDT"  # the trap being avoided
+
+
+def test_bitrue_is_success_rejects_own_sentinels() -> None:
+    """``is_success`` must reject ``error_message``/``skip_message``.
+
+    Bitrue's public reads are envelope-less (a bare dict of bids/asks is a
+    success), so ``is_success`` needs a permissive bare-dict fallback. That
+    fallback originally also accepted the SDK's own ``{'msg': 'failed'}``
+    sentinel as a success - which made ``modify_order`` report success after a
+    failed cancel and would spin the position-lifecycle loops forever on a
+    dead order.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    assert sdk.is_success(sdk.error_message) is False
+    assert sdk.is_success(sdk.skip_message) is False
+    assert sdk.is_success({'msg': 'anything'}) is False
+    # Genuine payloads must still pass.
+    assert sdk.is_success({'code': '0', 'data': []}) is True
+    assert sdk.is_success([{'symbol': 'E-BTC-USDT'}]) is True
+    assert sdk.is_success({'bids': [[1, 2]], 'asks': [[3, 4]]}) is True
+    # Documented error shapes must fail.
+    assert sdk.is_success({'code': '-1121', 'msg': 'Invalid contract'}) is False
+    assert sdk.is_success({'succ': False, 'code': '-1002'}) is False
+    assert sdk.is_success(None) is False
+
+
+def test_bitrue_hourly_timeframe_uses_60min() -> None:
+    """``1h`` must map to ``60min``, not ``1h``.
+
+    Both Bitrue's docs and its own Python SDK document ``1h``, but the live
+    endpoint answers that with HTTP 200 and a zero-length body on every
+    contract - so an SDK trusting the docs would return no hourly candles at
+    all, silently.
+    """
+    from nexrade.sdk.future.bitrue import _TIMEFRAME_MAP
+    assert _TIMEFRAME_MAP['1h'] == '60min'
+
+
+def test_bitrue_is_one_way_only() -> None:
+    """``is_hedge_mode`` is a fixed trait: Bitrue has no position-mode switch.
+
+    Orders carry ``open=OPEN/CLOSE`` and there is no positionSide parameter
+    anywhere in the 20-endpoint API, so a caller cannot opt into hedging.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    assert sdk.is_hedge_mode is False
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+    ignored = BitrueFutureSdk({'enable_cache': False, 'is_hedge_mode': True})
+    assert ignored.is_hedge_mode is False
+
+
+def test_bitrue_place_order_payload() -> None:
+    """Reduce-only rides on ``open=CLOSE``; size is an integer contract count.
+
+    Bitrue has no reduceOnly flag and rejects a fractional ``volume``, so both
+    conversions happen in ``place_order``. ``is_hedge`` is accepted for
+    signature parity and must not alter the payload.
+    """
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+    import inspect
+
+    sdk = BitrueFutureSdk({'enable_cache': False, 'is_show_error': False})
+    assert 'is_hedge' in inspect.signature(sdk.place_order).parameters
+
+    sent = []
+    sdk.session_auth.place_order = lambda p: sent.append(p) or {
+        'code': '0', 'data': {'orderId': 1}}
+
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False, clientOid='A')
+    assert sent[-1]['contractName'] == 'E-BTC-USDT'
+    assert sent[-1]['open'] == 'OPEN'
+    assert sent[-1]['side'] == 'BUY'
+    assert sent[-1]['positionType'] == 1
+
+    sdk.place_order('BTCUSDT', 5, 60000, 'SELL', True, clientOid='A')
+    assert sent[-1]['open'] == 'CLOSE'   # reduce-only marker
+
+    # Fractional sizes truncate: Bitrue rejects a non-integer volume.
+    sdk.place_order('BTCUSDT', 5.99, 60000, 'BUY', False, clientOid='A')
+    assert sent[-1]['volume'] == '5'
+
+    # Market orders must omit price entirely and never be POST_ONLY.
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False,
+                    orderType='market', force='post_only', clientOid='A')
+    assert 'price' not in sent[-1] and sent[-1]['type'] == 'MARKET'
+
+    # isolated -> positionType 2
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False,
+                    marginMode='isolated', clientOid='A')
+    assert sent[-1]['positionType'] == 2
+
+    # is_hedge must be inert.
+    sent.clear()
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False, clientOid='A', is_hedge=True)
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False, clientOid='A', is_hedge=False)
+    assert sent[0] == sent[1]
+
+
+def test_bitrue_signature_matches_documented_example() -> None:
+    """Reproduce the exact signature from Bitrue's own docs.
+
+    Payload is ``ts + METHOD + path[?query] + body``. Bitrue futures signs
+    completely differently from Bitrue *spot* (which is Binance-style
+    ``X-MBX-APIKEY`` over a urlencoded query), so this pins the futures scheme.
+    """
+    import hashlib
+    import hmac
+    from nexrade.api.bitrue import BitrueFutureApi
+
+    secret = "902ae3cb34ecee2779aa4d3e1d226686"
+    body = '{"symbol":"BTCUSDT","price":"9300","volume":"1","side":"BUY","type":"LIMIT"}'
+    payload = f"1588591856950POST/sapi/v1/order/test{body}"
+    expected = "c50d0a74bb9427a9a03933d0eded03af9bf50115dc5b706882a4fcf07a26b761"
+    assert hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest() == expected
+
+    api = BitrueFutureApi("k", secret, None)
+    api._timestamp = lambda: 1588591856950
+    # POST signs the body, no query string.
+    headers, query, sent_body = api._sign('POST', '/fapi/v2/order',
+                                          {'contractName': 'E-BTC-USDT'})
+    assert query == '' and sent_body == '{"contractName":"E-BTC-USDT"}'
+    assert headers['X-CH-SIGN'] == hmac.new(
+        secret.encode(),
+        f"1588591856950POST/fapi/v2/order{sent_body}".encode(),
+        hashlib.sha256).hexdigest()
+    assert set(headers) >= {'X-CH-APIKEY', 'X-CH-TS', 'X-CH-SIGN'}
+
+    # GET signs the query string, no body.
+    headers, query, sent_body = api._sign('GET', '/fapi/v2/order',
+                                          {'contractName': 'E-BTC-USDT', 'orderId': '1'})
+    assert sent_body == '' and query == 'contractName=E-BTC-USDT&orderId=1'
+    assert headers['X-CH-SIGN'] == hmac.new(
+        secret.encode(),
+        f"1588591856950GET/fapi/v2/order?{query}".encode(),
+        hashlib.sha256).hexdigest()
+
+    # None values must be dropped, never sent as the string "None".
+    _, query, _ = api._sign('GET', '/fapi/v2/order',
+                            {'contractName': 'E-BTC-USDT', 'orderId': None})
+    assert query == 'contractName=E-BTC-USDT'
+
+
+def test_bitrue_positions_come_from_account_payload() -> None:
+    """Bitrue has no positions endpoint - they nest inside ``/fapi/v2/account``.
+
+    Shape is ``data.account[] -> positionVos[] -> positions[]`` with the
+    contract name on the parent, and ``volume`` as an unsigned contract count
+    whose direction lives in ``side``.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+
+    sdk = BitrueFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk._multipliers = {'E-BTC-USDT': 0.0001, 'E-TRX-USDT': 100.0}
+    sdk.my_position = MagicMock(return_value={'code': '0', 'data': {'account': [
+        {'marginCoin': 'USDT', 'positionVos': []},                    # no positions
+        {'marginCoin': 'USDT', 'positionVos': [
+            {'contractName': 'E-BTC-USDT', 'positions': [
+                {'positionType': 1, 'side': 'BUY', 'volume': 30,
+                 'avgPrice': 26017.69, 'leverageLevel': 50,
+                 'unRealizedAmount': 12.5, 'positionBalance': 78.05,
+                 'indexPrice': 26017.69}]},
+            {'contractName': 'E-TRX-USDT', 'positions': [
+                {'positionType': 2, 'side': 'SELL', 'volume': 5,
+                 'avgPrice': 0.32, 'leverageLevel': 10}]}]}]}})
+
+    out = sdk.my_position_normalize()
+    assert len(out) == 2
+    by_symbol = {r['symbol']: r for r in out}
+    btc = by_symbol['BTCUSDT']
+    trx = by_symbol['TRXUSDT']
+    assert btc['side'] == 'long' and trx['side'] == 'short'
+    assert btc['marginMode'] == 'cross' and trx['marginMode'] == 'isolated'
+    # Contracts -> coin amount via the contract multiplier.
+    assert abs(btc['contracts'] - 30 * 0.0001) < 1e-12
+    assert abs(trx['contracts'] - 5 * 100.0) < 1e-9
+
+
+def test_bitrue_public_methods_never_raise() -> None:
+    """Every public method returns a sentinel rather than raising.
+
+    Bots call these in tight loops, so an exception becomes a hang. Uses a
+    deliberately invalid contract plus fake credentials to force the failure
+    paths.
+    """
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+
+    sdk = BitrueFutureSdk({'enable_cache': False, 'debug': True,
+                           'is_show_error': False,
+                           'api_key': 'FAKE', 'secret': 'FAKE'})
+    assert sdk.get_price('NOSUCHCOINUSDT') == 0
+    assert sdk.get_orderbook_normalize('NOSUCHCOINUSDT') == sdk.error_message
+    assert sdk.get_kline_normalize('BTCUSDT', '7m') == sdk.error_message
+    assert sdk.my_position_normalize() == []
+    assert sdk.get_market_trades_normalize('BTCUSDT') == []
+    # get_order with neither id must not raise.
+    assert sdk.get_order('BTCUSDT') == sdk.error_message
+    # A failed cancel must NOT be reported as a successful modify.
+    assert sdk.modify_order('BTCUSDT', 1, 1, orderId='1') == sdk.error_message
+
+
+def test_bitrue_cache_keys_never_contain_api_key() -> None:
+    """No cache key may embed the raw ``api_key``.
+
+    Anyone with ``redis-cli`` access to a shared instance would otherwise read
+    it in plaintext. Account-scoped ids must use the ``_user_key`` sha256
+    fingerprint, and the middle component must be ``_cache_key()``.
+    """
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+
+    api_key = 'SUPERSECRET_APIKEY_9999'
+    seen = []
+
+    class SpyCache:
+        MY_POSITION = 'MY_POSITION'
+        ORDERBOOK = 'ORDERBOOK'
+        BEST_PRICE = 'BEST_PRICE'
+        MARKET_TRADES = 'MARKET_TRADES'
+        PENDING_ORDERS = 'PENDING_ORDERS'
+        ORDER_DETAIL = 'ORDER_DETAIL'
+        SYMBOL_DETAILS = 'SYMBOL_DETAILS'
+        TICKER = 'TICKER'
+        WALLET = 'WALLET'
+        HISTORICAL_POSITION = 'HISTORICAL_POSITION'
+
+        def get_data(self, name, scope, ident):
+            seen.append((name, scope, ident))
+            return None
+
+        def save_data(self, name, scope, ident, value, ttl):
+            seen.append((name, scope, ident))
+
+    sdk = BitrueFutureSdk({'enable_cache': False, 'debug': True,
+                           'is_show_error': False,
+                           'api_key': api_key, 'secret': 'S'})
+    sdk.redis_cache = SpyCache()
+    sdk.my_position(delay=5)
+    sdk.get_account_wallet(delay=5)
+    sdk.get_pending_orders('BTCUSDT', delay=5)
+    sdk.get_order('BTCUSDT', orderId='42', delay=5)
+    sdk.get_market_trades('BTCUSDT', delay=5)
+    sdk.get_historical_position('BTCUSDT', delay=5)
+
+    assert seen, "no cache operations were recorded"
+    assert not [c for c in seen if api_key in str(c)], "api_key leaked into a cache key"
+    assert all(scope == 'bitrue-FUTURE' for _, scope, _ in seen)
+    fingerprint = sdk._user_key()
+    assert fingerprint != api_key
+    for name, _, ident in seen:
+        assert str(ident).startswith(fingerprint), (name, ident)
+
+
+@pytest.mark.integration
+def test_bitrue_get_price_btc() -> None:
+    """Both sides return a sane price.
+
+    bid and ask are NOT compared across the two calls: each ``get_price`` is
+    its own orderbook snapshot, so on a moving market a later bid can exceed
+    an earlier ask without anything being wrong. The within-snapshot
+    invariant is asserted from a single orderbook read instead, and
+    ``get_price`` already returns 0 if one snapshot is internally crossed.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    ask = sdk.get_price("BTCUSDT", True)
+    bid = sdk.get_price("BTCUSDT", False)
+    if not ask or not bid:
+        # 0 is the documented sentinel; Bitrue's CDN transiently 403s an IP
+        # that has been sweeping hard. That is the SDK degrading correctly,
+        # not a defect, so don't fail the suite on it.
+        pytest.skip("bitrue returned the 0 sentinel (transient block/timeout)")
+    # Same ballpark - guards a bid/ask mix-up without racing the market.
+    assert 0.99 < bid / ask < 1.01
+
+    book = sdk.get_orderbook_normalize("BTCUSDT", 1)
+    if not isinstance(book, dict) or not book.get("bids") or not book.get("asks"):
+        pytest.skip("bitrue orderbook unavailable (transient block)")
+    assert book["bids"][0][0] <= book["asks"][0][0]
+
+
+@pytest.mark.integration
+def test_bitrue_precision_contract_size() -> None:
+    """Precision is keyed by canonical symbol and exposes the contract size."""
+    sdk = nexrade.future_exchange("bitrue")
+    precision = sdk.get_precision()
+    if not precision:
+        pytest.skip("bitrue contracts unavailable (transient block)")
+    assert "BTCUSDT" in precision
+    assert "EBTCUSDT" not in precision  # prefix must not leak into the key
+    btc = precision["BTCUSDT"]
+    assert btc["nativeSymbol"] == "E-BTC-USDT"
+    assert btc["qtyPrecision"] == 0          # volume is an integer contract count
+    assert btc["minStepQty"] == 1.0
+    assert btc["contractSize"] > 0
+    assert btc["sizeMultiplier"] == btc["contractSize"]
+    assert btc["pricePrecision"] > 0
+
+
+@pytest.mark.integration
+def test_bitrue_hourly_klines_have_data() -> None:
+    """The ``1h`` -> ``60min`` mapping must actually yield hourly candles."""
+    sdk = nexrade.future_exchange("bitrue")
+    candles = sdk.get_kline_normalize("BTCUSDT", "1h", limit=3)
+    assert isinstance(candles, list) and len(candles) >= 2, candles
+    assert (candles[1][0] - candles[0][0]) == 3_600_000
+
+
+@pytest.mark.integration
+def test_bitrue_volume_is_coin_denominated() -> None:
+    """Bitrue reports volume in contracts; the SDK must scale it to base coin.
+
+    Live identity: ``amount == vol * price`` in contract terms, so real quote
+    volume is ``amount * multiplier``. Unscaled, BTC volume would be 10,000x
+    too large and cross-exchange comparisons would be meaningless.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    candles = sdk.get_kline_normalize("BTCUSDT", "1m", limit=5)
+    assert isinstance(candles, list) and candles
+    for _ts, _o, high, low, _close, base_vol, quote_vol, _trades in candles:
+        if base_vol <= 0 or quote_vol <= 0:
+            continue
+        implied_price = quote_vol / base_vol
+        mid = (high + low) / 2
+        assert 0.95 < implied_price / mid < 1.05, (
+            f"volume not coin-denominated: implied {implied_price} vs mid {mid}"
+        )
+
+
+@pytest.mark.integration
+def test_bitrue_ticker_normalize_reconciles() -> None:
+    """Bitrue's ``rose`` is a fraction; the unified schema wants percent.
+
+    Also guards the price-key mapping: Bitrue names top-of-book ``buy``/
+    ``sell``, so the shared normalizer's defaults are overridden explicitly -
+    a default like ``ask_keys=('a', ...)`` can otherwise bind to a volume
+    field and silently emit a volume where a price belongs.
+    """
+    sdk = nexrade.future_exchange("bitrue")
+    rows = sdk.get_ticker_normalize()
+    assert rows, "no tickers"
+    by_symbol = {r["symbol"]: r for r in rows}
+    assert "BTCUSDT" in by_symbol
+    btc = by_symbol["BTCUSDT"]
+    assert btc["lastPrice"] > 0
+    assert 0 < btc["bidPrice"] <= btc["askPrice"]
+    # ask must be a price, not a volume that leaked through a key collision.
+    assert 0.9 < btc["askPrice"] / btc["lastPrice"] < 1.1
+    # priceChange must reconcile with last - open.
+    assert abs((btc["lastPrice"] - btc["openPrice"]) - btc["priceChange"]) < 1e-6
+    # percent, not fraction.
+    implied = btc["priceChange"] / btc["openPrice"] * 100
+    assert abs(implied - btc["priceChangePercent"]) < 0.01
+    assert btc["timestamp"] > 10 ** 12
+
+
+# ── 14. Reference cross-audit regressions ───────────────────────────────
+#
+# Findings from auditing both SDKs against an independent reference client.
+# Where the reference and this repo disagreed, the live API was used as the
+# tie-breaker; each test below records which way that went so the reasoning is
+# not lost.
+
+
+def test_bitrue_order_sends_amount() -> None:
+    """``/fapi/v2/order`` documents ``amount`` as required=true.
+
+    Found by cross-audit: the reference client sends ``amount`` and this SDK
+    did not, which risked every order being rejected. Auth is checked before
+    body validation on Bitrue, so a live probe cannot confirm it either way -
+    the docs plus the reference agreement are the evidence. ``amount`` is the
+    notional: contracts * contractSize * price.
+    """
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+
+    sdk = BitrueFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk._multipliers = {'E-BTC-USDT': 0.0001}
+    sent = []
+    sdk.session_auth.place_order = lambda p: sent.append(p) or {
+        'code': '0', 'data': {'orderId': 1}}
+
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False, clientOid='A')
+    assert 'amount' in sent[-1]
+    # 5 contracts * 0.0001 BTC * 60000 = 30 USDT notional.
+    assert abs(float(sent[-1]['amount']) - 30.0) < 1e-9
+
+    # Market orders carry no price, so no notional can be derived - and
+    # Bitrue's market orders take neither field.
+    sdk.place_order('BTCUSDT', 5, 60000, 'BUY', False,
+                    orderType='market', clientOid='A')
+    assert 'amount' not in sent[-1] and 'price' not in sent[-1]
+
+
+def test_xt_position_reads_mark_price() -> None:
+    """``markPrice`` is present on live XT ``position/list`` records.
+
+    XT's own docs sample omits it, so this SDK originally passed
+    ``mark_keys=()`` and always reported a 0 mark price. A captured live
+    response includes it, which is the more reliable source for what the
+    endpoint actually returns. ``breakPrice``/``calMarkPrice`` belong to the
+    separate ``position/break-list`` endpoint and are accepted as fallbacks.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.xt import XtFutureSdk
+
+    sdk = XtFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={'returnCode': 0, 'result': [
+        {'symbol': 'btc_usdt', 'positionSide': 'SHORT', 'positionSize': 10,
+         'entryPrice': 27060, 'positionType': 'ISOLATED', 'leverage': 25,
+         'markPrice': 27050, 'isolatedMargin': 1.0824}]})
+    out = sdk.my_position_normalize()
+    assert len(out) == 1
+    assert out[0]['markPrice'] == 27050.0
+    assert out[0]['side'] == 'short'
+    assert out[0]['marginMode'] == 'isolated'
+
+    # break-list fields are honoured when a caller merges that payload in.
+    sdk.my_position = MagicMock(return_value={'returnCode': 0, 'result': [
+        {'symbol': 'btc_usdt', 'positionSide': 'SHORT', 'positionSize': 10,
+         'entryPrice': 27060, 'positionType': 'ISOLATED', 'leverage': 25,
+         'breakPrice': 30000, 'calMarkPrice': 27050}]})
+    merged = sdk.my_position_normalize()[0]
+    assert merged['markPrice'] == 27050.0
+    assert merged['liquidationPrice'] == 30000.0
+
+
+def test_xt_position_side_matches_reference_convention() -> None:
+    """``_position_side`` must match XT's documented create_order derivation.
+
+    buy+reduce -> SHORT, buy+open -> LONG, sell+reduce -> LONG,
+    sell+open -> SHORT. Getting this backwards would make a close order open
+    an opposing position instead, so it is pinned here.
+    """
+    sdk = nexrade.future_exchange("xt")
+    assert sdk._position_side('BUY', False) == 'LONG'
+    assert sdk._position_side('BUY', True) == 'SHORT'
+    assert sdk._position_side('SELL', False) == 'SHORT'
+    assert sdk._position_side('SELL', True) == 'LONG'
+
+
+def test_xt_extra_timeframes_are_supported() -> None:
+    """2h/6h/8h/3d/1M are often annotated spot-only for XT; live says otherwise.
+
+    All were verified against the futures kline endpoint returning
+    correctly-spaced candles, so they are exposed. This test pins the map so a
+    future edit does not silently drop them back to the docs' shorter list.
+    """
+    from nexrade.sdk.future.xt import _TIMEFRAME_MAP, _TIMEFRAME_MINUTES
+    for tf in ('1m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h',
+               '1d', '3d', '1w', '1M'):
+        assert tf in _TIMEFRAME_MAP, tf
+        assert tf in _TIMEFRAME_MINUTES, tf
+    # XT takes canonical strings natively - no translation needed.
+    assert _TIMEFRAME_MAP['6h'] == '6h'
+    assert _TIMEFRAME_MAP['1M'] == '1M'
+
+
+def test_bitrue_volume_scaling_is_contract_aware() -> None:
+    """Bitrue's kline ``vol`` is a contract count, not a coin amount.
+
+    Naively reporting raw ``vol`` as base volume is wrong. Live check:
+    ``amount / vol`` equals the close price, proving ``vol`` counts contracts
+    and ``amount`` is contracts x price - so real base volume is
+    ``vol * multiplier``. Unscaled, BTC would read ~94,000 coins per minute.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.bitrue import BitrueFutureSdk
+
+    sdk = BitrueFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk._multipliers = {'E-BTC-USDT': 0.0001}
+    # A real 1-minute candle: vol is contracts, amount is contracts x price.
+    sdk.session_unauth.get_kline = MagicMock(return_value=[
+        {'idx': 1785948480000, 'open': 64602.9, 'high': 64626.7,
+         'low': 64593.0, 'close': 64626.6, 'vol': 94534, 'amount': 6106941110.6}])
+    candles = sdk.get_kline_normalize('BTCUSDT', '1m', limit=1)
+    assert len(candles) == 1
+    _ts, _o, _h, _l, close, base_vol, quote_vol, _n = candles[0]
+    # 94534 contracts * 0.0001 = 9.4534 BTC (not 94534 BTC).
+    assert abs(base_vol - 9.4534) < 1e-6
+    # Quote volume reconciles against price.
+    assert abs((quote_vol / base_vol) / close - 1) < 0.01
+
+
+def test_order_states_are_exhaustively_classified() -> None:
+    """Every order state the exchange can emit must be open OR dead.
+
+    Found by cross-audit against reference status maps, which list states the
+    public docs omit. A state in NEITHER tuple is the dangerous case: the
+    position-lifecycle loops (`open_position_limit`, `loop_cancel`) neither
+    break nor re-place on an unrecognised state, so they poll a settled order
+    forever. FILLED is handled separately as the success path.
+    """
+    from nexrade.sdk.future.xt import (_OPEN_STATES as XT_OPEN,
+                                       _DEAD_STATES as XT_DEAD)
+    from nexrade.sdk.future.bitrue import (_OPEN_STATES as BR_OPEN,
+                                           _DEAD_STATES as BR_DEAD)
+
+    # Full XT order-state set. TRIGGERED maps to closed like FILLED.
+    xt_states = {
+        'NEW', 'PARTIALLY_FILLED', 'CANCELED', 'REJECTED', 'EXPIRED',
+        'UNFINISHED', 'NOT_TRIGGERED', 'TRIGGERING',
+        'USER_REVOCATION', 'PLATFORM_REVOCATION', 'HISTORY',
+    }
+    for state in xt_states:
+        assert state in XT_OPEN or state in XT_DEAD, f"xt: {state} unclassified"
+    assert not set(XT_OPEN) & set(XT_DEAD), "xt: state in both tuples"
+
+    # Full Bitrue order-state set.
+    bitrue_states = {
+        'INIT', 'PENDING_CREATE', 'NEW', 'PARTIALLY_FILLED',
+        'CANCELED', 'PENDING_CANCEL', 'REJECTED', 'EXPIRED',
+    }
+    for state in bitrue_states:
+        assert state in BR_OPEN or state in BR_DEAD, f"bitrue: {state} unclassified"
+    assert not set(BR_OPEN) & set(BR_DEAD), "bitrue: state in both tuples"
+
+    # A pending cancel is not yet cancelled - it must count as open.
+    assert 'PENDING_CANCEL' in BR_OPEN
+    # Revocations ARE terminal.
+    assert 'USER_REVOCATION' in XT_DEAD
+    assert 'PLATFORM_REVOCATION' in XT_DEAD
+
+
+# ── 15. WhiteBit cross-audit regressions ────────────────────────────────
+
+
+def test_whitebit_no_reduce_only_param() -> None:
+    """WhiteBit has no ``reduceOnly`` order parameter.
+
+    Found by cross-audit: this SDK sent ``reduceOnly: True`` on one-way
+    closes. The field appears NOWHERE in WhiteBit's API docs repo (0 hits
+    across all 22 files, including the trade-v4 parameter tables and the
+    glossary), and no reference client sends it. One-way mode is the
+    documented default, where a SELL simply reduces an existing long - the
+    closing intent rides on the side. An unsupported field risks a validation
+    rejection on every close.
+    """
+    from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+
+    sdk = WhiteBitFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sent = []
+    sdk.session_auth.place_limit_order = lambda p: sent.append(p) or {'orderId': 1}
+    sdk.session_auth.place_market_order = lambda p: sent.append(p) or {'orderId': 1}
+
+    for side, reduce in (('buy', False), ('sell', True),
+                         ('sell', False), ('buy', True)):
+        sdk.place_order('BTCUSDT', 0.001, 60000, side, reduce, clientOid='A')
+        assert 'reduceOnly' not in sent[-1], sent[-1]
+        # One-way is the default, so no positionSide either (error 114 risk).
+        assert 'positionSide' not in sent[-1], sent[-1]
+
+
+def test_whitebit_position_side_only_in_hedge_mode() -> None:
+    """``positionSide`` is documented "Yes, when hedge mode enabled".
+
+    Values are LONG / SHORT / BOTH. Sending a LONG/SHORT leg on a one-way
+    account is rejected with error 114 ("Order's position side does not match
+    user's setting"), so it must be omitted unless hedging. A close keeps the
+    leg it closes: a SELL reducing a long is still LONG.
+    """
+    from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+
+    hedged = WhiteBitFutureSdk({'enable_cache': False, 'is_show_error': False,
+                                'is_hedge_mode': True})
+    sent = []
+    hedged.session_auth.place_limit_order = lambda p: sent.append(p) or {'orderId': 1}
+
+    for side, reduce, expected in (('buy', False, 'LONG'), ('sell', True, 'LONG'),
+                                   ('sell', False, 'SHORT'), ('buy', True, 'SHORT')):
+        hedged.place_order('BTCUSDT', 0.001, 60000, side, reduce, clientOid='A')
+        assert sent[-1]['positionSide'] == expected, (side, reduce, sent[-1])
+        assert 'reduceOnly' not in sent[-1]
+
+
+def test_whitebit_cancel_side_orders_works_in_one_way_mode() -> None:
+    """``reduce=True`` must still match orders when ``positionSide`` is BOTH.
+
+    In one-way mode WhiteBit reports ``positionSide: "BOTH"`` on every order,
+    so the old reduce filter - which tested for LONG/SHORT - never matched
+    anything and ``cancel_side_orders(reduce=True)`` silently cancelled
+    nothing. A caller closing a position would have left its resting orders in
+    place. Hedge mode, where the leg IS distinguishable, must still filter.
+    """
+    from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+
+    sdk = WhiteBitFutureSdk({'enable_cache': False, 'is_show_error': False})
+    cancelled = []
+    sdk.cancel_order = lambda symbol, oid: cancelled.append(oid)
+
+    # One-way: positionSide is BOTH, so the reduce filter cannot apply.
+    sdk.get_pending_orders = lambda symbol=None: [
+        {'orderId': 1, 'market': 'BTC_PERP', 'side': 'buy',
+         'price': '60000', 'positionSide': 'BOTH'},
+        {'orderId': 2, 'market': 'BTC_PERP', 'side': 'sell',
+         'price': '70000', 'positionSide': 'BOTH'},
+    ]
+    for reduce, side, expected in ((False, 'BUY', [1]), (True, 'BUY', [1]),
+                                   (False, 'SELL', [2]), (True, 'SELL', [2])):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+    # Hedge: the leg is known, so reduce must filter precisely.
+    sdk.get_pending_orders = lambda symbol=None: [
+        {'orderId': 10, 'market': 'BTC_PERP', 'side': 'buy',
+         'price': '60000', 'positionSide': 'LONG'},    # open long
+        {'orderId': 11, 'market': 'BTC_PERP', 'side': 'sell',
+         'price': '70000', 'positionSide': 'LONG'},    # close long
+        {'orderId': 12, 'market': 'BTC_PERP', 'side': 'sell',
+         'price': '71000', 'positionSide': 'SHORT'},   # open short
+        {'orderId': 13, 'market': 'BTC_PERP', 'side': 'buy',
+         'price': '59000', 'positionSide': 'SHORT'},   # close short
+    ]
+    for reduce, side, expected in ((False, 'BUY', [10]), (True, 'SELL', [11]),
+                                   (False, 'SELL', [12]), (True, 'BUY', [13])):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+
+def test_whitebit_position_notional_is_not_margin() -> None:
+    """``margin`` is posted collateral, NOT the position's notional value.
+
+    Found by cross-audit: this SDK mapped ``notional_keys=('margin', ...)``,
+    so a levered position reported its collateral as its size - 4.2 instead of
+    82.50 on WhiteBit's own documented sample, a ~20x understatement that
+    would corrupt any cross-exchange exposure calculation. WhiteBit publishes
+    no notional field at all, so it is derived from |amount| * basePrice.
+
+    Also pins the timestamp: ``openDate``/``modifyDate`` are float SECONDS and
+    are not among the shared helper's default ms key names, so they must be
+    named explicitly or ``timestamp`` stays 0.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+
+    sdk = WhiteBitFutureSdk({'enable_cache': False, 'is_show_error': False})
+    # WhiteBit's own documented positions/open sample.
+    sdk.my_position = MagicMock(return_value=[
+        {"positionId": 479975679, "market": "BTC_PERP",
+         "openDate": 1741941025.3098869, "modifyDate": 1741941025.3098869,
+         "amount": "0.001", "basePrice": "82498.7",
+         "liquidationPrice": "70177.2", "pnl": "1.5", "pnlPercent": "0.00",
+         "margin": "4.2", "freeMargin": "9.9", "funding": "0"},
+        {"positionId": 2, "market": "ETH_PERP", "openDate": 1741941025.0,
+         "amount": "-0.5", "basePrice": "3000", "liquidationPrice": "3500",
+         "pnl": "-2.0", "margin": "10"},
+    ])
+    out = sdk.my_position_normalize()
+    assert len(out) == 2
+    by_symbol = {r['symbol']: r for r in out}
+
+    btc = by_symbol['BTCPERP']
+    # 0.001 * 82498.7 = 82.4987, NOT the 4.2 margin.
+    assert abs(btc['notional'] - 82.4987) < 1e-6, btc['notional']
+    assert btc['notional'] != 4.2
+    assert btc['entryPrice'] == 82498.7
+    assert btc['unrealizedPnl'] == 1.5
+    assert btc['liquidationPrice'] == 70177.2
+    # openDate is float seconds -> unified schema wants ms.
+    assert btc['timestamp'] > 10 ** 12, btc['timestamp']
+
+    # Negative amount means short, and notional uses the absolute size.
+    eth = by_symbol['ETHPERP']
+    assert eth['side'] == 'short'
+    assert abs(eth['notional'] - 1500.0) < 1e-9
+
+
+def test_whitebit_kline_field_order_is_ohcl() -> None:
+    """WhiteBit's kline row is ``[ts, open, CLOSE, high, low, volume, amount]``.
+
+    Close comes BEFORE high/low - not the usual [o,h,l,c] layout. Index 2 is
+    close, 3 is high, 4 is low, and live data confirms it (index 3 is the row
+    maximum, index 4 the minimum). Assuming the standard order would silently
+    swap close with high on every candle.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+
+    sdk = WhiteBitFutureSdk({'enable_cache': False, 'is_show_error': False})
+    # A real BTC_PERP hourly row.
+    sdk.session_unauth.get_kline = MagicMock(return_value={'result': [
+        [1785967200, '64716.9', '64627.3', '64759.8', '64609.6',
+         '183.235', '11851419.7127']]})
+    candles = sdk.get_kline_normalize('BTCUSDT', '1h', limit=1)
+    assert len(candles) == 1
+    ts, o, high, low, close, base_vol, quote_vol, _n = candles[0]
+    assert ts == 1785967200000          # seconds -> ms
+    assert o == 64716.9
+    assert close == 64627.3             # index 2, not index 4
+    assert high == 64759.8              # index 3
+    assert low == 64609.6               # index 4
+    assert base_vol == 183.235
+    assert quote_vol == 11851419.7127
+    # The invariant that catches a swapped mapping.
+    assert high >= max(o, close) and low <= min(o, close)
+
+
+# ── 16. Kraken cross-audit regressions ──────────────────────────────────
+
+
+def test_kraken_signing_strips_derivatives_prefix() -> None:
+    """The signed ``endpointPath`` must NOT include the ``/derivatives`` prefix.
+
+    Found by cross-audit and confirmed against Kraken's own reference client,
+    which does exactly this before hashing::
+
+        if endpoint.startswith('/derivatives'):
+            endpoint = endpoint[len('/derivatives'):]
+
+    The docs' worked example path is likewise ``/api/v3/orderbook``. The
+    request URL still carries ``/derivatives`` - only the signature payload
+    drops it. Signing the full path yields a well-formed but non-verifying
+    Authent, and Kraken answers with a generic ``authenticationError`` that is
+    byte-identical to a bad-key response, so this failed 100% of authenticated
+    calls while looking like a credentials problem.
+    """
+    import base64
+    import hashlib
+    import hmac
+    from nexrade.api.kraken import KrakenFutureApi
+
+    secret = base64.b64encode(b'x' * 64).decode()
+    api = KrakenFutureApi('KEY', secret)
+
+    def reference(post_data, nonce, endpoint):
+        # Kraken's published algorithm, verbatim.
+        if endpoint.startswith('/derivatives'):
+            endpoint = endpoint[len('/derivatives'):]
+        digest = hashlib.sha256((post_data + nonce + endpoint).encode()).digest()
+        return base64.b64encode(
+            hmac.new(base64.b64decode(secret), digest, hashlib.sha512).digest()).decode()
+
+    nonce = '1415957147987'
+    cases = [
+        ('/derivatives/api/v3/accounts', ''),
+        ('/derivatives/api/v3/sendorder', 'symbol=PF_XBTUSD&side=buy&size=1'),
+        ('/derivatives/api/v3/openpositions', ''),
+        ('/derivatives/api/v3/leveragepreferences', 'symbol=PF_XBTUSD&maxLeverage=5'),
+    ]
+    for path, post_data in cases:
+        assert api._sign(post_data, nonce, path) == reference(post_data, nonce, path), path
+
+    # History endpoints have no /derivatives prefix - they must pass through.
+    assert api._sign('', nonce, '/api/history/v3/orders') == \
+        reference('', nonce, '/api/history/v3/orders')
+
+    # And the stripping must actually change the result, else the test is vacuous.
+    stripped = api._sign('', nonce, '/derivatives/api/v3/accounts')
+    unstripped = base64.b64encode(hmac.new(
+        base64.b64decode(secret),
+        hashlib.sha256(('' + nonce + '/derivatives/api/v3/accounts').encode()).digest(),
+        hashlib.sha512).digest()).decode()
+    assert stripped != unstripped
+
+
+def test_kraken_position_parses_iso_timestamp_and_symbol() -> None:
+    """``/openpositions`` rows need three Kraken-specific fixups.
+
+    * ``fillTime`` is an ISO-8601 STRING; the shared helper only reads numeric
+      timestamps, so it silently produced 0 for every position.
+    * ``symbol`` arrives LOWERCASE here (``pf_xbtusd``) unlike every other
+      endpoint, so it has to be normalised explicitly.
+    * Kraken sends no notional on this endpoint, so it is derived from
+      |size| * price rather than left at 0.
+    """
+    from unittest.mock import MagicMock
+
+    sdk = nexrade.future_exchange("kraken")
+    sdk.my_position = MagicMock(return_value={'result': 'success', 'openPositions': [
+        {"side": "long", "symbol": "pf_xbtusd", "price": "27000",
+         "fillTime": "2023-02-22T11:37:16.685Z", "size": "2",
+         "unrealizedFunding": "-8.15E-8", "maxFixedLeverage": "5.0"},
+        {"side": "short", "symbol": "pi_xrpusd", "price": "0.7533",
+         "fillTime": "2022-03-03T22:51:16.566Z", "size": "230",
+         "unrealizedFunding": "-0.0018"},
+    ]})
+    out = sdk.my_position_normalize()
+    assert len(out) == 2
+    by_symbol = {r['symbol']: r for r in out}
+
+    btc = by_symbol['BTCUSDT']          # not 'PFXBTUSD'
+    assert btc['side'] == 'long'
+    assert btc['contracts'] == 2.0
+    assert btc['entryPrice'] == 27000.0
+    assert btc['leverage'] == 5.0
+    assert btc['timestamp'] == 1677065836685      # parsed from ISO-8601
+    assert abs(btc['notional'] - 54000.0) < 1e-9  # |2| * 27000
+
+    short = by_symbol['XRPUSDT']
+    assert short['side'] == 'short'
+    assert short['timestamp'] > 10 ** 12
+    # unrealizedFunding is funding accrual, NOT unrealized PnL - it must not
+    # be reported as pnl (Kraken publishes no unrealized PnL here).
+    assert short['unrealizedPnl'] == 0.0
+
+
+def test_kraken_ticker_maps_high_low_and_iso_timestamp() -> None:
+    """``high24h``/``low24h``/``lastTime`` need explicit mapping.
+
+    ``high24h`` and ``low24h`` are not in the shared helper's default key
+    tuples, so high/low silently stayed 0 on every symbol. ``lastTime`` is an
+    ISO-8601 string, so the timestamp stayed 0 too.
+    """
+    from unittest.mock import MagicMock
+
+    sdk = nexrade.future_exchange("kraken")
+    sdk.get_tickers = MagicMock(return_value={'result': 'success', 'tickers': [
+        {"symbol": "PF_XBTUSD", "last": 64490, "bid": 64492, "ask": 64493,
+         "open24h": 64011, "high24h": 64976, "low24h": 63397,
+         "vol24h": 4220.33, "volumeQuote": 271793531.31, "change24h": 0.75,
+         "lastTime": "2026-08-06T03:30:28.691955Z"},
+    ]})
+    rows = sdk.get_ticker_normalize()
+    assert len(rows) == 1
+    btc = rows[0]
+    assert btc['symbol'] == 'BTCUSDT'
+    assert btc['highPrice'] == 64976.0
+    assert btc['lowPrice'] == 63397.0
+    assert btc['highPrice'] >= btc['lastPrice'] >= btc['lowPrice']
+    assert btc['timestamp'] > 10 ** 12          # parsed from ISO-8601
+    assert btc['volume'] == 4220.33             # vol24h is BASE for linear
+    assert btc['quoteVolume'] == 271793531.31
+    # change24h is a PERCENT, so it must not land in the absolute-change slot.
+    assert btc['priceChangePercent'] == 0.75
+
+
+@pytest.mark.integration
+def test_kraken_ticker_high_low_populated_live() -> None:
+    """Live guard: the high/low mapping must survive a real response."""
+    sdk = nexrade.future_exchange("kraken")
+    rows = sdk.get_ticker_normalize()
+    if not rows:
+        pytest.skip("kraken tickers unavailable")
+    with_high = [r for r in rows if r['highPrice'] > 0]
+    # Index/reference symbols legitimately carry no OHLC, but the bulk of
+    # tradeable contracts must have it.
+    assert len(with_high) > len(rows) * 0.5, (
+        f"only {len(with_high)}/{len(rows)} tickers have a high price"
+    )
+    for r in with_high[:20]:
+        assert r['highPrice'] >= r['lowPrice']
+        assert r['timestamp'] > 10 ** 12

@@ -31,6 +31,8 @@ _REGISTRY = {
     'hyperliquid': ('nexrade.sdk.future.hyperliquid', 'HyperliquidFutureSdk'),
     'aster': ('nexrade.sdk.future.aster', 'AsterFutureSdk'),
     'grvt': ('nexrade.sdk.future.grvt', 'GrvtFutureSdk'),
+    'xt': ('nexrade.sdk.future.xt', 'XtFutureSdk'),
+    'bitrue': ('nexrade.sdk.future.bitrue', 'BitrueFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs

@@ -1,2 +1,3 @@
 from .spot import XtSpotApi
-__all__ = ['XtSpotApi']
+from .future import XtFutureApi
+__all__ = ['XtSpotApi', 'XtFutureApi']

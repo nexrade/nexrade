@@ -46,8 +46,9 @@ LEG_TAKING_EXCHANGES = ['bitget', 'mexc', 'phemex']
 
 # Everything else: `side` is matched literally, no get_close_order_side.
 FLIP_EXCHANGES = [
-    'aster', 'binance', 'bingx', 'bitmart', 'bybit', 'coinex', 'cryptocom',
-    'gate', 'grvt', 'htx', 'hyperliquid', 'kraken', 'kucoin', 'okx', 'whitebit',
+    'aster', 'binance', 'bingx', 'bitmart', 'bitrue', 'bybit', 'coinex',
+    'cryptocom', 'gate', 'grvt', 'htx', 'hyperliquid', 'kraken', 'kucoin',
+    'okx', 'whitebit', 'xt',
 ]
 
 
@@ -268,7 +269,7 @@ def test_end_to_end_bitget_matches_the_right_leg():
 
 @pytest.mark.parametrize('exchange', FLIP_EXCHANGES)
 def test_other_sdks_are_untouched(exchange):
-    """The 15 flip-convention SDKs must NOT have gained the translation.
+    """The 17 flip-convention SDKs must NOT have gained the translation.
 
     They match `side` literally. If one grows a get_close_order_side call in
     cancel_side_orders without its callers being updated, closing a long

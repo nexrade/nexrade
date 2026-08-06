@@ -51,6 +51,19 @@ class KrakenFutureApi:
             return str(n)
 
     def _sign(self, post_data: str, nonce: str, endpoint_path: str) -> str:
+        """Compute the ``Authent`` header.
+
+        The signed ``endpointPath`` must NOT include the ``/derivatives``
+        prefix even though the request URL does — Kraken's own reference
+        client strips it before hashing, and the docs' example path is
+        ``/api/v3/orderbook``. Signing the full ``/derivatives/api/v3/...``
+        produces a valid-looking but non-verifying signature, which the API
+        rejects with a generic ``authenticationError`` indistinguishable from
+        a bad key, so the failure is easy to misdiagnose as a credentials
+        problem.
+        """
+        if endpoint_path.startswith("/derivatives"):
+            endpoint_path = endpoint_path[len("/derivatives"):]
         sha256_digest = hashlib.sha256((post_data + nonce + endpoint_path).encode("utf-8")).digest()
         mac = hmac.new(self._secret_decoded, sha256_digest, hashlib.sha512).digest()
         return base64.b64encode(mac).decode("utf-8")

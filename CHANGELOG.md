@@ -4,6 +4,107 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] — 2026-08-06
+
+### Added
+
+- **XT.com USDⓈ-M futures SDK** ([nexrade/sdk/future/xt.py](nexrade/sdk/future/xt.py),
+  [nexrade/api/xt/v4/future.py](nexrade/api/xt/v4/future.py)) — registered as
+  `xt`. Two XT traits shape the implementation: order quantities are **integer
+  contract counts** (one contract is `contractSize` of the base coin), and
+  every order carries a mandatory `positionSide` (`LONG`/`SHORT`) with no
+  `reduceOnly` flag — closing rides on the leg. XT exposes no position-mode
+  switch, so `is_hedge_mode` is hardcoded `True`; `place_order` accepts
+  `is_hedge` for signature parity but cannot act on it.
+- **Bitrue USDⓈ-M futures SDK** ([nexrade/sdk/future/bitrue.py](nexrade/sdk/future/bitrue.py),
+  [nexrade/api/bitrue/v1/future.py](nexrade/api/bitrue/v1/future.py)) —
+  registered as `bitrue`. Contracts are named `E-BTC-USDT`, quantities are
+  integer contract counts, and reduce-only rides on `open=CLOSE` rather than a
+  flag. Bitrue's futures auth (`X-CH-APIKEY`/`X-CH-TS`/`X-CH-SIGN` over
+  `ts + METHOD + path + body`) is unrelated to the existing Bitrue *spot*
+  client, so it does not share signing code.
+
+  Two API gaps are worth knowing at the call site: there is **no public
+  market-trades endpoint** (`get_market_trades` falls back to the account's
+  own fills and therefore needs credentials), and **no bulk ticker** — 
+  `get_tickers` fans out one request per contract over a pooled session.
+
+  The futures registry is now 20 exchanges.
+
+### Fixed
+
+- **Kraken futures signed every request over the wrong string**
+  ([nexrade/api/kraken/v3/future.py](nexrade/api/kraken/v3/future.py)) — the
+  `Authent` payload included the `/derivatives` prefix, but the signed
+  `endpointPath` must not (Kraken's own reference client strips it; the docs'
+  example path is `/api/v3/orderbook`). The request URL still carries the
+  prefix — only the signature drops it. **Every authenticated call failed**:
+  orders, cancels, positions, balances. Hard to diagnose, because Kraken
+  answers a bad signature and a bad key with an identical generic
+  `authenticationError`.
+- **Kraken position and ticker fields silently defaulted to 0**
+  ([nexrade/sdk/future/kraken.py](nexrade/sdk/future/kraken.py)):
+  - `fillTime` / `lastTime` are ISO-8601 **strings**, so every position and
+    ticker `timestamp` was `0`.
+  - `/openpositions` returns **lowercase** symbols (`pf_xbtusd`) unlike every
+    other endpoint, and `unformat_symbol` was uppercase-anchored — positions
+    reported `PFXBTUSD` instead of `BTCUSDT`, matching nothing cross-exchange.
+  - Ticker `high`/`low` were never mapped (Kraken uses `high24h`/`low24h`).
+  - `unrealizedFunding` (accrued funding) was being reported as unrealized
+    PnL; the real field is `unrealizedPnl`.
+  - `notional` is now derived from `|size| * price` — Kraken publishes none.
+- **WhiteBit sent an unsupported `reduceOnly` order parameter**
+  ([nexrade/sdk/future/whitebit.py](nexrade/sdk/future/whitebit.py)) — the
+  field appears nowhere in WhiteBit's API docs. One-way mode is the documented
+  default, where a SELL simply reduces an existing long, so the closing intent
+  rides on the side. `positionSide` is still sent in hedge mode, where it is
+  required (error 114 otherwise).
+- **WhiteBit `cancel_side_orders(reduce=True)` silently cancelled nothing** —
+  the reduce filter tested `positionSide` for `LONG`/`SHORT`, but one-way mode
+  reports `BOTH` on every order, so nothing ever matched and a caller closing a
+  position left its resting orders in place. The filter now applies only in
+  hedge mode, where the leg is actually distinguishable.
+- **WhiteBit reported posted collateral as position notional** — `margin` is
+  collateral, not position value (4.2 vs a real 82.50 on WhiteBit's own
+  documented sample, a ~20x understatement that corrupts cross-exchange
+  exposure sizing). Now derived from `|amount| * basePrice`. Position
+  `timestamp` was also always `0`: `openDate`/`modifyDate` are float **seconds**
+  under non-default key names.
+- **KuCoin `BTCUSDT` mapped to a non-existent contract**
+  ([nexrade/sdk/future/kucoin.py](nexrade/sdk/future/kucoin.py)) — KuCoin lists
+  Bitcoin as **XBT**, so canonical `BTCUSDT` must become `XBTUSDTM`;
+  `reformat_symbol` only appended the `M`, yielding `BTCUSDTM`. Every public
+  BTC read returned nothing, silently. The mapping is anchored to the base
+  asset so `AIXBTUSDT` (already XBT) and `ETHBTCUSDT` (BTC is the quote) — both
+  real contracts — pass through unchanged.
+- **Order states that were neither open nor terminal caused infinite polling**
+  on `xt` and `bitrue` — the position-lifecycle loops neither break nor
+  re-place on an unrecognised state, so a settled order was polled forever. XT
+  gained `UNFINISHED` / `NOT_TRIGGERED` / `TRIGGERING` /
+  `USER_REVOCATION` / `PLATFORM_REVOCATION` / `HISTORY`; Bitrue gained
+  `PENDING_CREATE` / `PENDING_CANCEL`.
+- **XT hourly klines returned no data** — `1h` is documented and accepted, but
+  answers HTTP 200 with an empty body; `2h`/`6h`/`8h`/`3d`/`1M` are documented
+  as spot-only yet work on futures. Verified live and mapped accordingly.
+- **Bitrue orders omitted the required `amount` field** on `/fapi/v2/order`,
+  and **`is_success` accepted the SDK's own `error_message` sentinel** as a
+  success — a bare `{'msg': 'failed'}` passed the envelope-less-payload
+  fallback, so `modify_order` reported success after a failed cancel and the
+  lifecycle loops would spin on a dead order.
+
+### Testing
+
+- Test suite grows to **695 collected** (from 622). New coverage includes
+  `xt` and `bitrue` across the shared kline / orderbook / trades / ticker /
+  position normalize suites, symbol round-trip guards, cache-key security
+  (`api_key` must never appear in a Redis key), and regression tests pinning
+  each fix above to the evidence that justified it.
+- **Note:** authenticated paths (order placement, cancellation, live position
+  reads) are covered for request construction and sentinel behaviour only —
+  they have not been exercised against a funded account. The Kraken signing
+  fix in particular is verified against Kraken's published algorithm rather
+  than a real authenticated round-trip.
+
 ## [0.2.1] — 2026-08-03
 
 ### Added

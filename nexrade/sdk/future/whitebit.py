@@ -164,6 +164,28 @@ class WhiteBitFutureSdk(Base):
         """Return open positions in the unified nexrade position schema
         (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
         Empty list on error or when no positions are open.
+
+        WhiteBit's ``positions/open`` rows look like::
+
+            {"positionId": 479975679, "market": "BTC_PERP",
+             "openDate": 1741941025.31, "modifyDate": 1741941025.31,
+             "amount": "0.001", "basePrice": "82498.7",
+             "liquidationPrice": "70177.2", "pnl": "0", "pnlPercent": "0.00",
+             "margin": "4.2", "freeMargin": "9.9", "funding": "0"}
+
+        Two field choices are deliberate:
+
+        * ``margin`` is the COLLATERAL posted, not the position's notional
+          value — using it as notional understates a levered position by the
+          leverage factor (4.2 vs a real 82.50 on the sample above). WhiteBit
+          publishes no notional field at all, so it is derived as
+          ``|amount| * basePrice``.
+        * ``openDate``/``modifyDate`` are float SECONDS, not the millisecond
+          keys the shared helper looks for by default, so they are named
+          explicitly (the helper handles the seconds→ms scaling).
+
+        ``amount`` is signed, so the side is inferred from its sign; there is
+        no explicit side field. There is no mark price on this endpoint.
         """
         try:
             raw = self.my_position(delay)
@@ -173,17 +195,28 @@ class WhiteBitFutureSdk(Base):
             out = []
             for r in records:
                 try:
-                    # Whitebit has no explicit ``side`` field; ``amount`` is signed.
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('market',),
                         size_keys=('amount',),
-                        mark_keys=('mark_price', 'markPrice'),
+                        entry_keys=('basePrice',),
+                        mark_keys=(),  # not present on WhiteBit positions
                         liq_keys=('liquidationPrice', 'liquidation_price'),
-                        notional_keys=('margin', 'value', 'position_value'),
+                        pnl_keys=('pnl', 'unrealizedPnl'),
+                        notional_keys=(),  # derived below — `margin` is collateral
+                        ts_keys=('modifyDate', 'openDate'),
                     )
-                    if rec:
-                        out.append(rec)
+                    if not rec:
+                        continue
+                    # WhiteBit reports no notional; derive it from size x entry
+                    # so cross-exchange position sizing stays comparable.
+                    if not rec.get('notional'):
+                        try:
+                            rec['notional'] = abs(float(rec.get('contracts') or 0)) * \
+                                float(rec.get('entryPrice') or 0)
+                        except (TypeError, ValueError):
+                            pass
+                    out.append(rec)
                 except (KeyError, ValueError, TypeError):
                     continue
             return out
@@ -325,6 +358,20 @@ class WhiteBitFutureSdk(Base):
             return self.log_error(e)
 
     def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
+        """Place a collateral (futures) order.
+
+        ``positionSide`` is documented as "Yes, when hedge mode enabled" and
+        takes LONG / SHORT / BOTH, so it is sent only when hedging; sending a
+        LONG/SHORT leg on a one-way account is rejected with error 114
+        ("Order's position side does not match user's setting").
+
+        There is deliberately no ``reduceOnly`` flag. It appears nowhere in
+        WhiteBit's API docs (0 hits across the whole docs repo). One-way mode
+        is the documented default, where a SELL simply reduces an existing
+        long — the closing intent is carried by the side, not a flag. An
+        unsupported field risks a validation rejection on every close, so
+        ``reduce`` only influences the hedge-mode leg.
+        """
         try:
             hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             side = side.lower()
@@ -339,12 +386,10 @@ class WhiteBitFutureSdk(Base):
                 'clientOrderId': clientOid,
             }
             if hedged:
-                # WhiteBit docs: positionSide (LONG/SHORT) is required in hedge
-                # mode (error 114 otherwise); it must be omitted in one-way mode.
+                # Closing keeps the leg it closes: a SELL that reduces a long
+                # still belongs to the LONG leg.
                 is_long_leg = (side == 'buy') != reduce
                 params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
-            elif reduce:
-                params['reduceOnly'] = True
             if orderType.lower() == 'market':
                 response = self.session_auth.place_market_order(params)
             else:
@@ -685,6 +730,18 @@ class WhiteBitFutureSdk(Base):
             return self.log_error(e)
 
     def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
+        """Cancel open orders on one side.
+
+        ``side`` is matched literally (the flip convention): closing a long
+        means passing ``'SELL'``.
+
+        Reduce intent can only be inferred in HEDGE mode, where an order whose
+        ``positionSide`` opposes its ``side`` is a close. In one-way mode
+        WhiteBit reports ``positionSide`` as ``BOTH`` on every order, so there
+        is nothing to distinguish an opening order from a closing one — the
+        reduce filter is skipped rather than applied, because applying it
+        would match nothing and silently cancel none of the caller's orders.
+        """
         skipNewOrder = False
         if all_order == {}:
             all_order = self.get_pending_orders(symbol=symbol)
@@ -700,10 +757,14 @@ class WhiteBitFutureSdk(Base):
                     continue
                 if single_order.get('side', '').upper() != side.upper():
                     continue
-                position_side = single_order.get('positionSide', 'BOTH')
-                order_reduce = position_side == 'SHORT' if side.upper() == 'BUY' else position_side == 'LONG'
-                if order_reduce != reduce:
-                    continue
+                position_side = str(single_order.get('positionSide') or 'BOTH').upper()
+                if position_side in ('LONG', 'SHORT'):
+                    # Hedge mode: an order reduces when its side opposes its leg.
+                    order_reduce = (position_side == 'SHORT' if side.upper() == 'BUY'
+                                    else position_side == 'LONG')
+                    if order_reduce != reduce:
+                        continue
+                # else one-way ('BOTH'): not distinguishable, so don't filter.
                 if float(single_order.get('price') or 0) == skip_price:
                     continue
                 orders_id.append(single_order.get('orderId'))

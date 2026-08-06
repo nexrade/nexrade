@@ -92,9 +92,16 @@ class KrakenFutureSdk(Base):
         return f"PF_{base}USD"
 
     def unformat_symbol(self, kraken_symbol):
+        """``PF_XBTUSD`` → ``BTCUSDT``.
+
+        Upper-cased first: the tickers/instruments feeds return uppercase
+        symbols, but ``openpositions`` returns them LOWERCASE (``pf_xbtusd``),
+        and an anchored uppercase-only match would silently pass those through
+        unconverted.
+        """
         if not kraken_symbol:
             return kraken_symbol
-        m = _KRAKEN_SYMBOL_RE.match(kraken_symbol)
+        m = _KRAKEN_SYMBOL_RE.match(str(kraken_symbol).upper())
         if not m:
             return kraken_symbol
         base = _BASE_MAP_FROM_KRAKEN.get(m.group(2), m.group(2))
@@ -177,6 +184,22 @@ self._user_key(''), response, 30,
         """Return open positions in the unified nexrade position schema
         (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
         Empty list on error or when no positions are open.
+
+        ``/openpositions`` rows are flat, e.g.::
+
+            {"side": "long", "symbol": "pf_ftmusd", "price": "0.4921",
+             "fillTime": "2023-02-22T11:37:16.685Z", "size": "1",
+             "unrealizedFunding": "-8.15e-8", "maxFixedLeverage": "1.0"}
+
+        Three Kraken quirks are handled here:
+
+        * ``symbol`` comes back LOWERCASE on this endpoint (``pf_ftmusd``)
+          while tickers/instruments return uppercase, so it is normalised to
+          the canonical form explicitly.
+        * ``fillTime`` is an ISO-8601 STRING, not an epoch number, so the
+          shared helper cannot parse it — it is converted to ms here.
+        * Kraken publishes no notional on this endpoint, so it is derived from
+          ``|size| * price``.
         """
         try:
             raw = self.my_position(delay)
@@ -188,24 +211,47 @@ self._user_key(''), response, 30,
             out = []
             for r in records:
                 try:
-                    # Kraken Futures wraps the actual fields under
-                    # ``raw['position']`` — nested_key merges them up before
-                    # the helper reads.
+                    rec_in = dict(r) if isinstance(r, dict) else r
+                    if isinstance(rec_in, dict):
+                        native = rec_in.get('symbol')
+                        if native:
+                            rec_in['symbol'] = self.unformat_symbol(native)
+                        # fillTime is ISO-8601; pre-convert to epoch ms so the
+                        # shared helper (numeric-only) can pick it up.
+                        fill = rec_in.get('fillTime')
+                        if isinstance(fill, str) and fill:
+                            try:
+                                iso = fill.replace('Z', '+00:00')
+                                rec_in['fillTime'] = int(
+                                    datetime.fromisoformat(iso).timestamp() * 1000)
+                            except ValueError:
+                                rec_in.pop('fillTime', None)
                     rec = self.normalize_position_record(
-                        r,
-                        nested_key='position',
+                        rec_in,
                         size_keys=('size',),
                         side_from_sign=False,
                         side_keys=('side', 'posSide'),
                         side_map={'long': 'long', 'short': 'short'},
                         entry_keys=('price', 'entryPrice'),
                         leverage_keys=('maxFixedLeverage', 'leverage'),
-                        pnl_keys=('pnl', 'unrealisedFunding', 'unrealisedPnl'),
+                        # `unrealizedFunding` is accrued funding, NOT PnL, so
+                        # it must not feed this slot; `unrealizedPnl` is the
+                        # real field (present on every documented sample).
+                        pnl_keys=('unrealizedPnl', 'unrealisedPnl', 'pnl'),
                         notional_keys=('positionValue', 'value', 'notional', 'marketValue'),
                         ts_keys=('fillTime', 'timestamp', 'updateTime'),
                     )
-                    if rec:
-                        out.append(rec)
+                    if not rec:
+                        continue
+                    # Kraken reports no notional on /openpositions; derive it
+                    # so cross-exchange position sizing stays comparable.
+                    if not rec.get('notional'):
+                        try:
+                            rec['notional'] = abs(float(rec.get('contracts') or 0)) * \
+                                float(rec.get('entryPrice') or 0)
+                        except (TypeError, ValueError):
+                            pass
+                    out.append(rec)
                 except (KeyError, ValueError, TypeError):
                     continue
             return out
@@ -596,12 +642,16 @@ self._user_key(''), response, 30,
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
-        Kraken futures "/api/v3/derivatives/tickers" wraps records in
+        Kraken futures "/derivatives/api/v3/tickers" wraps records in
         {"tickers": [...]}. Symbols are like PF_XBTUSD; unformat_symbol
         maps them back to canonical BTCUSDT (strips PF_ prefix and
-        XBT -> BTC). change24h is the 24h percent change, volume
+        XBT -> BTC). change24h is the 24h percent change, vol24h
         is base, volumeQuote is quote, and last / bid / ask
         are the canonical last / bid / ask prices.
+
+        Two field names need explicit mapping: high24h / low24h are not in
+        the shared helper's default key tuples, and lastTime is an ISO-8601
+        STRING rather than an epoch number, so it is converted here.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -618,11 +668,21 @@ self._user_key(''), response, 30,
                 if not isinstance(r, dict):
                     continue
                 native = r.get('symbol') or r.get('pair')
+                r = dict(r)
                 if native and hasattr(self, 'unformat_symbol'):
-                    r = {**r, 'symbol': self.clean_symbol(self.unformat_symbol(native))}
+                    r['symbol'] = self.clean_symbol(self.unformat_symbol(native))
+                last_time = r.get('lastTime')
+                if isinstance(last_time, str) and last_time:
+                    try:
+                        r['lastTime'] = int(datetime.fromisoformat(
+                            last_time.replace('Z', '+00:00')).timestamp() * 1000)
+                    except ValueError:
+                        r.pop('lastTime', None)
                 rec = self.normalize_ticker_record(
                     r,
                     open_keys=('openPrice', 'open24h', 'open'),
+                    high_keys=('highPrice', 'high24h', 'high'),
+                    low_keys=('lowPrice', 'low24h', 'low'),
                     # Kraken derivatives ticker uses vol24h (base volume) and
                     # volumeQuote (quote volume); change24h is the 24h PERCENT
                     # change, so it must not feed the absolute-change slot.
@@ -631,7 +691,7 @@ self._user_key(''), response, 30,
                     change_keys=('priceChange', 'change'),
                     change_pct_keys=('priceChangePercent', 'change24h',
                                      'changePct', 'change_percent'),
-                    ts_keys=('timestamp', 'ts', 't', 'lastTime'),
+                    ts_keys=('lastTime', 'timestamp', 'ts', 't'),
                 )
                 if rec:
                     normalized.append(rec)

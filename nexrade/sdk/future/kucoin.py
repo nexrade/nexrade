@@ -127,9 +127,18 @@ class KuCoinFutureSdk(Base):
 
 
     def reformat_symbol(self, symbol):
-        """Convert symbol format to KuCoin standard"""
+        """Convert symbol format to KuCoin standard
+
+        KuCoin lists Bitcoin as XBT, so the canonical ``BTCUSDT`` maps to
+        ``XBTUSDTM``. The substitution is anchored to the *base* asset only:
+        an unanchored replace would corrupt ``AIXBTUSDT`` (already XBT) and
+        ``ETHBTCUSDT`` (BTC is the quote there, and both are real contracts).
+        """
         if not symbol:
             return symbol
+
+        # Map the base asset BTC -> XBT before any suffix handling.
+        symbol = re.sub(r"^BTC(?=USDT|USDC|USD|M?$)", "XBT", symbol)
 
         # Already correct format (ends with USDTM or USDCM)
         if re.search(r"(USDTM|USDCM)$", symbol):
@@ -546,11 +555,13 @@ self._user_key(''),
             for r in records:
                 if not isinstance(r, dict):
                     continue
-                # KuCoin contracts append M (e.g. BTCUSDTM). Map XBT → BTC,
-                # then drop the trailing M so the canonical form is BTCUSDT.
+                # KuCoin contracts append M (e.g. XBTUSDTM). Map the leading
+                # XBT -> BTC, then drop the trailing M so the canonical form is
+                # BTCUSDT. The anchor matters: an unanchored replace rewrote
+                # AIXBTUSDTM to the non-existent AIBTCUSDT.
                 native = r.get('symbol')
                 if native:
-                    mapped = native.replace('XBT', 'BTC')
+                    mapped = re.sub(r"^XBT", "BTC", native)
                     if mapped.endswith('M'):
                         mapped = mapped[:-1]
                     r = {**r, 'symbol': self.clean_symbol(mapped)}

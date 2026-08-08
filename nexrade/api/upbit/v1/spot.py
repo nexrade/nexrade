@@ -30,30 +30,71 @@ class UpbitSpotApi:
 
 
     def sign_request(self, method: str, path: str, params: Dict[str, Any] = None) -> Dict:
-        """Make authenticated API request"""
+        """Make authenticated API request.
+
+        Upbit's verifier requires ``query_hash`` (SHA-512 over the canonical
+        sorted form-encoded query/body string) on **every** signed call —
+        GET and POST alike. The previous implementation only hashed GET
+        requests, which caused every authenticated POST/DELETE to return
+        401 ``invalid token``.
+
+        The canonical form is ``urlencode(sorted(params.items()))``. We
+        pass that exact string as ``params=`` (for GET/DELETE) or
+        ``data=`` (for POST) so what the server sees in the request
+        matches what we hashed. ``requests`` does no further encoding
+        when ``params`` is a string.
+
+        PyJWT 2.x requires the algorithm to be pinned explicitly — the
+        older implicit-HS256 default was removed.
+        """
         url = self.base_url + path
-        query_string = urlencode(params) if params and method == 'GET' else ''
+        params = params or {}
+        # Canonical (sorted) form-encoded string is what Upbit hashes
+        # server-side; same string goes on the wire so the two match.
+        canonical = urlencode(sorted(params.items())) if params else ''
 
         payload = {
             'access_key': self.api_key,
-            'nonce': str(int(time.time() * 1000))
+            'nonce': str(int(time.time() * 1000)),
         }
-
-        if query_string:
-            payload['query_hash'] = hashlib.sha512(query_string.encode()).hexdigest()
+        if canonical:
+            payload['query_hash'] = hashlib.sha512(canonical.encode()).hexdigest()
             payload['query_hash_alg'] = 'SHA512'
 
-        jwt_token = jwt.encode(payload, self.api_secret)
+        jwt_token = jwt.encode(payload, self.api_secret, algorithm='HS256')
         headers = {
             'Authorization': f'Bearer {jwt_token}',
-            'Content-Type': 'application/json'
+            'Accept': 'application/json',
         }
 
         if method == 'GET':
-            response = requests.get(url, headers=headers, params=params, timeout=self.timeout, proxies=self.proxies)
-        else:
-            response = requests.request(method, url, headers=headers, json=params, timeout=self.timeout, proxies=self.proxies)
-            
+            response = requests.get(
+                url,
+                headers=headers,
+                params=canonical if canonical else None,
+                timeout=self.timeout,
+                proxies=self.proxies,
+            )
+        elif method == 'DELETE':
+            response = requests.delete(
+                url,
+                headers=headers,
+                params=canonical if canonical else None,
+                timeout=self.timeout,
+                proxies=self.proxies,
+            )
+        else:  # POST
+            # Upbit private POSTs accept form-urlencoded bodies; sending
+            # JSON here would break both the hash and the wire format.
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+            response = requests.post(
+                url,
+                headers=headers,
+                data=canonical,
+                timeout=self.timeout,
+                proxies=self.proxies,
+            )
+
         return response.json()
 
 

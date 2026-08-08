@@ -4,6 +4,45 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] — 2026-08-13
+
+### Fixed
+
+- **All exchange SDKs** — `Base.__init_subclass__` now wraps every concrete
+  `is_success` override to reject the four documented `nexrade_req` gateway
+  payloads (`{"error": "timeout"}`, `{"error": "all proxy attempts failed"}`,
+  `{"error": "upstream response body could not be read"}`,
+  `{"error": "upstream response body exceeded limits"}`). Previously a
+  handful of permissive predicates (`_coingecko`, `toobit`, `weex`, `whitebit`,
+  `gate` spot/future/delivery) returned `True` for those relay failures.
+  Valid exchange envelopes with non-string `error` values (e.g. Kraken's
+  `{"error": [], "result": ...}` and Phemex's `{"error": null, "result": ...}`)
+  are preserved.
+
+## [0.2.3] — 2026-08-08
+
+### Fixed
+
+- **BingX spot SDK** — 11 fixes: idempotent `reformat_symbol`,
+  `is_success` rejects error envelopes + unwraps `data`, market-trades
+  limit clamped to 100, orderbook limit clamped to allowed levels
+  (5/10/20/50/100/500/1000), bulk cancel slice raised to 50,
+  `get_klines` / `get_history_orders` use `_to_ms`, `place_order` drops
+  `price` / `timeInForce` for MARKET, retry-loop `sleep` → `sleep_custom`,
+  `__init__` aligned with mexc/poloniex (create_symbol_details + eager
+  get_precision).
+- **Bithumb spot SDK** — HMAC-SHA512 signature rewrite, `is_success`
+  rejects error envelopes, idempotent `reformat_symbol`, history-orders
+  payload normalization, `__init__` aligned with mexc/poloniex.
+- **Upbit spot SDK** — JWT signature rewrite (POST/DELETE bodies now
+  hashed), `is_success` rejects error envelopes, idempotent
+  `reformat_symbol`, market-trades limit clamped to 500, orderbook
+  markets count clamped to 15, `get_kline_normalize` uses
+  `datetime.fromtimestamp(..., tz=timezone.utc)`, `cancel_side_orders`
+  honors `is_stop` via `sleep_custom`.
+- **WEEX SDK** — removed lingering third-party references from
+  docstrings; cleaned up redundant inline comments.
+
 ## [0.2.2] — 2026-08-06
 
 ### Added

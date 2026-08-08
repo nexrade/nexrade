@@ -121,6 +121,13 @@ class BinanceFutureApi:
 
     # ── Position / leverage (signed) ────────────────────────────────────────
     def get_positions(self, params=None):
+        """Position risk. Deliberately still on v2.
+
+        v2 is deprecated (announced 2024-07-24, no sunset date) but is not
+        interchangeable with v3: v3 omits ``leverage`` and ``marginType``,
+        which the unified position schema reports, so switching would zero
+        those fields. Revisit when Binance announces a cutoff.
+        """
         return self.sign_request("GET", "/fapi/v2/positionRisk", params or {})
 
     def set_leverage(self, params):

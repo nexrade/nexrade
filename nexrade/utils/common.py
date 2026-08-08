@@ -269,6 +269,33 @@ def replace_env_vars(value):
     else:
         return value
     
+def calculate_close_position_quantity(current_qty, size_multiplier, qty_step):
+    """Convert signed contracts to a valid close-order quantity.
+
+    KuCoin positions report ``current_qty`` in contracts, while the order
+    quantity must be expressed in base tokens and aligned to ``qty_step``.
+    Decimal arithmetic prevents binary floating-point artifacts such as
+    ``0.6000000000000001`` from being sent to the exchange.
+
+    Args:
+        current_qty: Signed position size in contracts.
+        size_multiplier: Base-token amount represented by one contract.
+        qty_step: Valid order-quantity increment.
+
+    Returns:
+        float: Absolute base-token quantity rounded down to ``qty_step``.
+    """
+    current_qty = abs(Decimal(str(current_qty)))
+    size_multiplier = Decimal(str(size_multiplier))
+    qty_step = Decimal(str(qty_step))
+
+    quantity = current_qty * size_multiplier
+    if qty_step > 0:
+        quantity = (quantity / qty_step).to_integral_value(rounding=ROUND_DOWN) * qty_step
+
+    return float(quantity)
+
+
 def adjust_quantity(quantity, size_multiplier, qty_precision):
     """
     Adjusts the quantity to be divisible by size_multiplier,

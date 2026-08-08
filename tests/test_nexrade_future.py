@@ -79,6 +79,14 @@ def futures_bitrue() -> nexrade.Futures:
     })
 
 
+@pytest.fixture(scope="module")
+def futures_weex() -> nexrade.Futures:
+    return nexrade.Futures({
+        "exchanges": ["weex"],
+        "is_show_error": False,
+    })
+
+
 # ── 1. Package meta ─────────────────────────────────────────────────────
 
 def test_package_meta() -> None:
@@ -1094,6 +1102,171 @@ def test_bitrue_ticker_normalize_reconciles() -> None:
     assert btc["timestamp"] > 10 ** 12
 
 
+
+# ── 13.5. WEEX futures SDK ─────────────────────────────────────────────
+#
+# Audit findings from the live API:
+#   - v2 single-symbol endpoints (ticker/depth/contracts/balance) use
+#     ``cmt_<base>usdt`` (lowercase). v3 endpoints (kline + tickers-list +
+#     funding rate) use ``BTCUSDT`` (uppercase, no prefix). Symbol form
+#     depends on the endpoint family.
+#   - The depth ``limit`` accepts only ``15``. Other values (1/5/10/20/50)
+#     return -1142; 5/20/50 in the old SDK would silently return
+#     error_message.
+#   - ``is_hedge_mode`` is hardcoded False - WEEX has no positionSide
+#     parameter anywhere in the v2 docs, and no endpoint switches
+#     position mode.
+
+
+def test_weex_lazy_class_loading() -> None:
+    from nexrade.sdk.future.weex import WeexFutureSdk
+    assert WeexFutureSdk is not None
+
+
+def test_weex_factory() -> None:
+    sdk = nexrade.future_exchange("weex")
+    assert type(sdk).__name__ == "WeexFutureSdk"
+    assert sdk.exchange == "weex"
+    assert sdk.market_type == "FUTURE"
+
+
+def test_weex_registry_entry() -> None:
+    from nexrade.sdk.future.nexrade import _REGISTRY
+    module_path, class_name = _REGISTRY["weex"]
+    assert module_path == "nexrade.sdk.future.weex"
+    assert class_name == "WeexFutureSdk"
+
+
+def test_weex_aggregator_listing(futures_weex: nexrade.Futures) -> None:
+    assert "weex" in futures_weex.list()
+
+
+def test_weex_aggregator_has(futures_weex: nexrade.Futures) -> None:
+    assert futures_weex.has("weex") is True
+
+
+def test_weex_is_always_one_way() -> None:
+    """WEEX has no hedge mode, so is_hedge_mode is hardcoded False.
+
+    A caller passing True must NOT be able to fake one-way behaviour, since
+    WEEX does not expose positionSide or any equivalent field. The ``is_hedge``
+    parameter is still accepted on ``place_order`` for interface parity with
+    the other futures SDKs but has no effect.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    assert sdk.is_hedge_mode is False
+    ignored = WeexFutureSdk({"enable_cache": False, "is_hedge_mode": True})
+    assert ignored.is_hedge_mode is False
+    import inspect
+    assert "is_hedge" in inspect.signature(sdk.place_order).parameters
+
+
+def test_weex_reformat_symbol_to_v2_cmt_prefix() -> None:
+    """``BTCUSDT`` -> ``cmt_btcusdt`` for v2 single-symbol endpoints.
+
+    Klines and the all-tickers list are v3 and use the original form. A
+    wrong mapping is silent - the v2 path answers a bad symbol with
+    ``{"code":"-1121","msg":"..."}`` rather than an HTTP error, so a broken
+    symbol just looks like an empty market.
+    """
+    sdk = nexrade.future_exchange("weex")
+    assert sdk.reformat_symbol("BTCUSDT") == "cmt_btcusdt"
+    assert sdk.reformat_symbol("ETHUSDT") == "cmt_ethusdt"
+    assert sdk.reformat_symbol("BTCUSDC") == "cmt_btcusdc"
+    # Lowercase and empty/None pass through unchanged (same convention
+    # as the other SDKs).
+    assert sdk.reformat_symbol("btcusdt") == "btcusdt"
+    assert sdk.reformat_symbol("") == ""
+    assert sdk.reformat_symbol(None) is None
+    # Already-cmt_ form is idempotent (caller pre-converted).
+    assert sdk.reformat_symbol("cmt_btcusdt") == "cmt_btcusdt"
+
+
+def test_weex_orderbook_limit_clamps_to_15() -> None:
+    """The spot SDK bug, repeated on futures.
+
+    WEEX v2 rejects every depth ``limit`` except ``15`` with -1142. Old SDK
+    defaults were 5 (get_price) and 20 (get_orderbook_normalize), which
+    silently returned error_message. Caller-supplied values that aren't 15
+    should also clamp so the live API never sees an invalid value.
+    """
+    sdk = nexrade.future_exchange("weex")
+    captured = {}
+
+    class FakeResp:
+        def json(self):
+            # Symbols must come back valid (list) so is_success is True and
+            # the value is read from the cache path.  Use a 1-bid/1-ask shape
+            # to avoid order/sort failures in normalize_orderbook.
+            return {
+                "code": 0,
+                "data": {"asks": [["64700.0", "1.0"]], "bids": [["64690.0", "1.0"]]},
+            }
+
+    def fake_get(url, params=None, **kw):
+        captured["limit"] = (params or {}).get("limit")
+        return FakeResp()
+    sdk.session_unauth.get_orderbook = fake_get
+
+    # get_orderbook, get_orderbook_normalize and get_price should all clamp.
+    sdk.get_orderbook("BTCUSDT", limit=50)
+    assert captured["limit"] == 15, captured
+    sdk.get_orderbook("BTCUSDT")
+    assert captured["limit"] == 15, captured
+    sdk.get_orderbook_normalize("BTCUSDT", limit=100)
+    assert captured["limit"] == 15, captured
+    sdk.get_price("BTCUSDT")
+    assert captured["limit"] == 15, captured
+
+
+def test_weex_is_success_handles_v2_and_v3_envelopes() -> None:
+    """Both v2 (``{code, msg, data}``) and v3 (``{code, msg, data:[]}``)
+    envelopes are accepted; numeric negative codes are rejected."""
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    # v2-style success
+    assert sdk.is_success({"code": 0, "msg": "ok", "data": {"x": 1}}) is True
+    # v3-style success
+    assert sdk.is_success({"code": "0", "msg": "ok", "data": []}) is True
+    # v2-style error
+    assert sdk.is_success({"code": -1044, "msg": "Invalid ACCESS_KEY."}) is False
+    # v3-style error
+    assert sdk.is_success({"code": "401", "msg": "Unauthorized"}) is False
+    # bare list (e.g. depth on a single-symbol path that returned a list)
+    assert sdk.is_success([{"price": 1.0, "size": 2.0}]) is True
+
+
+def test_weex_uses_pyureq_for_authenticated_calls() -> None:
+    """Authenticated reads must go through ``self.session`` (pyureq), not
+    the public ``self.scraping`` library, so the SDK's TLS fingerprint
+    / connection-pool hygiene stays consistent for signed requests.
+    """
+    import inspect
+    from nexrade.api.weex import WeexFutureApi
+    src = inspect.getsource(WeexFutureApi.sign_request)
+    assert "self.session" in src, "sign_request must call self.session"
+    assert "self.scraping" not in src, "sign_request must NOT use self.scraping"
+
+
+def test_weex_spot_and_future_sdk_coexist() -> None:
+    """Both WEEX spot and WEEX future API clients coexist under
+    ``nexrade.api.weex``. A buggy refactor that overwrote one path would
+    break the other, so this is a fast coexistence regression."""
+    from nexrade.api.weex import WeexFutureApi, WeexSpotApi
+    # They must be different classes (different bases, different paths).
+    assert WeexFutureApi is not WeexSpotApi
+    # Both importable.
+    assert WeexFutureApi.__name__ == "WeexFutureApi"
+    assert WeexSpotApi.__name__ == "WeexSpotApi"
+    # Different base hosts (spot uses api-spot.weex.com, futures uses
+    # api-contract.weex.com). This is the actual indicator that the two
+    # client classes don't conflate.
+    assert "api-spot.weex.com" in WeexSpotApi.MAINNET_URL
+    assert "api-contract.weex.com" in WeexFutureApi.MAINNET_URL
+
 # ── 14. Reference cross-audit regressions ───────────────────────────────
 #
 # Findings from auditing both SDKs against an independent reference client.
@@ -1581,3 +1754,751 @@ def test_kraken_ticker_high_low_populated_live() -> None:
     for r in with_high[:20]:
         assert r['highPrice'] >= r['lowPrice']
         assert r['timestamp'] > 10 ** 12
+
+
+# ── 17. OKX cross-audit regressions ────────────────────────────────────
+
+
+def test_okx_reformat_symbol_undoes_native_form() -> None:
+    """``reformat_symbol`` must round-trip OKX native form back to canonical.
+
+    Found by cross-audit: the original only mapped canonical -> native, so an
+    OKX ticker's ``instId`` (e.g. ``PI-USDT-SWAP``) was passed straight to the
+    shared helper, whose ``clean_symbol`` then stripped dashes and produced
+    the bogus ``PIUSDTSWAP``. Every single ticker came out wrong, so OKX
+    never matched any cross-exchange aggregation.
+    """
+    sdk = nexrade.future_exchange('okx')
+    cases = [
+        ('BTCUSDT',         'BTC-USDT-SWAP'),  # canonical -> native
+        ('BTC-USDT-SWAP',   'BTCUSDT'),        # native -> canonical
+        ('PIUSDT',          'PI-USDT-SWAP'),
+        ('PI-USDT-SWAP',    'PIUSDT'),
+        ('ETHUSDC',         'ETH-USDC-SWAP'),
+    ]
+    for canonical, native in cases:
+        assert sdk.reformat_symbol(canonical) == native, (canonical, native)
+        # And round-trip.
+        assert sdk.reformat_symbol(native) == canonical, native
+
+
+def test_okx_sign_request_uses_urlencoded_query() -> None:
+    """``sign_request`` must URL-encode parameters with reserved characters.
+
+    A previous implementation built the GET query with manual concat, so
+    a value like ``hello world`` would be signed as ``q=hello world`` while
+    the wire would carry ``q=hello%20world`` (or ``+``). With OKX's exact-
+    match signature those produce different signatures; the one matching
+    the wire always rejects. The fix uses ``urlencode`` so the signed
+    string and the wire path are byte-identical.
+
+    The test exercises ``sign_request`` end-to-end and asserts the
+    signature against an independent signer. Failing means the SDK will
+    lose every authenticated call where any parameter contains a URL-
+    reserved character.
+    """
+    import base64
+    import hashlib
+    import hmac
+    from nexrade.api.okx import OkxFutureApi
+
+    api = OkxFutureApi('KEY', 'x' * 32, 'PASS')
+    type(api)._get_timestamp = lambda self: 'TS'
+
+    captured = {}
+    class FakeResp:
+        status_code = 200; text = '{}'; headers = {}
+        def json(self): return {'code': '0'}
+    class FakeSession:
+        def get(self, url, headers=None, params=None, timeout=None, proxies=None):
+            captured['url'] = url
+            captured['sign'] = headers.get('OK-ACCESS-SIGN')
+            return FakeResp()
+        def post(self, *a, **k): return FakeResp()
+    api.session = FakeSession()
+
+    params = {'q': 'hello world', 'p': 'foo/bar', 'x': None, 'y': ''}
+    api.sign_request('GET', '/api/v5/trade/order', dict(params))
+
+    encoded = "/api/v5/trade/order?q=hello+world&p=foo%2Fbar"
+    naive = "/api/v5/trade/order?q=hello world&p=foo/bar"
+    expected = base64.b64encode(hmac.new(
+        b'x' * 32, ('TSGET' + encoded).encode(), hashlib.sha256).digest()).decode()
+    naive_sig = base64.b64encode(hmac.new(
+        b'x' * 32, ('TSGET' + naive).encode(), hashlib.sha256).digest()).decode()
+    assert captured['sign'] == expected, (captured['sign'], expected)
+    assert encoded != naive
+    assert expected != naive_sig
+
+
+def test_okx_place_order_does_not_emit_reduceOnly() -> None:
+    """OKX has no native ``reduceOnly``; the earlier code emitted it on every
+    one-way close.
+
+    Same pattern as the WhiteBit audit: an undocumented parameter risks a
+    validation rejection.
+    """
+    from nexrade.sdk.future.okx import OkxFutureSdk
+
+    sdk = OkxFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sent = []
+    sdk.session_auth.place_order = lambda p: sent.append(p) or {
+        'code': '0', 'data': [{'ordId': '1', 'sCode': '0'}]}
+
+    for side, reduce in (('buy', False), ('sell', True), ('sell', False), ('buy', True)):
+        sdk.place_order('BTCUSDT', 0.01, 60000, side, reduce, clientOid='A')
+        assert 'reduceOnly' not in sent[-1], sent[-1]
+        # In one-way (default) mode no posSide is sent either, so a SELL
+        # closes the long naturally and an open is the canonical side.
+        assert 'posSide' not in sent[-1], (side, reduce, sent[-1])
+
+    # And in hedge mode the leg lives on posSide, as before.
+    import importlib
+    sdk2 = OkxFutureSdk({'enable_cache': False, 'is_show_error': False,
+                        'is_hedge_mode': True})
+    sent.clear()
+    sdk2.session_auth.place_order = sdk.session_auth.place_order
+    for side, reduce, expected in (
+        ('buy', False, 'long'),
+        ('sell', True, 'long'),     # closing keeps the leg it closes
+        ('sell', False, 'short'),
+        ('buy', True, 'short'),
+    ):
+        sdk2.place_order('BTCUSDT', 0.01, 60000, side, reduce, clientOid='A')
+        assert sent[-1].get('posSide') == expected, (side, reduce, sent[-1])
+        assert 'reduceOnly' not in sent[-1]
+
+
+def test_okx_ticker_normalize_strips_native_to_canonical() -> None:
+    """All ticker symbols must land as ``BTCUSDT``, not ``BTCUSDTSWAP``.
+
+    Without native-to-canonical mapping, every ticker came out wrong because
+    the helper's default ``clean_symbol`` simply strips dashes - so
+    ``BTC-USDT-SWAP`` collapsed to ``BTCUSDTSWAP``, matching no other
+    exchange.
+    """
+    sdk = nexrade.future_exchange('okx')
+    rows = sdk.get_ticker_normalize()
+    assert rows, "live ticker call returned nothing"
+    bad = [r['symbol'] for r in rows if 'SWAP' in r['symbol']]
+    assert not bad, f"{len(bad)} tickers still contain 'SWAP': {bad[:5]}"
+    # Spot-check - the canonical BTC pair must exist under its canonical name.
+    by_symbol = {r['symbol']: r for r in rows}
+    assert 'BTCUSDT' in by_symbol
+    assert 'BTCUSDTSWAP' not in by_symbol
+
+
+def test_okx_cancel_side_orders_in_net_mode() -> None:
+    """In one-way mode every order's ``posSide`` is ``net`` and OKX has no
+    ``reduceOnly`` flag in the order payload, so the only way to tell a
+    closing order from an opening one is the net side itself. The legacy
+    code dereferenced ``reduceOnly`` which never exists and matched
+    nothing.
+    """
+    from unittest.mock import MagicMock
+    sdk = nexrade.future_exchange('okx')
+    # cancel_side_orders calls cancel_orders(symbol, orders_id) - the plural
+    # batch method - so that is what must be captured, not cancel_order.
+    cancelled = []
+    sdk.cancel_orders = lambda s, orderId=None, clientOid=None: cancelled.extend(orderId or [])
+
+    net_orders = {'code': '0', 'data': [
+        {'instId': 'BTC-USDT-SWAP', 'ordId': 'OPEN-A',  'side': 'buy',
+         'px': '30000', 'posSide': 'net'},
+        {'instId': 'BTC-USDT-SWAP', 'ordId': 'CLOSE-B', 'side': 'sell',
+         'px': '30000', 'posSide': 'net'},
+    ]}
+    sdk.get_pending_orders = lambda symbol=None: net_orders
+
+    # Bug repro: prior code would cancel NOTHING because reduceOnly
+    # never existed in the payload.
+    for reduce, side, expected in (
+        (False, 'BUY',  ['OPEN-A']),    # opens
+        (True,  'SELL', ['CLOSE-B']),   # closes (the only SELL)
+    ):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+    # And hedge mode still uses the leg-based logic correctly.
+    hedge_orders = {'code': '0', 'data': [
+        {'instId': 'BTC-USDT-SWAP', 'ordId': 'LH-OPEN',  'side': 'buy',
+         'px': '30000', 'posSide': 'long'},
+        {'instId': 'BTC-USDT-SWAP', 'ordId': 'LH-CLOSE', 'side': 'sell',
+         'px': '30000', 'posSide': 'long'},   # closing the long
+        {'instId': 'BTC-USDT-SWAP', 'ordId': 'S-OPEN',  'side': 'sell',
+         'px': '30000', 'posSide': 'short'},
+        {'instId': 'BTC-USDT-SWAP', 'ordId': 'S-CLOSE', 'side': 'buy',
+         'px': '30000', 'posSide': 'short'},  # closing the short
+    ]}
+    sdk.get_pending_orders = lambda symbol=None: hedge_orders
+    for reduce, side, expected in (
+        (False, 'BUY',  ['LH-OPEN']),
+        (True,  'SELL', ['LH-CLOSE']),
+        (False, 'SELL', ['S-OPEN']),
+        (True,  'BUY',  ['S-CLOSE']),
+    ):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+
+# ── 18. Binance cross-audit regressions ────────────────────────────────
+
+
+def test_binance_error_handler_classifies_by_code() -> None:
+    """Permanent order rejections must return ``skip_message``, not retry.
+
+    Found by cross-audit: the handler matched only on message TEXT, so four
+    permanent failures fell through to ``error_message``. Because
+    ``loop_order_limit`` retries on exactly that sentinel
+    (``while placeOrder == self.error_message``), a permanent rejection made
+    it spin forever, re-placing the same doomed order every second:
+
+      -4061 position side does not match the account's setting
+      -1111 precision over the maximum for this asset
+      -4164 order's notional below the minimum
+      -2011 unknown order (on the cancel path)
+
+    Matching on the numeric code is also more durable than the message,
+    which Binance rewords between API versions.
+    """
+    from nexrade.sdk.future.binance import BinanceFutureSdk
+
+    sdk = BinanceFutureSdk({'enable_cache': False, 'is_show_error': False,
+                            'debug': True})
+
+    permanent = [
+        ('place_order',  '{"code":-2019,"msg":"Margin is insufficient."}'),
+        ('place_order',  '{"code":-2018,"msg":"Balance is insufficient"}'),
+        ('place_order',  '{"code":-2022,"msg":"ReduceOnly Order is rejected."}'),
+        ('place_order',  '{"code":-4061,"msg":"Order\'s position side does not match user\'s setting."}'),
+        ('place_order',  '{"code":-4062,"msg":"Invalid or improper reduceOnly value."}'),
+        ('place_order',  '{"code":-1111,"msg":"Precision is over the maximum defined for this asset."}'),
+        ('place_order',  '{"code":-1013,"msg":"Filter failure: MIN_NOTIONAL"}'),
+        ('place_order',  '{"code":-4164,"msg":"Order\'s notional must be no smaller than 5.0"}'),
+        ('cancel_order', '{"code":-2011,"msg":"Unknown order sent."}'),
+        ('cancel_order', '{"code":-2013,"msg":"Order does not exist."}'),
+    ]
+    for func, payload in permanent:
+        assert sdk._default_handle_error(func, Exception(payload)) == sdk.skip_message, payload
+
+    # Transient failures MUST stay retryable - classifying these as skip
+    # would silently abandon a recoverable order.
+    transient = [
+        ('place_order', '{"code":-1021,"msg":"Timestamp for this request is outside of the recvWindow."}'),
+        ('place_order', '{"code":-1003,"msg":"Too many requests"}'),
+        ('place_order', 'ConnectionError: timed out'),
+    ]
+    for func, payload in transient:
+        assert sdk._default_handle_error(func, Exception(payload)) == sdk.error_message, payload
+
+
+def test_binance_cancel_side_orders_uses_position_side_in_hedge() -> None:
+    """Hedge-mode reduce intent lives in ``positionSide``, not ``reduceOnly``.
+
+    Binance rejects ``reduceOnly`` in dual/hedge mode, so ``place_order``
+    deliberately omits it and encodes the leg in ``positionSide``. The
+    filter read ``reduceOnly`` unconditionally, which in hedge mode is
+    absent on every order - so ``reduce=True`` matched NOTHING (a caller
+    closing a position left its resting orders in place) and
+    ``reduce=False`` also swept up the opposing leg's closing orders.
+    """
+    from nexrade.sdk.future.binance import BinanceFutureSdk
+
+    sdk = BinanceFutureSdk({'enable_cache': False, 'is_show_error': False})
+    cancelled = []
+    sdk.cancel_order = lambda s, orderId=None, clientOid=None: cancelled.append(orderId)
+
+    # One-way: positionSide is BOTH and reduceOnly is authoritative.
+    sdk.get_pending_orders = lambda symbol=None: [
+        {'symbol': 'BTCUSDT', 'orderId': 1, 'side': 'BUY', 'price': '60000',
+         'reduceOnly': False, 'positionSide': 'BOTH'},
+        {'symbol': 'BTCUSDT', 'orderId': 2, 'side': 'SELL', 'price': '70000',
+         'reduceOnly': True, 'positionSide': 'BOTH'},
+    ]
+    for reduce, side, expected in ((False, 'BUY', [1]), (True, 'SELL', [2])):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+    # Hedge: no reduceOnly field at all - the leg decides.
+    sdk.get_pending_orders = lambda symbol=None: [
+        {'symbol': 'BTCUSDT', 'orderId': 10, 'side': 'BUY', 'price': '60000',
+         'positionSide': 'LONG'},    # opening the long
+        {'symbol': 'BTCUSDT', 'orderId': 11, 'side': 'SELL', 'price': '70000',
+         'positionSide': 'LONG'},    # closing the long
+        {'symbol': 'BTCUSDT', 'orderId': 12, 'side': 'SELL', 'price': '71000',
+         'positionSide': 'SHORT'},   # opening the short
+        {'symbol': 'BTCUSDT', 'orderId': 13, 'side': 'BUY', 'price': '59000',
+         'positionSide': 'SHORT'},   # closing the short
+    ]
+    for reduce, side, expected in ((False, 'BUY', [10]), (True, 'SELL', [11]),
+                                   (False, 'SELL', [12]), (True, 'BUY', [13])):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+
+def test_binance_place_order_hedge_vs_one_way() -> None:
+    """``reduceOnly`` in one-way; ``positionSide`` in hedge - never both.
+
+    Binance natively supports ``reduceOnly`` on futures (unlike OKX or
+    WhiteBit, where it is unsupported), but rejects it in dual/hedge mode
+    with -4062 REDUCE_ONLY_CONFLICT. A close keeps the leg it closes.
+    """
+    from nexrade.sdk.future.binance import BinanceFutureSdk
+    import inspect
+
+    one_way = BinanceFutureSdk({'enable_cache': False, 'is_show_error': False})
+    assert 'is_hedge' in inspect.signature(one_way.place_order).parameters
+    sent = []
+    one_way.session_auth.place_order = lambda p: sent.append(p) or {'orderId': 1}
+
+    # One-way: reduceOnly carries the intent, no positionSide.
+    one_way.place_order('BTCUSDT', 0.01, 60000, 'SELL', True, clientOid='A')
+    assert sent[-1].get('reduceOnly') == 'true'
+    assert 'positionSide' not in sent[-1]
+    one_way.place_order('BTCUSDT', 0.01, 60000, 'BUY', False, clientOid='A')
+    assert 'reduceOnly' not in sent[-1]
+
+    # Hedge: positionSide carries the leg, reduceOnly must be absent.
+    hedged = BinanceFutureSdk({'enable_cache': False, 'is_show_error': False,
+                               'is_hedge_mode': True})
+    sent.clear()
+    hedged.session_auth.place_order = lambda p: sent.append(p) or {'orderId': 1}
+    for side, reduce, expected in (('BUY', False, 'LONG'), ('SELL', True, 'LONG'),
+                                   ('SELL', False, 'SHORT'), ('BUY', True, 'SHORT')):
+        hedged.place_order('BTCUSDT', 0.01, 60000, side, reduce, clientOid='A')
+        assert sent[-1]['positionSide'] == expected, (side, reduce, sent[-1])
+        assert 'reduceOnly' not in sent[-1], sent[-1]
+
+
+def test_binance_position_endpoint_stays_on_v2() -> None:
+    """``get_positions`` must stay on v2 until v3 carries leverage/marginType.
+
+    Binance announced v2 deprecation (2024-07-24) with no sunset date, and
+    v3 is NOT a drop-in: it omits ``leverage`` and ``marginType``, both of
+    which the unified position schema reports. Silently switching would zero
+    those two fields on every position. This pins the choice so an
+    "upgrade to v3" refactor has to confront the trade-off.
+    """
+    import inspect
+    from nexrade.api.binance import BinanceFutureApi
+
+    src = inspect.getsource(BinanceFutureApi.get_positions)
+    assert '/fapi/v2/positionRisk' in src
+    # And the reasoning must be recorded, not just the version.
+    assert 'leverage' in src and 'marginType' in src
+
+
+@pytest.mark.integration
+def test_binance_ticker_bid_ask_absent_is_honest() -> None:
+    """``/ticker/24hr`` genuinely carries no bid/ask - 0.0 is not a bug.
+
+    Top-of-book needs the separate bookTicker endpoint. This guards against
+    someone "fixing" the zero by mapping an unrelated field into the
+    bid/ask slots.
+    """
+    sdk = nexrade.future_exchange('binance')
+    rows = sdk.get_ticker_normalize()
+    if not rows:
+        pytest.skip('binance tickers unavailable')
+    by_symbol = {r['symbol']: r for r in rows}
+    assert 'BTCUSDT' in by_symbol
+    btc = by_symbol['BTCUSDT']
+    # The fields the endpoint DOES provide must be populated and coherent.
+    assert btc['lastPrice'] > 0
+    assert btc['highPrice'] >= btc['lastPrice'] >= btc['lowPrice']
+    assert btc['volume'] > 0 and btc['quoteVolume'] > 0
+    assert btc['timestamp'] > 10 ** 12
+    # priceChange must reconcile against open.
+    assert abs((btc['lastPrice'] - btc['openPrice']) - btc['priceChange']) < 1e-6
+    # bid/ask are absent upstream - assert they are a clean zero rather than
+    # a volume or price accidentally mapped in.
+    assert btc['bidPrice'] == 0.0 and btc['askPrice'] == 0.0
+
+
+# ── 19. CoinEx cross-audit regressions ─────────────────────────────────
+
+
+def test_coinex_position_uses_real_field_names() -> None:
+    """CoinEx position fields are snake_case and mostly non-default.
+
+    Found by cross-audit against CoinEx's own V2 docs: the mapping read
+    ``avg_price`` and ``mark_price``, **neither of which exists** on
+    ``/v2/futures/pending-position``. The real names are ``avg_entry_price``
+    and ``settle_price``. An entry price of 0 is the worst of the three,
+    because any PnL or position-sizing calculation derived from it is
+    silently wrong rather than obviously broken.
+
+    ``created_at``/``updated_at`` are epoch ms but not among the shared
+    helper's default timestamp keys, so the timestamp was 0 too.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.coinex import CoinexFutureSdk
+
+    sdk = CoinexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    # Verbatim from CoinEx's documented pending-position response.
+    sdk.my_position = MagicMock(return_value={'code': 0, 'data': [
+        {"position_id": 927266133, "market": "CETUSDT", "market_type": "FUTURES",
+         "side": "long", "margin_mode": "cross", "open_interest": "1000000",
+         "close_avbl": "1000000", "unrealized_pnl": "8391.12",
+         "realized_pnl": "110396.83", "avg_entry_price": "0.0631",
+         "leverage": "10", "margin_avbl": "210396.83", "liq_price": "0.05679",
+         "bkr_price": "0.053635", "settle_price": "0.06817",
+         "settle_value": "1291322.83", "created_at": 1691482451000,
+         "updated_at": 1691482451000},
+        {"position_id": 2, "market": "BTCUSDT", "side": "short",
+         "margin_mode": "isolated", "close_avbl": "0.5",
+         "avg_entry_price": "60000", "settle_price": "59000",
+         "liq_price": "66000", "leverage": "5", "unrealized_pnl": "-120",
+         "settle_value": "29500", "updated_at": 1691482451000},
+    ]})
+    out = sdk.my_position_normalize()
+    assert len(out) == 2
+    by_symbol = {r['symbol']: r for r in out}
+
+    cet = by_symbol['CETUSDT']
+    assert cet['entryPrice'] == 0.0631        # avg_entry_price, not avg_price
+    assert cet['markPrice'] == 0.06817        # settle_price, not mark_price
+    assert cet['timestamp'] == 1691482451000  # updated_at
+    assert cet['liquidationPrice'] == 0.05679  # liq_price, NOT bkr_price
+    assert cet['unrealizedPnl'] == 8391.12
+    assert cet['notional'] == 1291322.83      # settle_value
+    assert cet['side'] == 'long'
+    assert cet['marginMode'] == 'cross'
+    assert cet['contracts'] == 1000000.0      # close_avbl
+
+    btc = by_symbol['BTCUSDT']
+    assert btc['side'] == 'short'
+    assert btc['marginMode'] == 'isolated'
+    assert btc['entryPrice'] == 60000.0
+
+
+def test_coinex_signing_matches_documented_algorithm() -> None:
+    """CoinEx v2 signs ``HMAC-SHA256(secret, method + path + body + timestamp)``.
+
+    Reproduces the algorithm from CoinEx's authorization docs verbatim,
+    including the ``latin-1`` encoding and lowercase hex. A plausible-looking
+    variant — appending the secret to the payload and plain-hashing it,
+    ``sha256(prepared + nonce + secret)`` — is a DIFFERENT algorithm; the
+    docs specify HMAC with the secret as the KEY. Live probing cannot
+    arbitrate (CoinEx rejects the api-key before checking the signature),
+    so the docs are the authority here.
+    """
+    import hashlib
+    import hmac
+    import time
+    from nexrade.api.coinex import CoinexFutureApi
+
+    secret = 'TESTSECRET'
+    api = CoinexFutureApi('KEY', secret)
+
+    captured = {}
+    class FakeResp:
+        headers = {}
+        status_code = 200
+        def json(self): return {'code': 0}
+    class FakeScraping:
+        def request(self, method, url, headers=None, params=None, data=None,
+                    timeout=None, proxies=None):
+            captured['headers'] = headers
+            captured['data'] = data
+            return FakeResp()
+        def get(self, *a, **k): return FakeResp()
+        def post(self, *a, **k): return FakeResp()
+    api.scraping = FakeScraping()
+
+    real_time = time.time
+    time.time = lambda: 1700490703.564
+    try:
+        api.sign_request('GET', '/v2/futures/pending-order',
+                         {'market': 'BTCUSDT', 'market_type': 'FUTURES'})
+    finally:
+        time.time = real_time
+
+    prepared = ('GET' + '/v2/futures/pending-order'
+                '?market=BTCUSDT&market_type=FUTURES' + '1700490703564')
+    expected = hmac.new(bytes(secret, 'latin-1'),
+                        msg=bytes(prepared, 'latin-1'),
+                        digestmod=hashlib.sha256).hexdigest().lower()
+    assert captured['headers']['X-COINEX-SIGN'] == expected
+    assert captured['headers']['X-COINEX-TIMESTAMP'] == '1700490703564'
+    assert set(captured['headers']) >= {'X-COINEX-KEY', 'X-COINEX-SIGN',
+                                        'X-COINEX-TIMESTAMP'}
+    # Guard against a silent switch to the plain-hash variant.
+    plain_hash_variant = hashlib.sha256(
+        (prepared + secret).encode()).hexdigest()
+    assert captured['headers']['X-COINEX-SIGN'] != plain_hash_variant
+
+
+def test_coinex_reduce_routes_to_close_position_without_side() -> None:
+    """Reduce-only goes to ``/futures/close-position``, which takes NO side.
+
+    CoinEx has no ``reduceOnly`` flag: ``/futures/order`` requires ``side``,
+    while ``/futures/close-position`` omits it entirely and closes whatever
+    position exists. Sending ``side`` on the close endpoint, or routing a
+    close through ``/futures/order``, would open an opposing position
+    instead of closing.
+    """
+    from nexrade.sdk.future.coinex import CoinexFutureSdk
+
+    sdk = CoinexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    orders, closes = [], []
+    sdk.session_auth.place_order = lambda p: orders.append(p) or {
+        'code': 0, 'data': {'order_id': 1}}
+    sdk.session_auth.close_position = lambda p: closes.append(p) or {
+        'code': 0, 'data': {'order_id': 2}}
+
+    # Opening -> /futures/order WITH side.
+    sdk.place_order('BTCUSDT', 1, 60000, 'buy', False, clientOid='A')
+    assert len(orders) == 1 and not closes
+    assert orders[-1]['side'] == 'buy'
+    assert orders[-1]['market_type'] == 'FUTURES'
+
+    # Closing -> /futures/close-position WITHOUT side.
+    sdk.place_order('BTCUSDT', 1, 60000, 'sell', True, clientOid='A')
+    assert len(closes) == 1
+    assert 'side' not in closes[-1], closes[-1]
+    assert closes[-1]['market_type'] == 'FUTURES'
+    assert closes[-1]['market'] == 'BTCUSDT'
+
+
+def test_coinex_ticker_derives_change_from_open() -> None:
+    """CoinEx's ticker has no change field - it must be derived.
+
+    The old docstring claimed fields (``sign``, ``amount24h``, ``volume24h``,
+    ``bid1_price``) that do NOT exist in the v2 response, so change and
+    percent both resolved to a misleading 0.0 on markets that clearly moved.
+    ``open`` and ``last`` are both present, so the change is derivable.
+
+    bid/ask/timestamp genuinely are absent from this feed, so those staying
+    0 is honest; top-of-book comes from get_orderbook/get_price.
+    """
+    from unittest.mock import MagicMock
+    from nexrade.sdk.future.coinex import CoinexFutureSdk
+
+    sdk = CoinexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    # A real /v2/futures/ticker row.
+    sdk.get_tickers = MagicMock(return_value={'code': 0, 'data': [
+        {'market': 'BTCUSDT', 'last': '64649', 'open': '64158',
+         'close': '64649', 'high': '64980', 'low': '63865',
+         'volume': '970.118', 'value': '62617841.2658',
+         'index_price': '64694.12', 'mark_price': '64646'},
+    ]})
+    rows = sdk.get_ticker_normalize()
+    assert len(rows) == 1
+    btc = rows[0]
+    assert btc['symbol'] == 'BTCUSDT'
+    assert btc['lastPrice'] == 64649.0
+    assert btc['openPrice'] == 64158.0
+    assert btc['volume'] == 970.118          # `volume` is BASE
+    assert btc['quoteVolume'] == 62617841.2658  # `value` is QUOTE
+    # Derived change must reconcile against open.
+    assert abs(btc['priceChange'] - 491.0) < 1e-9
+    assert abs(btc['priceChangePercent'] - (491.0 / 64158.0 * 100)) < 1e-9
+    # And it must not be the misleading zero.
+    assert btc['priceChange'] != 0.0
+
+
+# ── 20. BingX cross-audit regressions ──────────────────────────────────
+
+
+def test_bingx_signature_goes_in_query_not_header() -> None:
+    """BingX carries the signature as ``&signature=`` in the QUERY STRING.
+
+    Found by cross-audit: the client sent it as an ``X-BX-SIGNATURE`` header,
+    a header that appears **zero** times in BingX's own 746KB docs bundle,
+    while ``&signature=`` appears 23 times and every official example (curl
+    and Go) appends it to the URL with only ``X-BX-APIKEY`` as a header. The
+    request therefore arrived effectively unsigned and **every authenticated
+    call failed**. Live probing cannot arbitrate - BingX rejects the api-key
+    before checking the signature - so the docs are the authority.
+
+    The URL is also built by hand rather than via ``params=`` so requests
+    cannot re-encode or reorder the query out from under the signature.
+    """
+    import hashlib
+    import hmac
+    import time
+    from urllib.parse import urlencode
+    from nexrade.api.bingx import BingXFutureApi
+
+    api = BingXFutureApi('KEY', 'SECRET')
+    captured = {}
+    class FakeResp:
+        headers = {}
+        status_code = 200
+        def json(self): return {'code': 0}
+    class FakeScraping:
+        def request(self, method, url, headers=None, params=None,
+                    timeout=None, proxies=None):
+            captured['url'] = url
+            captured['headers'] = headers
+            captured['params'] = params
+            return FakeResp()
+    api.scraping = FakeScraping()
+
+    real_time = time.time
+    time.time = lambda: 1700000000.0
+    try:
+        api.sign_request('DELETE', '/openApi/swap/v2/trade/batchOrders',
+                         {'symbol': 'BTC-USDT', 'orderIdList': '[1,2]'})
+    finally:
+        time.time = real_time
+
+    query = urlencode({'symbol': 'BTC-USDT', 'orderIdList': '[1,2]',
+                       'timestamp': '1700000000000'})
+    expected = hmac.new(b'SECRET', query.encode(), hashlib.sha256).hexdigest()
+    assert f'signature={expected}' in captured['url']
+    assert 'X-BX-SIGNATURE' not in captured['headers']
+    assert 'X-BX-APIKEY' in captured['headers']
+    # params must NOT be handed to requests, or it would rebuild the query.
+    assert captured['params'] is None
+
+
+def test_bingx_endpoint_paths_exist() -> None:
+    """Four endpoint paths were fabricated and had to be corrected.
+
+    None of these appear in BingX's docs bundle OR in the reference client:
+
+      trade/cancelAllOrders   -> DELETE trade/allOpenOrders
+      trade/batchCancelOrder  -> DELETE trade/batchOrders (same path as POST)
+      trade/setLeverage       -> POST   trade/leverage
+      user/positionHistory    -> GET    trade/positionHistory
+
+    A wrong path is a 404 on every call, so this pins the corrected set.
+    """
+    import inspect
+    from nexrade.api.bingx import BingXFutureApi
+
+    expected = {
+        'cancel_all_orders':    ('DELETE', '/openApi/swap/v2/trade/allOpenOrders'),
+        'batch_cancel_order':   ('DELETE', '/openApi/swap/v2/trade/batchOrders'),
+        'set_leverage':         ('POST',   '/openApi/swap/v2/trade/leverage'),
+        'get_position_history': ('GET',    '/openApi/swap/v2/trade/positionHistory'),
+    }
+    for name, (verb, path) in expected.items():
+        src = inspect.getsource(getattr(BingXFutureApi, name))
+        assert f'"{verb}"' in src, (name, verb, src)
+        assert path in src, (name, path)
+    # And no fabricated path may appear in an actual sign_request CALL.
+    # (The docstrings deliberately name the old wrong paths to explain the
+    # fix, so only executable lines are checked.)
+    whole = inspect.getsource(BingXFutureApi)
+    call_lines = [l for l in whole.splitlines()
+                  if 'sign_request(' in l or 'public_request(' in l]
+    for bogus in ('trade/cancelAllOrders', 'trade/batchCancelOrder',
+                  'trade/setLeverage', 'user/positionHistory'):
+        assert not any(bogus in l for l in call_lines), bogus
+
+
+def test_bingx_is_always_two_way() -> None:
+    """BingX has no one-way mode: ``positionSide`` is LONG/SHORT only.
+
+    17 separate ``positionSide`` parameter definitions in BingX's docs bundle
+    all say LONG/SHORT; ``BOTH`` appears **zero** times, ``reduceOnly``
+    appears **zero** times, and no endpoint switches position mode. The old
+    one-way branch sent ``positionSide=BOTH`` plus ``reduceOnly`` on every
+    order - two fields BingX does not define.
+
+    The documented open/close table is::
+
+        open  / buy  LONG : side=BUY  & positionSide=LONG
+        close / sell LONG : side=SELL & positionSide=LONG
+        open  / sell SHORT: side=SELL & positionSide=SHORT
+        close / buy  SHORT: side=BUY  & positionSide=SHORT
+    """
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+    import inspect
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    # Fixed trait, not configurable - a caller cannot fake one-way.
+    assert sdk.is_hedge_mode is True
+    ignored = BingXFutureSdk({'enable_cache': False, 'is_show_error': False,
+                              'is_hedge_mode': False})
+    assert ignored.is_hedge_mode is True
+    assert 'is_hedge' in inspect.signature(sdk.place_order).parameters
+
+    sent = []
+    sdk.session_auth.place_order = lambda p: sent.append(p) or {
+        'code': 0, 'data': {'order': {'orderId': 1}}}
+
+    for side, reduce, expected in (('BUY', False, 'LONG'), ('SELL', True, 'LONG'),
+                                   ('SELL', False, 'SHORT'), ('BUY', True, 'SHORT')):
+        sdk.place_order('BTCUSDT', 1, 60000, side, reduce, clientOid='A')
+        assert sent[-1]['positionSide'] == expected, (side, reduce, sent[-1])
+        assert 'reduceOnly' not in sent[-1], sent[-1]
+        assert sent[-1]['positionSide'] in ('LONG', 'SHORT')
+
+    # is_hedge must be inert - both legs of the flag produce the same payload.
+    sent.clear()
+    sdk.place_order('BTCUSDT', 1, 60000, 'BUY', False, clientOid='A', is_hedge=True)
+    sdk.place_order('BTCUSDT', 1, 60000, 'BUY', False, clientOid='A', is_hedge=False)
+    assert sent[0] == sent[1]
+
+
+def test_bingx_cancel_side_orders_uses_position_side() -> None:
+    """Reduce intent comes from ``positionSide``; BingX has no ``reduceOnly``.
+
+    The filter tested a ``reduceOnly`` field BingX never returns, so
+    ``reduce=True`` matched NOTHING (a caller closing a position left its
+    resting orders in place) and ``reduce=False`` additionally swept up the
+    opposing leg's closing order.
+    """
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    cancelled = []
+    sdk.cancel_orders = lambda s, orderId=None, clientOid=None: cancelled.extend(orderId or [])
+    sdk.get_pending_orders = lambda symbol=None, delay=-1: {'code': 0, 'data': {'orders': [
+        {'symbol': 'BTC-USDT', 'orderId': 10, 'side': 'BUY',
+         'price': '60000', 'positionSide': 'LONG'},    # opening the long
+        {'symbol': 'BTC-USDT', 'orderId': 11, 'side': 'SELL',
+         'price': '70000', 'positionSide': 'LONG'},    # closing the long
+        {'symbol': 'BTC-USDT', 'orderId': 12, 'side': 'SELL',
+         'price': '71000', 'positionSide': 'SHORT'},   # opening the short
+        {'symbol': 'BTC-USDT', 'orderId': 13, 'side': 'BUY',
+         'price': '59000', 'positionSide': 'SHORT'},   # closing the short
+    ]}}
+    for reduce, side, expected in ((False, 'BUY', [10]), (True, 'SELL', [11]),
+                                   (False, 'SELL', [12]), (True, 'BUY', [13])):
+        cancelled.clear()
+        sdk.cancel_side_orders('BTCUSDT', reduce, side)
+        assert cancelled == expected, (reduce, side, cancelled)
+
+
+def test_bingx_batch_cancel_and_leverage_params() -> None:
+    """``orderIdList`` / ``ClientOrderIDList``, and leverage is per-leg.
+
+    The batch-cancel body documents ``orderIdList`` (a list of int64) and
+    ``ClientOrderIDList`` - note the capitalisation. The previous
+    ``orderIds``/``clientOrderIds`` comma-strings are not parameters BingX
+    defines.
+
+    ``POST trade/leverage`` also takes a ``side`` of LONG/SHORT. BingX is
+    always two-way, so leverage is per-leg and omitting ``side`` leaves one
+    leg on its old value.
+    """
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sent = []
+    sdk.session_auth.batch_cancel_order = lambda p: sent.append(p) or {'code': 0, 'data': {}}
+
+    sdk.cancel_orders('BTCUSDT', [111, 222])
+    assert sent[-1]['orderIdList'] == '[111,222]'
+    assert 'orderIds' not in sent[-1]
+
+    sdk.cancel_orders('BTCUSDT', [], ['abc', 'def'])
+    assert sent[-1]['ClientOrderIDList'] == '["abc","def"]'
+    assert 'clientOrderIds' not in sent[-1]
+
+    # Leverage must be applied to both legs.
+    lev = []
+    sdk.session_auth.set_leverage = lambda p: lev.append(p) or {'code': 0, 'data': {}}
+    sdk.set_leverage('BTCUSDT', 10)
+    assert [p['side'] for p in lev] == ['LONG', 'SHORT']
+    assert all(p['leverage'] == '10' for p in lev)
+    assert all(p['symbol'] == 'BTC-USDT' for p in lev)

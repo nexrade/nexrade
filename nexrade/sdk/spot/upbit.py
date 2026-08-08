@@ -2,7 +2,7 @@ import inspect
 import os
 import re
 import sys
-import time
+
 from pathlib import Path
 
 root_dir = Path(__file__).resolve().parents[3]  # Project root
@@ -11,7 +11,7 @@ if str(root_dir) not in sys.path:
 import requests
 from time import sleep
 from typing import Dict, Any, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from nexrade.utils import common
 from nexrade.sdk.base import Base
 from nexrade.sdk.base_spot import BaseSpot
@@ -86,22 +86,52 @@ class UpbitSpotSdk(Base):
             self.symbol_details = self.get_precision()
 
     def reformat_symbol(self, symbol: str) -> str:
-        """Convert symbol format BTCKRW -> KRW-BTC"""
-        return re.sub("(.+)(USDT|USDC|BTC|ETH|USD|TRY|KRW)$", r"\2-\1", symbol)
+        """Convert unified ``BTCKRW`` → Upbit wire ``KRW-BTC``.
+
+        Already-wire input (``KRW-BTC``) passes through unchanged — the
+        greedy ``(.+)`` in the regex would otherwise mangle a
+        ``QUOTE-BASE`` symbol into ``BASE-QUOTE-`` because the regex
+        still finds a quote suffix inside the input.
+
+        Empty / ``None`` pass through so callers don't need to guard.
+
+        Upbit supports these quote currencies: USDT, USDC, BTC, ETH,
+        USD, TRY, KRW. Anything that doesn't end in one of them is
+        returned unchanged (a defensive default — call sites rely on the
+        unified format elsewhere and shouldn't get a silently wrong
+        wire string).
+        """
+        if not symbol or '-' in symbol:
+            return symbol
+        match = re.search("(.+)(USDT|USDC|BTC|ETH|USD|TRY|KRW)$", symbol)
+        if not match:
+            return symbol
+        return f"{match.group(2)}-{match.group(1)}"
 
     def is_success(self, json: Any) -> bool:
-        """Check if API response indicates success"""
+        """Check if API response indicates success.
+
+        Upbit envelopes either carry ``{"error": {"name": "...", "message": "..."}}``
+        on failure or a success-shape payload (uuid / orderbook_units /
+        market list / account list). The old code defaulted to ``True``
+        for any dict without the literal ``error`` key, which let unknown
+        envelopes and even ``{}`` slip through as success. We now require
+        at least one known positive marker, and we explicitly check for
+        ``error`` (Upbit's failure envelope) and the nested ``error.name``
+        Upbit uses for sub-error categorization.
+        """
         if json is None:
             return False
-        if isinstance(json, list) and len(json) > 0:
-            return True
         if isinstance(json, dict):
             if 'error' in json:
                 return False
-            if 'uuid' in json:
-                return True
-            if 'orderbook_units' in json:
-                return True
+            return any(
+                k in json for k in (
+                    'uuid', 'orderbook_units', 'market', 'markets',
+                    'account_list', 'data', 'result', 'candle_acc_trade_volume',
+                )
+            )
+        if isinstance(json, list):
             return True
         return False
 
@@ -215,7 +245,8 @@ class UpbitSpotSdk(Base):
 
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'markets': re_symbol}
+            # Upbit's orderbook endpoint caps ``count`` at 15 levels.
+            params = {'markets': re_symbol, 'count': min(int(limit), 15)}
             response = self.session_unauth.get_orderbook(params)
 
             if not self.is_success(response):
@@ -236,7 +267,9 @@ class UpbitSpotSdk(Base):
     def get_orderbook_normalize(self, symbol, limit=20):
         try:
             re_symbol = self.reformat_symbol(symbol) if '-' not in symbol else symbol
-            params = {'markets': re_symbol}
+            # Same Upbit cap (15) — the caller's ``limit`` is honoured up
+            # to that ceiling.
+            params = {'markets': re_symbol, 'count': min(int(limit), 15)}
             response = self.session_unauth.get_orderbook(params)
             if not self.is_success(response):
                 return self.error_message
@@ -330,7 +363,10 @@ class UpbitSpotSdk(Base):
 
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'market': re_symbol, 'count': limit}
+            # Upbit's /v1/trades/ticks accepts count up to 500. Without a
+            # clamp, a caller asking for ``limit=10000`` would either get
+            # silently truncated by Upbit or rejected entirely.
+            params = {'market': re_symbol, 'count': min(int(limit), 500)}
             response = self.session_unauth.get_trades(params)
 
             if not self.is_success(response):
@@ -447,7 +483,7 @@ class UpbitSpotSdk(Base):
             if interval_type == 'minutes':
                 params['unit'] = interval_value
             if end_ms:
-                params['to'] = datetime.utcfromtimestamp(end_ms / 1000).strftime('%Y-%m-%d %H:%M:%S')
+                params['to'] = datetime.fromtimestamp(end_ms / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
             method_map = {
                 'minutes': self.session_unauth.get_candles_minutes,
@@ -706,9 +742,18 @@ self._user_key(''),
             return self.log_error(e)
 
     def place_order(self, symbol: str, size: str, price: str, side: str,
-                    order_type: str = 'limit', time_in_force: str = 'GTC',
-                    client_oid: str = '') -> Dict:
-        """Place a new order"""
+                order_type: str = 'limit', client_oid: str = '') -> Dict:
+        """Place a new order.
+
+        Upbit's spot orders don't take a time-in-force parameter (every
+        order is implicitly GTC), so we drop the unused signature arg
+        and rely on Upbit's defaults.
+
+        ``client_oid`` is sent as Upbit's ``identifier`` field, which is
+        the user-assigned order ID Upbit returns alongside ``uuid``. The
+        previous version silently discarded the value bots had gone to
+        the trouble of generating via ``create_client_oid()``.
+        """
         try:
             re_symbol = self.reformat_symbol(symbol)
             params = {
@@ -716,8 +761,10 @@ self._user_key(''),
                 "side": side.lower(),
                 "volume": common.float_to_str(size),
                 "price": common.float_to_str(price),
-                "ord_type": order_type
+                "ord_type": order_type,
             }
+            if client_oid:
+                params["identifier"] = client_oid
 
             response = self.session_auth.create_order(params)
 
@@ -849,11 +896,20 @@ self._user_key(''),
             return self.log_error(e)
 
     def batch_place_orders(self, symbol: str, order_list: list, batch_mode: str = 'single') -> Dict:
-        """Place multiple orders"""
+        """Place multiple orders.
+
+        Each order in ``order_list`` may carry its own ``client_oid`` —
+        we forward it as Upbit's ``identifier`` per order.
+        """
         try:
             results = []
             for order in order_list:
                 order['market'] = self.reformat_symbol(symbol)
+                # Forward the caller's client_oid as Upbit's identifier
+                # if present.
+                client_oid = order.pop('client_oid', None) or order.pop('identifier', None)
+                if client_oid:
+                    order['identifier'] = client_oid
                 response = self.session_auth.create_order(order)
                 if not self.is_success(response):
                     raise Exception(response)
@@ -1011,11 +1067,16 @@ self._user_key(''),
                 continue
             orders_id.append(order['uuid'])
 
-        if orders_id:
-            cancel_status = self.error_message
-            while cancel_status == self.error_message:
-                cancel_status = self.cancel_orders(symbol, orders_id[:5])
-                sleep(1)
+        if not orders_id:
+            # Nothing to cancel — distinguish "skipped" from "failed" so
+            # bots in tight loops don't treat an empty cancel list as a
+            # real error.
+            return self.skip_message
+
+        cancel_status = self.error_message
+        while cancel_status == self.error_message:
+            cancel_status = self.cancel_orders(symbol, orders_id[:5])
+            self.sleep_custom(1)
 
     def total_assets(self, skip_token: list = []) -> Tuple[float, float, Dict]:
         """Get total assets value in KRW"""

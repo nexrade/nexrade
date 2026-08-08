@@ -142,6 +142,20 @@ class CoinexFutureSdk(Base):
         """Return open positions in the unified nexrade position schema
         (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
         Empty list on error or when no positions are open.
+
+        Field names on ``/v2/futures/pending-position`` are snake_case and
+        several do not match the shared helper's defaults:
+
+        * ``avg_entry_price`` — entry price.
+        * ``settle_price`` / ``settle_value`` — mark price and notional
+          (both "calculated as mark price" per the docs).
+        * ``liq_price`` — liquidation price (``bkr_price`` is the separate
+          bankruptcy price, deliberately not used).
+        * ``created_at`` / ``updated_at`` — epoch ms, not among the helper's
+          default timestamp keys.
+
+        ``side`` is an explicit ``long``/``short`` string and ``close_avbl``
+        is unsigned, so the sign is not used to infer direction.
         """
         try:
             raw = self.my_position(delay)
@@ -153,18 +167,24 @@ class CoinexFutureSdk(Base):
             out = []
             for r in records:
                 try:
-                    # CoinEx: signed ``amount`` (key alias close_avbl).
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('market',),
-                        size_keys=('close_avbl', 'amount'),
+                        size_keys=('close_avbl', 'open_interest'),
+                        side_from_sign=False,
                         side_keys=('side',),
-                        side_map={'long': 'long', 'short': 'short'},
-                        entry_keys=('avg_price',),
-                        mark_keys=('mark_price',),
+                        side_map={'long': 'long', 'short': 'short',
+                                  'buy': 'long', 'sell': 'short'},
+                        entry_keys=('avg_entry_price',),
+                        mark_keys=('settle_price',),
                         leverage_keys=('leverage',),
-                        notional_keys=('settle_value', 'position_value', 'value'),
+                        pnl_keys=('unrealized_pnl',),
+                        liq_keys=('liq_price',),
+                        notional_keys=('settle_value', 'cml_position_value'),
                         margin_mode_keys=('margin_mode',),
+                        margin_mode_map={'cross': 'cross', 'crossed': 'cross',
+                                         'isolated': 'isolated'},
+                        ts_keys=('updated_at', 'created_at'),
                     )
                     if rec:
                         out.append(rec)
@@ -480,9 +500,19 @@ class CoinexFutureSdk(Base):
         Return all 24h tickers in the unified nexrade ticker schema.
 
         CoinEx futures ``/v2/futures/ticker`` wraps the list in ``{"data": [...]}``.
-        Field names differ from canonical: ``last`` for price, ``sign`` for
-        signed 24h price change, ``amount24h`` for quote volume, ``volume24h``
-        for base volume, and ``bid1_price`` / ``ask1_price`` for top-of-book.
+        A real row is::
+
+            {"market": "BTCUSDT", "last": "64649", "open": "64158",
+             "close": "64649", "high": "64980", "low": "63865",
+             "volume": "970.118", "value": "62617841.2658",
+             "index_price": "64694.12", "mark_price": "64646",
+             "volume_buy": "25.1317", "volume_sell": "37.4286",
+             "open_interest_volume": "1069.134", "period": 86400}
+
+        ``volume`` is base and ``value`` is quote. The feed carries no
+        top-of-book, no timestamp and no change field, so bid/ask/timestamp
+        stay 0 — use ``get_orderbook``/``get_price`` for top-of-book. The 24h
+        change is derived from ``last - open`` rather than left at zero.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -492,22 +522,33 @@ class CoinexFutureSdk(Base):
         try:
             raw = self.get_tickers(delay)
             records = self.unwrap_tickers_response(raw)
-            normalized = [
-                self.normalize_ticker_record(
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                rec = self.normalize_ticker_record(
                     r,
                     symbol_keys=('symbol', 'market'),
-                    bid_keys=('bidPrice', 'bid1_price', 'bestBidPrice', 'bid'),
-                    ask_keys=('askPrice', 'ask1_price', 'bestAskPrice', 'ask'),
-                    vol_keys=('volume', 'volume24h', 'vol'),
-                    quote_vol_keys=('quoteVolume', 'value', 'amount24h', 'amount', 'qv'),
-                    change_keys=('priceChange', 'sign', 'change'),
+                    vol_keys=('volume', 'vol'),
+                    quote_vol_keys=('value', 'quoteVolume', 'amount', 'qv'),
+                    # CoinEx v2 publishes no change field - derived below.
+                    change_keys=('priceChange', 'change'),
                     change_pct_keys=('priceChangePercent', 'changePct',
                                      'change_percent'),
                     ts_keys=('timestamp', 'ts', 't'),
                 )
-                for r in records
-            ]
-            return [r for r in normalized if r]
+                if not rec:
+                    continue
+                # Derive the 24h change from open/last so the field is not a
+                # misleading zero on a market that clearly moved.
+                if not rec.get('priceChange'):
+                    last = rec.get('lastPrice') or 0.0
+                    open_px = rec.get('openPrice') or 0.0
+                    if last and open_px:
+                        rec['priceChange'] = last - open_px
+                        rec['priceChangePercent'] = (last - open_px) / open_px * 100.0
+                normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

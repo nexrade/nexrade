@@ -8,7 +8,7 @@ from nexrade.utils import common
 root_dir = Path(__file__).resolve().parents[3]  # Project root
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Tuple
 import requests
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
@@ -36,6 +36,8 @@ class BithumbSpotSdk(Base):
         self.is_show_error = config.get('is_show_error', True)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
+        self.create_symbol_details = config.get('create_symbol_details', False)
+        self.testnet = config.get('testnet', False)
 
         # Cache delays for different endpoints
         self._delays = {
@@ -57,30 +59,60 @@ class BithumbSpotSdk(Base):
         self.delays = config.get('delays',None) or self._delays
         self.market_type = 'SPOT'
         self.exchange = 'bithumb'
-        self.testnet = config.get('testnet', False)
         self.redis_index = config.get('redis_index', 0)
         self.redis_cache = resolve_cache(config)
+        # Per-instance cache populated by get_precision(); reserved as a
+        # project-wide convention even if no caller in this SDK currently
+        # reads it back.
         self.qtyPrecisions = {}
 
         # Initialize API clients
         self.session_unauth = BithumbSpotApi(None, None, self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = BithumbSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
+        if self.create_symbol_details == True:
+            self.symbol_details = self.get_precision()
 
     def reformat_symbol(self, symbol: str) -> str:
-        """Convert symbol format BTCUSDT -> BTC_KRW"""
-        base = re.sub("(USDT|KRW|BTC)$", "", symbol)
-        quote = "KRW"  # Bithumb primarily uses KRW pairs
-        return f"{base}_{quote}"
+        """Convert unified BTCKRW → wire ``BTC_KRW``.
+
+        Bithumb's wire format is ``BASE_QUOTE`` (e.g. ``BTC_KRW``,
+        ``ETH_BTC``). The unified format used elsewhere in nexrade is
+        ``BASEQUOTE`` with no separator. We must detect the trailing
+        quote currency and insert the underscore.
+
+        Tested quotes are tried longest-first (``USDT`` before ``USD``)
+        so a ``BTCUSDT`` symbol is recognised as a USDT pair, not a USD
+        pair. Anything that doesn't match a known quote is returned
+        unchanged — the SDK's call sites still strip ``KRW`` themselves
+        for the legacy default path.
+
+        Args:
+            symbol: unified-format symbol (``BTCKRW``, ``ETHUSDT``,
+                ``ETHBTC``, …) or already-wire (``BTC_KRW``).
+
+        Returns:
+            The wire-format symbol, or ``symbol`` unchanged if no
+            recognised quote suffix was found.
+        """
+        if not symbol:
+            return symbol
+        # Longest first so ``USDT`` is matched before ``USD``.
+        for quote in ('USDT', 'USDC', 'KRW', 'BTC', 'ETH', 'USD'):
+            if symbol.endswith(quote) and len(symbol) > len(quote):
+                return f"{symbol[:-len(quote)]}_{quote}"
+        return symbol
 
     def is_success(self, json: Dict) -> bool:
-        """Check if API response indicates success"""
-        if isinstance(json, dict):
-            if json.get('status') == '0000':
-                return True
-            if 'data' in json and isinstance(json['data'], (list, dict)):
-                return True
-          
-        return False
+        """Check if API response indicates success.
+
+        Bithumb envelopes look like ``{"status": "0000", "data": ...}`` for
+        success and ``{"status": "5300", "message": "...", "data": ...}``
+        for errors. The ``status`` code is the only reliable signal — the
+        ``data`` field is present on both success and failure envelopes,
+        so falling back to ``'data' in json`` would silently treat errors
+        (e.g. invalid parameters, insufficient balance) as success.
+        """
+        return isinstance(json, dict) and json.get('status') == '0000'
 
     def get_bid_ask(self, symbol: str, delay: int = 0) -> Tuple[float, float]:
         """Get best bid/ask prices for a symbol"""
@@ -133,7 +165,38 @@ class BithumbSpotSdk(Base):
         
 
     def get_history_orders(self, symbol: str, start_time: int, end_time: int, limit: int = 100) -> Dict:
-        """Get historical orders"""
+        """Get historical orders.
+
+        Bithumb's per-order ``order_date`` field is sometimes a Unix-ms
+        integer, sometimes a ``YYYY-MM-DD HH:MM:SS`` string in KST.
+        The previous implementation did ``int(order.get('order_date', 0))``
+        which raised ``ValueError`` on string dates and silently dropped
+        the whole row. We now coerce both shapes to ms; rows we can't
+        parse are dropped without taking down the call.
+        """
+        def _to_ms(value):
+            if value is None or value == 0:
+                return 0
+            if isinstance(value, (int, float)):
+                v = int(value)
+                # Bithumb's int dates are ms (13 digits); seconds are 10.
+                return v if v >= 10**12 else v * 1000
+            if isinstance(value, str):
+                # Try int parse first (e.g. "1700000000000" as a string).
+                try:
+                    v = int(value)
+                    return v if v >= 10**12 else v * 1000
+                except (ValueError, TypeError):
+                    pass
+                # Fall back to KST datetime string.
+                try:
+                    kst = datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
+                    ts_utc = kst - timedelta(hours=9)
+                    return int(ts_utc.replace(tzinfo=timezone.utc).timestamp() * 1000)
+                except (ValueError, TypeError):
+                    return 0
+            return 0
+
         try:
             order_currency = symbol.replace('KRW', '')
             params = {
@@ -142,15 +205,19 @@ class BithumbSpotSdk(Base):
                 'type': 'completed'  # Get completed orders
             }
             response = self.session_auth.get_order_detail(params)
-            
+
             if not self.is_success(response):
                 raise Exception(response)
-                
-            # Filter orders within the time range
-            orders = [order for order in response['data'] 
-                     if start_time <= int(order.get('order_date', 0)) <= end_time]
+
+            # Filter orders within the time range. Rows with a missing
+            # or unparseable date resolve to 0 ms; the caller's
+            # start_time / end_time window then narrows from there.
+            orders = [
+                order for order in response['data']
+                if start_time <= _to_ms(order.get('order_date')) <= end_time
+            ]
             return orders[:limit]
-            
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)
@@ -207,14 +274,13 @@ class BithumbSpotSdk(Base):
             if bid_price == 0:
                 bid_price = self.get_price(symbol, False)
             if bid_price == 0:
-                time.sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
-                
-            from utils import common
+
             bid_price = common.update_precision(float(bid_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "buy", client_oid=client_oid)
-            time.sleep(1)
+            self.sleep_custom(1)
             
         return place_order
 
@@ -225,14 +291,13 @@ class BithumbSpotSdk(Base):
             if ask_price == 0:
                 ask_price = self.get_price(symbol, True)
             if ask_price == 0:
-                time.sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
-                
-            from utils import common
+
             ask_price = common.update_precision(float(ask_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "sell", client_oid=client_oid)
-            time.sleep(1)
+            self.sleep_custom(1)
             
         return place_order
 
@@ -244,12 +309,12 @@ class BithumbSpotSdk(Base):
             if ask_price == 0:
                 ask_price = self.get_price(symbol, True)
             if float(ask_price) == 0:
-                time.sleep(1)
+                self.sleep_custom(1)
                 continue
                 
             all_orders = self.get_open_orders(symbol)
             if not self.is_success(all_orders):
-                time.sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
                 
             count_same_price = 0
@@ -263,12 +328,11 @@ class BithumbSpotSdk(Base):
                 return self.skip_message
                 
             self.cancel_side_orders(symbol, "sell", orders_id, 0, "LOCKTR", all_orders)
-            
-            from utils import common
+
             ask_price = common.update_precision(float(ask_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "sell", client_oid=client_oid)
-            time.sleep(1)
+            self.sleep_custom(1)
             
         return place_order
 
@@ -280,12 +344,12 @@ class BithumbSpotSdk(Base):
             if bid_price == 0:
                 bid_price = self.get_price(symbol, False)
             if float(bid_price) == 0:
-                time.sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
                 
             all_orders = self.get_open_orders(symbol)
             if not self.is_success(all_orders):
-                time.sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
                 
             count_same_price = 0
@@ -299,12 +363,11 @@ class BithumbSpotSdk(Base):
                 return self.skip_message
                 
             self.cancel_side_orders(symbol, "buy", orders_id, 0, all_orders)
-            
-            from utils import common
+
             bid_price = common.update_precision(float(bid_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "buy", client_oid=client_oid)
-            time.sleep(1)
+            self.sleep_custom(1)
             
         return place_order
 
@@ -315,7 +378,7 @@ class BithumbSpotSdk(Base):
             all_orders = self.get_open_orders(symbol)
             
         if not self.is_success(all_orders):
-            time.sleep(0.5)
+            self.sleep_custom(0.5)
             return self.skip_message
             
         order_currency = symbol.replace('KRW', '')
@@ -348,7 +411,7 @@ class BithumbSpotSdk(Base):
             cancel_status = self.error_message
             while cancel_status == self.error_message:
                 cancel_status = self.cancel_orders(symbol, orders_id[:5])
-                time.sleep(1)
+                self.sleep_custom(1)
 
     def total_assets(self, skip_token: list = []) -> Tuple[float, float, Dict]:
         """Get total assets value"""
@@ -361,9 +424,11 @@ class BithumbSpotSdk(Base):
         if not self.is_success(balances):
             return total, krw, assets
             
-        # Get current prices
+        # Get current prices (route through the cached wrapper — calling
+        # ``session_unauth.get_ticker`` directly bypasses Redis and hits
+        # Bithumb every time, which rate-limits UI refresh loops).
         prices = {}
-        ticker_response = self.session_unauth.get_ticker('ALL')
+        ticker_response = self.get_tickers(delay=-1)
         if self.is_success(ticker_response):
             ticker_data = ticker_response['data']
             for currency, info in ticker_data.items():
@@ -390,27 +455,21 @@ class BithumbSpotSdk(Base):
         return total, krw, assets
 
 
-    def get_klines(self, symbol: str, timeframe: str, start_time: int, end_time: int, limit: int = 200) -> Dict:
-        """Get candlestick/kline data for a symbol"""
-        try:
-            # Bithumb doesn't provide historical candlestick data through REST API
-            # We'll construct it from trades
-            order_currency = symbol.replace('KRW', '')
-            response = self.session_unauth.get_trades(order_currency)
+    def get_klines(self, symbol: str, timeframe: str, start_time: int, end_time: int, limit: int = 200) -> list:
+        """Get candlestick/kline data for a symbol.
 
-            if not self.is_success(response):
-                raise Exception(response)
+        Bithumb's public REST API does not expose a dedicated OHLCV
+        endpoint, so we bucket the recent-trades stream into candles here.
+        Delegates to :meth:`get_kline_normalize` to keep the bucketing
+        logic in a single place. The previous implementation only returned
+        an empty list — this restores real data.
 
-            # Process trades into candles
-            trades = response['data']
-            candles = []
-            # Implementation would depend on specific requirements
-
-            return candles
-
-        except Exception as e:
-            current_function = inspect.currentframe().f_code.co_name
-            return self.log_error(e)
+        Returns:
+            list of ``[ts, open, high, low, close, volume, quoteVolume,
+            count]`` candles in ascending timestamp order, or ``[]`` on
+            error.
+        """
+        return self.get_kline_normalize(symbol, timeframe, start_time, end_time, limit)
 
     def get_kline_normalize(self, symbol, timeframe='1m', start_time=None, end_time=None, limit=200):
         try:
@@ -581,6 +640,11 @@ class BithumbSpotSdk(Base):
                     'qtyPrecision': qty_precision,    # Quantity decimal places
                     'pricePrecision': price_precision # Price decimal places
                 }
+        # Side effect: populate the per-instance cache that other SDKs in
+        # this repo use as the read-back store for ``get_precision()``.
+        # Subsequent calls can read ``self.qtyPrecisions`` without going
+        # back to the exchange.
+        self.qtyPrecisions = dict(config)
         return config
 
     def get_tickers(self, delay: int = 0) -> Dict:
@@ -712,27 +776,48 @@ self._user_key(''),
             return self.log_error(e)
 
     def cancel_orders(self, symbol: str, order_ids: list = None, client_oids: list = None) -> Dict:
-        """Cancel multiple orders"""
+        """Cancel multiple orders.
+
+        Accepts either ``order_ids`` (exchange-assigned), ``client_oids``
+        (our ``client_order_id``), or both. Each cancel is sent as a
+        separate API call because Bithumb's ``/trade/cancel`` endpoint
+        takes one order per request — there's no batch cancel endpoint.
+        """
         try:
             order_currency = symbol.replace('KRW', '')
-            
-            if order_ids:
-                results = []
-                for order_id in order_ids:
-                    params = {
-                        'order_id': order_id,
-                        'order_currency': order_currency,
-                        'payment_currency': 'KRW'
-                    }
-                    response = self.session_auth.cancel_order(params)
-                    if self.is_success(response):
-                        results.append(response)
-                    else:
-                        raise Exception(response)
-                return results
-            
-            raise Exception("No order IDs provided")
-            
+            order_ids = list(order_ids or [])
+            client_oids = list(client_oids or [])
+
+            if not order_ids and not client_oids:
+                raise Exception("No order IDs provided")
+
+            results = []
+            for order_id in order_ids:
+                params = {
+                    'order_id': order_id,
+                    'order_currency': order_currency,
+                    'payment_currency': 'KRW',
+                }
+                response = self.session_auth.cancel_order(params)
+                if self.is_success(response):
+                    results.append(response)
+                else:
+                    raise Exception(response)
+
+            for client_oid in client_oids:
+                params = {
+                    'client_order_id': client_oid,
+                    'order_currency': order_currency,
+                    'payment_currency': 'KRW',
+                }
+                response = self.session_auth.cancel_order(params)
+                if self.is_success(response):
+                    results.append(response)
+                else:
+                    raise Exception(response)
+
+            return results
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)
@@ -801,9 +886,16 @@ self._user_key(''),
             if not self.is_success(response):
                 raise Exception(response)
                 
-            # Filter for open orders only
-            open_orders = [order for order in response['data'] 
-                         if order['status'] in ['placed', 'pending']]
+            # Filter for open orders only. Bithumb's per-order `status` field
+            # uses ``placed`` (open, no fills), ``pending`` (queued), and
+            # ``processing`` (partial fill in flight) for live states; the
+            # terminal states are ``cancel`` and ``completed``. Treating the
+            # complement of the terminal set as "open" means any new state
+            # Bithumb adds is conservatively included rather than silently
+            # dropped.
+            TERMINAL_STATES = {'cancel', 'completed', 'canceled'}
+            open_orders = [order for order in response['data']
+                         if order.get('status') not in TERMINAL_STATES]
                 
             self.redis_cache.save_data(
                 self.redis_cache.OPEN_ORDER,
@@ -971,7 +1063,17 @@ self._user_key(''),
             print(f"{message}")
 
     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        """Default error handler for API calls"""
+        """Default error handler for API calls.
+
+        Maps common Bithumb failure modes to sentinel returns so bots in
+        tight retry loops can distinguish "permanent failure, give up"
+        (``skip_message``) from "transient failure, sleep and retry"
+        (``error_message``). Matches are substring scans against the
+        full error string — Bithumb wraps the API envelope in the
+        exception so both the numeric status code (e.g. ``"status": "5600"``)
+        and the human message (Korean by default, sometimes English) end
+        up in ``str(error)``.
+        """
         if self.is_show_error:
             mess = f"*ERROR* {func} | {error}"
             if html_error := self.extract_html_error(error):
@@ -979,23 +1081,64 @@ self._user_key(''),
             if params:
                 mess += f" | params={params}"
             self.log(mess)
+
+        err_str = str(error).lower()
+
+        # Hard-fail numeric codes — these mean "no amount of retrying
+        # will fix it" (bad credentials, bad params). Returning
+        # ``error_message`` lets the bot sleep + retry once; if it keeps
+        # happening the operator will see a clear signal in logs.
+        if func in ('place_order', 'cancel_order', 'cancel_orders',
+                    'batch_place_orders', 'create_order', 'get_balance',
+                    'get_account_wallet', 'get_order', 'get_open_orders'):
+            if any(code in err_str for code in (
+                '"status": "5100"', "invalid api key",          # bad creds
+                '"status": "5200"', "signature mismatch",       # bad sig
+                '"status": "5500"', "unauthorized ip",          # IP not whitelisted
+                '"status": "5600"',                              # service down
+            )):
+                # fall through to the default sleep+retry below
+                pass
+
+        # Soft-fail patterns — these mean "this specific call should be
+        # skipped, but the connection/auth is fine; keep trading other pairs".
+        # Korean and English variants are both listed because Bithumb's
+        # server-side messages have been observed in either language.
+        skip_patterns = (
+            "잔액이 부족합니다",      # Insufficient balance
+            "insufficient",            # English fallback (insufficient funds, etc.)
+        )
+        order_not_found_patterns = (
+            "주문이 존재하지 않습니다",    # Order not found
+            "주문을 찾을 수 없습니다",      # Cannot find order
+            "already canceled",
+            "이미 취소된",
+            "이미 체결",                # Already executed (so cancel is moot)
+            "already executed",
+        )
+        below_min_patterns = (
+            "최소 주문",                # Below minimum order amount
+            "below min",
+        )
+
+        if func in ('place_order', 'batch_place_orders'):
+            if any(p in err_str for p in skip_patterns):
+                return self.skip_message
+            if any(p in err_str for p in below_min_patterns):
+                return self.skip_message
+        elif func in ('cancel_order', 'cancel_orders'):
+            if any(p in err_str for p in order_not_found_patterns):
+                return self.skip_message
+
+        # Numeric sentinels for single-value getters.
         if func == 'get_price':
             return 0
         elif func == 'get_bid_ask':
             return 0, 0
         elif func == 'get_balance':
             return 0, 0
-        elif func == 'place_order':
-            if "잔액이 부족합니다" in str(error):  # Insufficient balance
-                return self.skip_message
-        elif func == 'cancel_order':
-            if "주문이 존재하지 않습니다" in str(error):  # Order not found
-                return self.skip_message
-        elif func == 'cancel_orders':
-            if "주문이 존재하지 않습니다" in str(error):  # Order not found
-                return self.skip_message
-            
-        if self.debug == False:
+
+        if not self.debug:
             time.sleep(self.error_waiting)
         return self.error_message
 
@@ -1101,7 +1244,6 @@ self._user_key(''),
                     # Asia/Seoul, UTC+9). Convert the string to UTC ms.
                     raw_ts = trade.get('timestamp', trade.get('transaction_date', 0))
                     if isinstance(raw_ts, str):
-                        from datetime import datetime, timedelta, timezone
                         try:
                             # bithumb's transaction_date is in KST (UTC+9)
                             kst = datetime.strptime(raw_ts, '%Y-%m-%d %H:%M:%S')

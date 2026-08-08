@@ -1,8 +1,10 @@
+import base64
 import time
 import hmac
 import hashlib
 import requests
 from typing import Dict, Any
+from urllib.parse import urlencode
 
 class BithumbSpotApi:
     MAINNET_URL = "https://api.bithumb.com"
@@ -20,15 +22,24 @@ class BithumbSpotApi:
         """Generate nonce using current timestamp in milliseconds"""
         return str(int(time.time() * 1000))
 
-    def _sign_request(self, endpoint: str, nonce: str) -> str:
-        """Generate signature for authenticated requests"""
-        message = endpoint + nonce
-        signature = hmac.new(
+    def _sign_request(self, endpoint: str, body: str, nonce: str) -> str:
+        """Generate signature for authenticated requests.
+
+        Signs ``endpoint + "\\0" + body + "\\0" + nonce`` with HMAC-SHA512 and
+        base64-encodes the digest. The body is the URL-encoded form payload
+        with the ``endpoint`` field already merged in; spaces are rewritten
+        from ``%20`` to ``+`` to match PHP's ``http_build_query`` convention
+        that Bithumb's signature verifier expects.
+        """
+        # PHP http_build_query encodes spaces as '+'; match it here.
+        body = body.replace('%20', '+')
+        auth = endpoint + "\0" + body + "\0" + nonce
+        digest = hmac.new(
             self.api_secret.encode(),
-            message.encode(),
-            hashlib.sha512
-        ).hexdigest()
-        return signature
+            auth.encode(),
+            hashlib.sha512,
+        ).digest()
+        return base64.b64encode(digest).decode()
 
     def public_request(self, method: str, path: str, params: Dict[str, Any] = None) -> Dict:
         """Make public API request"""
@@ -42,26 +53,37 @@ class BithumbSpotApi:
 
 
     def sign_request(self, method: str, path: str, params: Dict[str, Any] = None) -> Dict:
-        """Make authenticated API request"""
+        """Make authenticated API request.
+
+        Builds an ``application/x-www-form-urlencoded`` body that includes
+        the ``endpoint`` field so the signature covers the request shape
+        Bithumb verifies. ``/info/balance`` and other body-less endpoints
+        still work because ``urlencode({'endpoint': path})`` produces a
+        stable, well-defined body string.
+        """
         url = self.base_url + path
         nonce = self._get_nonce()
-        signature = self._sign_request(path, nonce)
-        
+        # endpoint must be part of the signed body for Bithumb's verifier.
+        payload = dict(params or {})
+        payload['endpoint'] = path
+        body = urlencode(payload, doseq=True)
+        signature = self._sign_request(path, body, nonce)
+
         headers = {
             'Api-Key': self.api_key,
             'Api-Sign': signature,
             'Api-Nonce': nonce,
-            'Content-Type': 'application/json'
+            'Accept': 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded',
         }
 
         response = requests.request(
             method,
             url,
             headers=headers,
-            json=params if method == 'POST' else None,
-            params=params if method == 'GET' else None,
+            data=body,
             timeout=self.timeout,
-            proxies=self.proxies
+            proxies=self.proxies,
         )
         return response.json()
 

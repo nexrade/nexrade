@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import inspect
 import json
@@ -20,6 +21,34 @@ from nexrade.utils.normalize import (
 
 
 class Base:
+    _NEXRADE_REQ_ERROR_MESSAGES = frozenset({
+        'timeout',
+        'all proxy attempts failed',
+        'upstream response body could not be read',
+        'upstream response body exceeded limits',
+    })
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        is_success = cls.__dict__.get('is_success')
+        if is_success is None or getattr(is_success, '_nexrade_req_guarded', False):
+            return
+
+        @functools.wraps(is_success)
+        def guarded_is_success(self, response, *args, **kwargs):
+            if self._is_nexrade_req_error(response):
+                return False
+            return is_success(self, response, *args, **kwargs)
+
+        guarded_is_success._nexrade_req_guarded = True
+        setattr(cls, 'is_success', guarded_is_success)
+
+    @classmethod
+    def _is_nexrade_req_error(cls, response):
+        """Return whether a parsed nexrade_req gateway failure was received."""
+        error = response.get('error') if isinstance(response, dict) else None
+        return isinstance(error, str) and error in cls._NEXRADE_REQ_ERROR_MESSAGES
+
     # Class-level state shared by every Base subclass. Tracks the timestamp of
     # the most recent full-heap collection so callers firing on a hot path
     # (per-message, per-tick) can't accidentally stall the process by paying

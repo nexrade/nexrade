@@ -141,6 +141,7 @@ Capability matrix for built-in exchange SDKs (not including data providers).
 | Hyperliquid | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Aster      | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | GRVT       | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Weex        | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
 
 > **Spot SDK** — Done = full verified support. Public Only = implemented but auth not verified (often regional KYC, e.g. Bithumb). See [docs/spot.md](docs/spot.md).
 >

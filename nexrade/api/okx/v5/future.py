@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from urllib.parse import urlencode
 import requests
 
 current_file = os.path.abspath(__file__)
@@ -54,17 +55,20 @@ class OkxFutureApi:
 
     def sign_request(self, method, path, params=None):
         timestamp = self._get_timestamp()
+        # OKX signs the path including the query string, so the query must be
+        # URL-encoded to match the bytes actually sent.
+        params = params or {}
         request_path = path
         if method == 'GET' and params:
-            query_string = '?'
-            for key, value in params.items():
-                if value != '':
-                    query_string += f"{key}={value}&"
-            query_string = query_string[:-1]
-            request_path = path + query_string
+            # Drop None/'' exactly as `requests` does when it builds the wire
+            # query - keeping them would sign a literal "x=None" that never
+            # appears in the sent URL, breaking the signature.
+            query = urlencode({k: v for k, v in params.items() if v not in ('', None)})
+            if query:
+                request_path = f"{path}?{query}"
 
         body = ''
-        if method == 'POST' and params is not None:
+        if method == 'POST' and params:
             body = json.dumps(params)
 
         signature = self._generate_signature(timestamp, method, request_path, body)

@@ -41,19 +41,24 @@ class BingXFutureApi:
 
     # ── internal helpers ────────────────────────────────────────────────
     def _sign_headers(self, params):
-        """Return the signed headers for ``params`` (already includes timestamp)."""
+        """Return ``(headers, signature)`` for ``params`` (timestamp included).
+
+        The signature travels in the query string as ``&signature=...``, not
+        in a header; only ``X-BX-APIKEY`` is a header. Sending it as a header
+        leaves the request effectively unsigned.
+        """
         query_string = urlencode(params or {})
         signature = hmac.new(
             (self.api_secret or '').encode(),
             query_string.encode(),
             hashlib.sha256,
         ).hexdigest()
-        return {
+        headers = {
             'X-BX-APIKEY': self.api_key or '',
-            'X-BX-SIGNATURE': signature,
             'Content-Type': 'application/json',
             'Accept': 'application/json',
         }
+        return headers, signature
 
     def public_request(self, method, path, params=None):
         url = self.base_url + path
@@ -72,13 +77,16 @@ class BingXFutureApi:
     def sign_request(self, method, path, params=None):
         params = dict(params or {})
         params['timestamp'] = str(int(time.time() * 1000))
-        headers = self._sign_headers(params)
-        url = self.base_url + path
+        headers, signature = self._sign_headers(params)
+        # Append the signature to the already-signed query string so the bytes
+        # on the wire are exactly what was signed. Building the URL by hand
+        # (rather than passing params=) keeps requests from re-encoding and
+        # reordering the query, which would invalidate the signature.
+        query_string = urlencode(params)
+        url = f"{self.base_url}{path}?{query_string}&signature={signature}"
         try:
-            # BingX swap sends every param (POST included) in the query string;
-            # the signed string above is exactly what is sent.
             resp = self.scraping.request(
-                method, url, params=params, headers=headers,
+                method, url, headers=headers,
                 timeout=self.timeout, proxies=self.proxies,
             )
             if self.save_header:
@@ -118,11 +126,14 @@ class BingXFutureApi:
 
     def cancel_all_orders(self, params):
         """Cancel all open orders (account-wide when symbol is omitted)."""
-        return self.sign_request("POST", "/openApi/swap/v2/trade/cancelAllOrders", params)
+        return self.sign_request("DELETE", "/openApi/swap/v2/trade/allOpenOrders", params)
 
     def batch_cancel_order(self, params):
-        """Batch-cancel orders by id. params: symbol, orderIds (comma-separated)."""
-        return self.sign_request("POST", "/openApi/swap/v2/trade/batchCancelOrder", params)
+        """Batch-cancel orders by id. params: symbol, orderIdList.
+
+        Same path as the batch-place POST; the DELETE verb selects cancel.
+        """
+        return self.sign_request("DELETE", "/openApi/swap/v2/trade/batchOrders", params)
 
     def get_open_orders(self, params):
         """Current open orders. params: symbol, limit."""
@@ -133,7 +144,11 @@ class BingXFutureApi:
         return self.sign_request("GET", "/openApi/swap/v2/trade/historyOrders", params)
 
     def set_leverage(self, params):
-        return self.sign_request("POST", "/openApi/swap/v2/trade/setLeverage", params)
+        """Set leverage. params: symbol, side (LONG/SHORT), leverage.
+
+        GET on the same path reads it back.
+        """
+        return self.sign_request("POST", "/openApi/swap/v2/trade/leverage", params)
 
     # ── Account / positions (authenticated) — all (self, params) ───────
     def get_positions(self, params):
@@ -141,8 +156,12 @@ class BingXFutureApi:
         return self.sign_request("GET", "/openApi/swap/v2/user/positions", params)
 
     def get_position_history(self, params):
-        """Closed-position history. params: symbol, limit, startTime, endTime."""
-        return self.sign_request("GET", "/openApi/swap/v2/user/positionHistory", params)
+        """Closed-position history. params: symbol, limit, startTime, endTime.
+
+        Lives under ``trade/``, not ``user/``, and post-dates BingX's
+        published docs bundle.
+        """
+        return self.sign_request("GET", "/openApi/swap/v2/trade/positionHistory", params)
 
     def get_balance(self, params):
         """Perpetual-swap account balance."""

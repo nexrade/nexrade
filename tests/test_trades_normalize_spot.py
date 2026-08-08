@@ -33,7 +33,7 @@ EXCHANGES = [
     'ascendex', 'backpack', 'bingx', 'bitfinex', 'bithumb', 'bitmart',
     'bitrue', 'bitunix', 'coinbase', 'coinex', 'cryptocom', 'kraken',
     'lbank', 'phemex', 'pionex', 'poloniex', 'toobit', 'upbit',
-    'whitebit', 'xt'
+    'whitebit', 'weex', 'xt'
 ]
 
 # Exchanges that don't list BTCUSDT and are therefore not testable with

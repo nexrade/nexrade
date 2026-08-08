@@ -996,16 +996,18 @@ class BinanceSpotSdk(Base):
             
         return place_order
 if __name__ == "__main__":
-    import env
+    # import env
     import time
-    import pandas as pd
+    # import pandas as pd
     import numpy as np
     
-    from private.builder import create_scraping
+    # from private.builder import create_scraping
     spot_client =BinanceSpotSdk({
 
         # 'scraping':create_scraping(False),
     })
+    print (spot_client.get_tickers())
+    raise
     print (spot_client.get_price("XRPUSDT"))
     start_time = int(time.time()) - 14000
     end_time = int(time.time())

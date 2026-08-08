@@ -33,6 +33,7 @@ _REGISTRY = {
     'grvt': ('nexrade.sdk.future.grvt', 'GrvtFutureSdk'),
     'xt': ('nexrade.sdk.future.xt', 'XtFutureSdk'),
     'bitrue': ('nexrade.sdk.future.bitrue', 'BitrueFutureSdk'),
+    'weex': ('nexrade.sdk.future.weex', 'WeexFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs

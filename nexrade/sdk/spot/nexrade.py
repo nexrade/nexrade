@@ -41,6 +41,7 @@ _REGISTRY = {
     'lbank':        ('nexrade.sdk.spot.lbank',      'LBankSpotSdk'),
     'pionex':       ('nexrade.sdk.spot.pionex',     'PionexSpotSdk'),
     'toobit':       ('nexrade.sdk.spot.toobit',     'ToobitSpotSdk'),
+    'weex':         ('nexrade.sdk.spot.weex',       'WeexSpotSdk'),
     # 'probit':       ('nexrade.sdk.spot.probit',     'ProbitSpotSdk'),
 }
 

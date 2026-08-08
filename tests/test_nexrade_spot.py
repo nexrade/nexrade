@@ -221,3 +221,65 @@ def test_spot_all_prices_returns_most_exchanges(spot_all: nexrade.Spot) -> None:
         f"only {len(prices)} exchanges returned a price out of "
         f"{len(spot_all.list())} loaded"
     )
+
+# ── 9. WEEX spot SDK ──────────────────────────────────────────────────
+#
+# Two regressions from the WEEX audit:
+#   - reformat_symbol must drop `-`/`_` so the SDK's calls (which use the
+#     canonical BTCUSDT) hit the spot host. The CCXT loader uses the same
+#     canonical form.
+#   - the spot depth endpoint only accepts limit=15; the SDK clamps any
+#     other value so callers asking for 20/50/100 don't silently get a -1142.
+#
+# Public reads verified live end-to-end at audit time. Authenticated paths
+# are Public Only (not exercised in this test file).
+
+
+def test_weex_reformat_symbol_canonical() -> None:
+    sdk = nexrade.WeexSpot({})
+    # Already-canonical passes through; delimeters are stripped.
+    assert sdk.reformat_symbol("BTCUSDT") == "BTCUSDT"
+    assert sdk.reformat_symbol("btcusdt") == "BTCUSDT"
+    assert sdk.reformat_symbol("ETH-USDT") == "ETHUSDT"
+    assert sdk.reformat_symbol("ETH_USDT") == "ETHUSDT"
+    # Empty / None are no-ops (same convention as other SDKs).
+    assert sdk.reformat_symbol("") == ""
+    assert sdk.reformat_symbol(None) is None
+
+
+def test_weex_depth_limit_clamped_to_15() -> None:
+    """The spot depth endpoint rejects every limit except 15.
+
+    The SDK's ``get_orderbook_normalize`` clamps silently; ``get_orderbook``
+    itself is rate-limited (Redis-backed) so we exercise the normalize path.
+    """
+    sdk = nexrade.WeexSpot({"is_show_error": False})
+    captured = {}
+
+    # Stub the session's HTTP layer with a class that exposes ``.get`` so
+    # ``public_request``'s ``self.scraping.get(...)`` call hits our recorder.
+    class FakeScraping:
+        def get(self, url, params=None, **kw):
+            captured["limit"] = (params or {}).get("limit")
+            class R:
+                status_code = 200
+                text = "{}"
+                def json(self):
+                    return {"code": 0, "data": {"bids": [], "asks": []}}
+            return R()
+        def post(self, *a, **kw):
+            raise NotImplementedError
+    sdk.session_unauth.scraping = FakeScraping()
+
+    for limit in (5, 15, 20, 50, 100):
+        sdk.get_orderbook_normalize("BTCUSDT", limit=limit)
+        # Whatever the caller asks for, the wire call gets limit=15.
+        assert captured["limit"] == 15, (limit, captured["limit"])
+
+
+def test_weex_spot_class_is_registered() -> None:
+    """The WEEX spot class is registered with the canonical name and module."""
+    sdk = nexrade.WeexSpot({})
+    assert sdk.exchange == "weex"
+    assert sdk.market_type == "SPOT"
+    assert type(sdk).__name__ == "WeexSpotSdk"

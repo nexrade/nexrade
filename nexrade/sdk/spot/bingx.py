@@ -6,7 +6,6 @@ from typing import Any, Dict
 root_dir = Path(__file__).resolve().parents[3]  # Project root
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
-from datetime import datetime, timedelta
 from time import sleep
 import random
 import re
@@ -25,6 +24,18 @@ _TIMEFRAME_MAP = {
     '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '8h': '8h', '12h': '12h',
     '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
 }
+
+# BingX V1 spot depth accepts only these ``limit`` values.
+_BINGX_BOOK_LEVELS = [5, 10, 20, 50, 100, 500, 1000]
+
+
+def _clamp_book_level(limit):
+    """Largest allowed BingX book-depth level <= ``limit`` (floored at 5)."""
+    requested = max(5, min(int(limit), 1000))
+    for level in reversed(_BINGX_BOOK_LEVELS):
+        if level <= requested:
+            return level
+    return _BINGX_BOOK_LEVELS[0]
 
 class BingXSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -59,20 +70,29 @@ class BingXSpotSdk(Base):
         self.market_type = 'SPOT'
         self.exchange = EXCHANGE
         self.testnet = config.get('testnet', False)
-        # BingXSpotApi supports ``save_header`` (mirrors BingXFutureApi);
-        # the value is forwarded to both sessions so callers can inspect
-        # response headers (e.g. rate-limit, timestamps) when enabled.
+        # Eager get_precision() warm-up; trades startup time for hot-path latency.
+        self.create_symbol_details = config.get('create_symbol_details', False)
         self.save_header = config.get('save_header', False)
         self.redis_index = config.get('redis_index', 0)
         self.redis_cache = resolve_cache(config)
+        # Reserved attribute — shared strategy code expects it to exist.
         self.qtyPrecisions = {}
         self.session_unauth = BingXSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet, save_header=self.save_header)
         self.session_auth = BingXSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet, save_header=self.save_header)
+        if self.create_symbol_details == True:
+            self.symbol_details = self.get_precision()
 
     def is_success(self, json):
-        if 'bids' in json and 'asks' in json:
-            if len(json.get('bids', [])) > 0:
-                return True
+        # Unwrap BingX's {"code": 0, "data": ...} envelope so the orderbook
+        # branch can see bids/asks directly.
+        if isinstance(json, dict) and json.get('code') == 0 and isinstance(json.get('data'), dict):
+            json = json['data']
+        # Error envelope: {"code": <non-zero>, "msg": "..."}
+        if isinstance(json, dict) and 'code' in json and json.get('code') != 0:
+            return False
+        # Orderbook payload: empty books must be rejected.
+        if isinstance(json, dict) and 'bids' in json and 'asks' in json:
+            return len(json.get('bids', [])) > 0 and len(json.get('asks', [])) > 0
         if isinstance(json, dict) and json.get('code') == 0:
             return True
         if isinstance(json, list) and len(json) > 0 and isinstance(json[0], dict):
@@ -113,7 +133,16 @@ class BingXSpotSdk(Base):
         return self.error_message
 
     def reformat_symbol(self, symbol):
-        return re.sub("(USDT|USDC|BTC|ETH|USD|TRY)$", r"-\1", symbol)     
+        if not symbol:
+            return symbol
+        # Idempotent: already-wire form (contains '-') is returned as-is.
+        if '-' in symbol:
+            return symbol
+        # Longest-first match so 'USDT' wins over 'USD' on the same tail.
+        for quote in ('USDT', 'USDC', 'USD', 'BTC', 'ETH', 'TRY'):
+            if symbol.endswith(quote) and len(symbol) > len(quote):
+                return f"{symbol[:-len(quote)]}-{quote}"
+        return symbol
 
     def get_bid_ask(self, symbol, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
@@ -144,7 +173,7 @@ class BingXSpotSdk(Base):
             bids = data.get('bids', [])
             asks = data.get('asks', [])
             if not bids or not asks:
-                return 0, 0   # in get_bid_ask; in get_price return 0 or handle similarly
+                return 0, 0
             bid = float(bids[0][0])
             ask = float(asks[0][0])
             
@@ -168,11 +197,12 @@ class BingXSpotSdk(Base):
     def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
         try:
             re_symbol = self.reformat_symbol(symbol)
+            # BingX expects milliseconds; ``_to_ms`` accepts seconds, ms, or datetime.
             params = {
                 "symbol": re_symbol,
                 "interval": timeframe,
-                "startTime": int(start_time) * 1000,
-                "endTime": int(end_time) * 1000,
+                "startTime": self._to_ms(start_time),
+                "endTime": self._to_ms(end_time),
                 "limit": limit
             }
 
@@ -281,10 +311,8 @@ class BingXSpotSdk(Base):
                     return cache_dict['value']
 
         try:
-            params={
-                'timestamp':int(datetime.now().timestamp()*1000)
-            }
-            response = self.session_unauth.get_tickers(params)
+            # Public endpoint accepts only optional ``symbol``.
+            response = self.session_unauth.get_tickers(params={})
 
             if not self.is_success(response):
                 raise Exception(response)
@@ -320,14 +348,11 @@ class BingXSpotSdk(Base):
 
 
     def get_precision(self, symbol=None, delay=999):
-        """Get trading precision details for all symbols
+        """Get trading precision details for all symbols.
 
         Args:
-            symbol (str, optional): Specific symbol to get precision for. Defaults to None (all symbols).
-            delay (int, optional): Cache delay in seconds. Defaults to 999.
-
-        Returns:
-            dict: Dictionary of precision settings for each symbol
+            symbol: specific symbol to return (default: all symbols).
+            delay: cache delay in seconds (default: 999).
         """
         symbol_details = self.get_symbol_details(delay)
 
@@ -336,31 +361,26 @@ class BingXSpotSdk(Base):
             for info in symbol_details['data']['symbols']:
                 current_symbol = info['symbol'].replace("-", "")
 
-                # Helper function to count decimal places
                 def get_decimal_places(value):
                     str_val = str(float(value))
                     if '.' in str_val:
                         return len(str_val.split('.')[-1].rstrip('0'))
                     return 0
 
-                # Calculate precision from tick sizes
                 price_precision = get_decimal_places(info['tickSize'])
                 qty_precision = get_decimal_places(info['stepSize'])
 
                 precision_info = {
-                    'mintradeAmount': float(info['minNotional']),  # Minimum order value in quote currency
-                    'mintradingQty': float(info['minQty']),       # Minimum order quantity
-                    'minStepQty': float(info['stepSize']),        # Quantity increment step
-                    'minStepPrice': float(info['tickSize']),      # Price increment step
-                    'qtyPrecision': qty_precision,                # Decimal places for quantity
-                    'pricePrecision': price_precision,            # Decimal places for price
+                    'mintradeAmount': float(info['minNotional']),
+                    'mintradingQty': float(info['minQty']),
+                    'minStepQty': float(info['stepSize']),
+                    'minStepPrice': float(info['tickSize']),
+                    'qtyPrecision': qty_precision,
+                    'pricePrecision': price_precision,
                 }
 
-                # If specific symbol requested, return early with just that symbol
                 if symbol and current_symbol == symbol:
                     return {current_symbol: precision_info}
-
-                # Otherwise add to full config
                 config[current_symbol] = precision_info
 
         return config
@@ -433,15 +453,18 @@ self._user_key(''),
         current_function = inspect.currentframe().f_code.co_name
         try:
             re_symbol = self.reformat_symbol(symbol)
+            normalized_type = order_type.upper()
             params = {
                 "symbol": re_symbol,
                 "quantity": str(size),
-                "price": str(price),
                 "side": side.upper(),
-                "type": order_type.upper(),
-                "timeInForce": force.upper(),
+                "type": normalized_type,
                 "clientOrderId": client_oid
             }
+            # BingX V1 spot MARKET rejects ``price`` and ``timeInForce``.
+            if normalized_type == 'LIMIT':
+                params["price"] = str(price)
+                params["timeInForce"] = force.upper()
             
             response = self.session_auth.create_order(params)
             
@@ -571,8 +594,8 @@ self._user_key(''),
             re_symbol = self.reformat_symbol(symbol)
             params = {
                 "symbol": re_symbol,
-                "startTime": int(start_time) * 1000,
-                "endTime": int(end_time) * 1000,
+                "startTime": self._to_ms(start_time),
+                "endTime": self._to_ms(end_time),
                 "limit": limit
             }
             
@@ -602,22 +625,13 @@ self._user_key(''),
             return self.log_error(e)
 
     def create_client_oid(self,symbol,is_custom=False,name_strategy="LOCKTR"):
-        '''IMPORTANT classify strategy by name_strategy'''
-        '''w == true => oid = lock'''
-        '''w == false => oid = symbol'''
         random_suffix = str(common.random_digits(10))
-        # if is_custom:
-        #     return f"{name_strategy}{random_suffix}"  
-        # _cleaned_symbols = symbol.replace("$", "")
-        # return f"{_cleaned_symbols}{random_suffix}"
         if is_custom:
-            # Ensure name_strategy only contains valid characters
             cleaned_strategy = re.sub(r'[^0-9a-zA-Z_-]', '', name_strategy)
-            return f"{cleaned_strategy}{random_suffix}"[:32]  # Max 32 chars
-        
-        # Remove all invalid characters from symbol (not just $)
+            return f"{cleaned_strategy}{random_suffix}"[:32]
+
         cleaned_symbol = re.sub(r'[^0-9a-zA-Z_-]', '', symbol)
-        return f"{cleaned_symbol}{random_suffix}"[:32]  # Max 32 chars
+        return f"{cleaned_symbol}{random_suffix}"[:32]
     
     def open_buy(self, symbol, qty, price_precision, bid_price=0):
         place_order = self.error_message
@@ -625,12 +639,12 @@ self._user_key(''),
             if bid_price == 0:
                 bid_price = self.get_price(symbol, False)
             if bid_price == 0:
-                sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
             bid_price = common.update_precision(float(bid_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
-            sleep(1)
+            self.sleep_custom(1)
         return place_order
 
     def open_sell(self, symbol, qty, price_precision, ask_price=0):
@@ -639,12 +653,12 @@ self._user_key(''),
             if ask_price == 0:
                 ask_price = self.get_price(symbol, True)
             if ask_price == 0:
-                sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
             ask_price = common.update_precision(float(ask_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
-            sleep(1)
+            self.sleep_custom(1)
         return place_order
 
     def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, orders_id=[]):
@@ -654,13 +668,13 @@ self._user_key(''),
             if ask_price == 0:
                 ask_price = self.get_price(symbol, True)
             if float(ask_price) == 0:
-                sleep(1)
+                self.sleep_custom(1)
                 continue
             ask_price = common.update_precision(float(ask_price), price_precision)
 
             all_order = self.get_open_orders()
             if not self.is_success(all_order):
-                sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
                 
             count_same_price = 0
@@ -676,7 +690,7 @@ self._user_key(''),
             self.cancel_side_orders(symbol, "SELL", orders_id, 0, "LOCKTR", all_order)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
-            sleep(1)
+            self.sleep_custom(1)
         return place_order
 
     def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, orders_id=[]):
@@ -686,12 +700,12 @@ self._user_key(''),
             if bid_price == 0:
                 bid_price = self.get_price(symbol, False)
             if float(bid_price) == 0:
-                sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
             bid_price = common.update_precision(float(bid_price), price_precision)
             all_order = self.get_open_orders()
             if not self.is_success(all_order):
-                sleep(0.5)
+                self.sleep_custom(0.5)
                 continue
                 
             count_same_price = 0
@@ -707,7 +721,7 @@ self._user_key(''),
             self.cancel_side_orders(symbol, "BUY", orders_id, 0, all_order)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
-            sleep(1)
+            self.sleep_custom(1)
         return place_order
 
     def cancel_side_orders(self, symbol, side="BUY", orders_id=[], skip_price=0, skip_text_id="LOCKTR", all_order={}):
@@ -715,7 +729,7 @@ self._user_key(''),
             all_order = self.get_open_orders(symbol)
             
         if not self.is_success(all_order):
-            sleep(0.5)
+            self.sleep_custom(0.5)
             return self.skip_message
             
         re_symbol = self.reformat_symbol(symbol)
@@ -728,7 +742,10 @@ self._user_key(''),
                 if single_order['side'].upper() != side.upper():
                     continue
                 if 'clientOrderId' in single_order:
-                    if symbol.replace("$", "") not in str(single_order['clientOrderId']):
+                    # ``create_client_oid`` always prefixes the symbol; use
+                    # startswith so OIDs that embed it as a substring don't
+                    # get incorrectly skipped.
+                    if not str(single_order['clientOrderId']).startswith(symbol.replace("$", "")):
                         continue
                     if skip_text_id in str(single_order['clientOrderId']):
                         continue
@@ -743,8 +760,9 @@ self._user_key(''),
         if orders_id:
             cancel_status = self.error_message
             while cancel_status == self.error_message:
-                cancel_status = self.cancel_orders(symbol, orders_id[:5])
-                sleep(1)
+                # BingX batchCancel accepts up to 50 orders per call.
+                cancel_status = self.cancel_orders(symbol, orders_id[:50])
+                self.sleep_custom(1)
 
     def get_my_trades(self, symbol, limit=1000, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
@@ -817,7 +835,7 @@ self._user_key(''),
     def get_orderbook(self, symbol, limit=150, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
-        
+
         if delay > 0:
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.ORDERBOOK,
@@ -826,13 +844,12 @@ self._user_key(''),
             )
             if self._is_cache_valid(cache_dict, delay):
                     return cache_dict['value']
-        
+
         try:
-            
             re_symbol = self.reformat_symbol(symbol)
             params = {
                 'symbol': re_symbol,
-                'limit': limit
+                'limit': _clamp_book_level(limit)
             }
             
             response = self.session_unauth.get_orderbook(params)
@@ -855,7 +872,7 @@ self._user_key(''),
     def get_orderbook_normalize(self, symbol, limit=20):
         try:
             re_symbol = self.reformat_symbol(symbol) if '-' not in symbol else symbol
-            params = {'symbol': re_symbol, 'limit': limit}
+            params = {'symbol': re_symbol, 'limit': _clamp_book_level(limit)}
             response = self.session_unauth.get_orderbook(params)
 
             if not self.is_success(response):
@@ -885,13 +902,14 @@ self._user_key(''),
 
         try:
             re_symbol = self.reformat_symbol(symbol)
+            # BingX V1 spot market trades caps ``limit`` at 100.
             params = {
                 'symbol': re_symbol,
-                'limit': limit
+                'limit': min(int(limit), 100)
             }
 
             response = self.session_unauth.get_trades(params)
-            
+
             if not self.is_success(response):
                 raise Exception(response)
                 
@@ -920,7 +938,6 @@ self._user_key(''),
             response = self.get_market_trades(symbol, limit)
             if not self.is_success(response):
                 return []
-            # Unwrap BingX's `{'code': 0, 'data': [...]}` envelope
             trades = self.unwrap_trades_response(response, candidate_paths=[('data',)])
             if not isinstance(trades, list):
                 return []

@@ -81,8 +81,12 @@ class BingXFutureSdk(Base):
         self.session_unauth = BingXFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = BingXFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
         self.symbol_details = self.get_precision() if self.create_symbol_details else {}
-        # BingX defaults to one-way position mode (positionSide=BOTH).
-        self.is_hedge_mode = config.get('is_hedge_mode', False)
+        # BingX perpetual swap is always two-way: positionSide is LONG/SHORT
+        # only (no BOTH), there is no reduceOnly parameter, and no endpoint
+        # switches position mode. Hardcoded like grvt/kraken/xt rather than
+        # read from config, because a caller passing False could not make
+        # BingX behave one-way.
+        self.is_hedge_mode = True
 
     # ── core infra ──────────────────────────────────────────────────────
     def is_success(self, json):
@@ -481,8 +485,21 @@ class BingXFutureSdk(Base):
 
     # ── orders ──────────────────────────────────────────────────────────
     def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
+        """Place an order.
+
+        BingX is always two-way: ``positionSide`` accepts only ``LONG`` /
+        ``SHORT``, there is no ``reduceOnly`` parameter, and no endpoint
+        switches position mode. Closing keeps the leg and flips ``side``::
+
+            open  / buy  LONG : side=BUY  & positionSide=LONG
+            close / sell LONG : side=SELL & positionSide=LONG
+            open  / sell SHORT: side=SELL & positionSide=SHORT
+            close / buy  SHORT: side=BUY  & positionSide=SHORT
+
+        ``is_hedge`` is accepted for interface parity with the other futures
+        SDKs but has no effect, since BingX offers no alternative mode.
+        """
         try:
-            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             side = side.upper()
             re_symbol = self.reformat_symbol(symbol)
             if clientOid is None:
@@ -497,14 +514,10 @@ class BingXFutureSdk(Base):
             }
             if orderType.lower() == 'limit':
                 params['price'] = common.float_to_str(price)
-            if hedged:
-                # positionSide identifies the leg being touched, independent of open/close.
-                is_long_leg = (side == 'BUY') != reduce
-                params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
-            else:
-                params['positionSide'] = 'BOTH'
-                if reduce:
-                    params['reduceOnly'] = 'true'
+            # A close keeps the leg it closes: a SELL reducing a long is
+            # still positionSide=LONG.
+            is_long_leg = (side == 'BUY') != reduce
+            params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
             if force == 'post_only':
                 params['postOnly'] = 'true'
             response = self.session_auth.place_order(params)
@@ -529,16 +542,22 @@ class BingXFutureSdk(Base):
             return self.log_error(e)
 
     def cancel_orders(self, symbol, orderId=[], clientOid=[]):
-        """Batch-cancel the given order ids. Raises if neither ids nor oids given."""
+        """Batch-cancel the given order ids. Raises if neither ids nor oids given.
+
+        The body takes ``orderIdList`` (a JSON list of int64) or
+        ``ClientOrderIDList`` — note the capitalised spelling.
+        """
         try:
             if len(orderId) == 0 and len(clientOid) == 0:
                 raise Exception("Null Id and Oid")
             re_symbol = self.reformat_symbol(symbol)
             params = {'symbol': re_symbol}
             if len(orderId) > 0:
-                params['orderIds'] = ','.join(str(i) for i in orderId)
+                params['orderIdList'] = '[' + ','.join(str(i) for i in orderId) + ']'
             else:
-                params['clientOrderIds'] = ','.join(str(i) for i in clientOid)
+                params['ClientOrderIDList'] = ('["'
+                                               + '","'.join(str(i) for i in clientOid)
+                                               + '"]')
             response = self.session_auth.batch_cancel_order(params)
             if self.is_success(response):
                 return response
@@ -639,12 +658,23 @@ class BingXFutureSdk(Base):
             return self.log_error(e)
 
     def set_leverage(self, symbol, leverage):
+        """Set leverage on both legs.
+
+        Leverage is per-leg on BingX, so ``side`` is required and omitting it
+        would leave one leg unchanged. Returns the last successful response;
+        a failure on either leg surfaces normally.
+        """
         try:
-            params = {'symbol': self.reformat_symbol(symbol), 'leverage': str(leverage)}
-            response = self.session_auth.set_leverage(params)
-            if self.is_success(response):
-                return response
-            raise Exception(response)
+            re_symbol = self.reformat_symbol(symbol)
+            response = None
+            for leg in ('LONG', 'SHORT'):
+                params = {'symbol': re_symbol, 'side': leg,
+                          'leverage': str(leverage)}
+                leg_response = self.session_auth.set_leverage(params)
+                if not self.is_success(leg_response):
+                    raise Exception(leg_response)
+                response = leg_response
+            return response
         except Exception as e:
             return self.log_error(e)
 
@@ -662,6 +692,15 @@ class BingXFutureSdk(Base):
             sleep(1)
 
     def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
+        """Cancel open orders on one side.
+
+        ``side`` is matched literally (the flip convention): closing a long
+        means passing ``'SELL'``.
+
+        Reduce intent comes from ``positionSide``; BingX has no ``reduceOnly``
+        flag and never returns one. An order reduces when its side opposes
+        its leg (SELL on LONG, BUY on SHORT).
+        """
         skipNewOrder = False
         if all_order == {}:
             all_order = self.get_pending_orders(symbol=symbol)
@@ -677,7 +716,15 @@ class BingXFutureSdk(Base):
                     continue
                 if str(single_order.get('side', '')).upper() != side.upper():
                     continue
-                order_reduce = str(single_order.get('reduceOnly', '')).lower() == 'true'
+                pos_side = str(single_order.get('positionSide') or '').upper()
+                if pos_side in ('LONG', 'SHORT'):
+                    is_buy = str(single_order.get('side', '')).upper() == 'BUY'
+                    order_reduce = ((pos_side == 'LONG' and not is_buy)
+                                    or (pos_side == 'SHORT' and is_buy))
+                else:
+                    # No leg reported: nothing distinguishes open from close,
+                    # so don't filter rather than silently match nothing.
+                    order_reduce = reduce
                 if order_reduce != reduce:
                     continue
                 if float(single_order.get('price', 0) or 0) == skip_price:

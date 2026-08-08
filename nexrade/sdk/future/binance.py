@@ -115,9 +115,22 @@ class BinanceFutureSdk(Base):
         elif func == 'get_balance':
             return 0, 0
         elif func == 'place_order':
-            # -2019 margin insufficient, -2018 balance insufficient,
-            # -4131 quote qty insufficient, -1013 PRICE_FILTER/LOT_SIZE,
-            # -2022 reduce-only rejected, -4164 order would immediately trigger
+            # Match on Binance's error CODES, not message text: the messages
+            # get reworded across API versions, and a permanent rejection
+            # misclassified as retryable makes `loop_order_limit` spin forever.
+            #   -1013 filter failure (PRICE_FILTER / MIN_NOTIONAL / LOT_SIZE)
+            #   -1111 precision over the maximum for this asset
+            #   -2018 balance insufficient      -2019 margin insufficient
+            #   -2022 ReduceOnly order rejected
+            #   -4061 position side doesn't match user's setting
+            #   -4062 invalid or improper reduceOnly value
+            #   -4131 counterparty best price does not meet PERCENT_PRICE
+            #   -4164 order's notional below the minimum
+            for code in ('-1013', '-1111', '-2018', '-2019', '-2022',
+                         '-4061', '-4062', '-4131', '-4164'):
+                if code in err:
+                    return self.skip_message
+            # Message fallbacks for wording that has no stable code.
             if 'insufficient' in err:
                 return self.skip_message
             if 'reduceonly' in err or 'reduce only' in err:
@@ -126,8 +139,13 @@ class BinanceFutureSdk(Base):
                 return self.skip_message
             if 'less than the minimum' in err or 'min_notional' in err:
                 return self.skip_message
+            if 'precision is over' in err:
+                return self.skip_message
         elif func in ('cancel_order', 'cancel_orders'):
-            # -2011 unknown order, -2013 order does not exist
+            #   -2011 unknown order sent    -2013 order does not exist
+            for code in ('-2011', '-2013'):
+                if code in err:
+                    return self.skip_message
             if 'unknown order' in err or 'does not exist' in err:
                 return self.skip_message
         if self.debug is False:
@@ -641,6 +659,19 @@ self._user_key(''), response, 9999,
 
     def cancel_side_orders(self, symbol, reduce=False, side='BUY',
                            orders_id=None, skip_price=0, all_order=None):
+        """Cancel open orders on one side.
+
+        ``side`` is matched literally (the flip convention): closing a long
+        means passing ``'SELL'``.
+
+        Reduce intent is read per position mode, mirroring what
+        ``place_order`` sends:
+
+        * one-way — the order carries ``reduceOnly``.
+        * hedge — Binance rejects ``reduceOnly`` in dual mode, so the leg
+          lives in ``positionSide`` instead. An order reduces when its side
+          opposes its leg (SELL on LONG, BUY on SHORT).
+        """
         skipNewOrder = False
         if orders_id is None:
             orders_id = []
@@ -653,11 +684,19 @@ self._user_key(''), response, 9999,
             orders_id = []
             order_list = all_order if isinstance(all_order, list) else []
             for single_order in order_list:
-                order_reduce = bool(single_order.get('reduceOnly', False))
                 if single_order.get('symbol') != symbol:
                     continue
                 if single_order.get('side', '').upper() != side.upper():
                     continue
+                pos_side = str(single_order.get('positionSide') or 'BOTH').upper()
+                if pos_side in ('LONG', 'SHORT'):
+                    # Hedge mode: the leg encodes the intent.
+                    is_buy = single_order.get('side', '').upper() == 'BUY'
+                    order_reduce = ((pos_side == 'LONG' and not is_buy)
+                                    or (pos_side == 'SHORT' and is_buy))
+                else:
+                    # One-way ('BOTH'): the explicit flag is authoritative.
+                    order_reduce = bool(single_order.get('reduceOnly', False))
                 if order_reduce != reduce:
                     continue
                 if float(single_order.get('price', 0)) == skip_price:

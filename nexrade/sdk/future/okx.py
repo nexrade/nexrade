@@ -129,13 +129,21 @@ class OkxFutureSdk(Base):
         return self.error_message
 
     def reformat_symbol(self, symbol):
+        """Map between canonical (``BTCUSDT``) and OKX native (``BTC-USDT-SWAP``).
+
+        Recognizing the native form too — i.e. stripping the dash suffix so
+        downstream normalizers land on ``BTCUSDT`` instead of the bogus
+        ``BTCUSDTSWAP`` that ``clean_symbol`` would otherwise produce.
+        """
         if not symbol:
             return symbol
-        if symbol.endswith('-SWAP'):
-            return symbol
-        if '-' in symbol:
-            return f"{symbol}-SWAP"
-        return re.sub(r"(USDT|USDC|USD)$", r"-\1-SWAP", symbol)
+        s = str(symbol).upper()
+        if s.endswith('-SWAP'):
+            # Native -> canonical (reverse mapping).
+            return self.clean_symbol(s[:-len('-SWAP')])
+        if '-' in s:
+            return s
+        return re.sub(r"(USDT|USDC|USD)$", r"-\1-SWAP", s)
 
     def my_position(self, delay=-1):
         if delay > 0:
@@ -352,9 +360,8 @@ class OkxFutureSdk(Base):
                     params['posSide'] = 'short' if side.lower() == 'buy' else 'long'
                 else:
                     params['posSide'] = 'long' if side.lower() == 'buy' else 'short'
-            else:
-                if reduce:
-                    params['reduceOnly'] = True
+            # OKX has no native reduceOnly parameter; in net mode a SELL
+            # reduces the long on its own, so the close intent rides on side.
 
             response = self.session_auth.place_order(params)
             if self.is_success(response):
@@ -502,19 +509,28 @@ class OkxFutureSdk(Base):
         try:
             raw = self.get_tickers(delay)
             records = self.unwrap_tickers_response(raw)
-            normalized = [
-                self.normalize_ticker_record(
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                # Map native OKX form (BTC-USDT-SWAP) to canonical (BTCUSDT)
+                # before the helper applies clean_symbol, which would otherwise
+                # strip the dashes and produce "BTCUSDTSWAP".
+                native = r.get('instId') or r.get('symbol')
+                if native:
+                    r = {**r, 'symbol': self.reformat_symbol(native)}
+                rec = self.normalize_ticker_record(
                     r,
-                    symbol_keys=('instId', 'symbol'),
+                    symbol_keys=('symbol',),
                     high_keys=('highPrice', 'high24h', 'high'),
                     low_keys=('lowPrice', 'low24h', 'low'),
                     vol_keys=('volume', 'vol24h', 'volCcy24h', 'v'),
-                    quote_vol_keys=('quoteVolume', 'volCcy24h', 'vol24h', 'qv'),
-                    ts_keys=('timestamp', 'ts', 't'),
+                    quote_vol_keys=('quoteVolume', 'vol24h', 'volCcy24h', 'qv'),
+                    ts_keys=('ts', 'timestamp', 't'),
                 )
-                for r in records
-            ]
-            return [r for r in normalized if r]
+                if rec:
+                    normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 
@@ -689,11 +705,17 @@ class OkxFutureSdk(Base):
                 if single_order.get('side', '').upper() != side.upper():
                     continue
                 pos_side = single_order.get('posSide', 'net')
-                if pos_side == 'net':
-                    order_reduce = bool(single_order.get('reduceOnly') in (True, 'true', 'True'))
-                else:
+                if pos_side in ('long', 'short'):
+                    # Hedge mode: reduce intent is encoded in the leg.
                     is_buy = single_order.get('side', '').lower() == 'buy'
                     order_reduce = (pos_side == 'short' and is_buy) or (pos_side == 'long' and not is_buy)
+                else:
+                    # Net mode: OKX has no native reduceOnly flag, so the
+                    # only signal is the side itself. A BUY opens / adds,
+                    # a SELL closes / subtracts; the SDK cannot filter on
+                    # `reduce` here. Leaving the order in place is the
+                    # correct behavior - a SELL will close either way.
+                    order_reduce = (single_order.get('side', '').upper() == 'SELL')
                 if order_reduce != reduce:
                     continue
                 px = single_order.get('px') or '0'

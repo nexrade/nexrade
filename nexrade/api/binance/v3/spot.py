@@ -126,3 +126,6 @@ class BinanceSpotApi:
     
     def withdraw(self, params):
         return self.sign_request('POST', '/sapi/v1/capital/withdraw/apply', params)
+
+    def get_currencies(self, params=None):
+        return self.sign_request('GET', '/sapi/v1/capital/config/getall', params)

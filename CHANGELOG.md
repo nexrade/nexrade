@@ -4,6 +4,47 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] — 2026-08-21
+
+### Added
+
+- **Binance spot SDK** — `get_currencies` (signed
+  `/sapi/v1/capital/config/getall`), cached under `STATE_CURRENCIES` with the
+  `_user_key` fingerprint; wires up the previously declared-but-unimplemented
+  `delays['get_currencies']` entry.
+- **Bitfinex spot SDK** — `get_currencies` now joins the public
+  `/v2/conf/pub:map:tx:method` and `/v2/conf/pub:info:tx:status` endpoints and
+  returns `{CURRENCY: [{'method', 'deposit_enabled', 'withdraw_enabled'}, ...]}`
+  — per-withdrawal-method status (note USDT is listed as `UST`). New API-client
+  methods `get_tx_methods` / `get_tx_status`.
+- **Coinbase spot SDK** — `get_currencies` via the public Exchange-host
+  endpoint (`api.exchange.coinbase.com/currencies`) with per-network
+  `supported_networks[].status`. New `EXCHANGE_MAINNET_URL` /
+  `EXCHANGE_TESTNET_URL` constants and `/exchange/` path routing in
+  `public_request`.
+- **BingX spot SDK** — `get_currencies` (wraps `get_symbols`; BingX spot
+  exposes no public coin/withdraw-status endpoint, so the symbol list is the
+  currency info — same idiom as Bitrue wrapping `get_exchange_info`).
+- **LBank spot SDK** — `get_currencies` via `/v2/withdrawConfigs.do`
+  (per-chain `canWithDraw` flags); the API-client method previously pointed
+  at the dead `/v2/supplement/currency_list.do` endpoint (404).
+- **Indicators** — 8 new: `bayes_direction`, `book_trust`,
+  `diminishing_returns`, `goodhart_index`, `newton_momentum`, `power_law`,
+  `spoof_filter`, `zipf_law`.
+- **examples/utilities/check_withdraw_enabled.py** — standalone CLI and
+  importable function checking per-chain withdrawal status across 17 exchanges
+  (htx, bybit, binance, mexc, okx, bitget, kucoin, coinex, gate, bitfinex,
+  coinbase, bitrue, lbank, bingx, poloniex, xt, cryptocom) with fail-open
+  semantics.
+
+### Fixed
+
+- **BingX spot SDK** — `is_success` no longer rejects enveloped dict-`data`
+  responses: the orderbook unwrap turned `{code: 0, data: {symbols: [...]}}`
+  into `{symbols: [...]}`, which matched no success branch, so
+  `get_symbol_details` and other dict-`data` reads failed. The validator now
+  checks the `code` envelope first while preserving empty-book rejection.
+
 ## [0.2.4] — 2026-08-13
 
 ### Fixed

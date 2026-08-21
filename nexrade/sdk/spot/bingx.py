@@ -83,18 +83,18 @@ class BingXSpotSdk(Base):
             self.symbol_details = self.get_precision()
 
     def is_success(self, json):
-        # Unwrap BingX's {"code": 0, "data": ...} envelope so the orderbook
-        # branch can see bids/asks directly.
-        if isinstance(json, dict) and json.get('code') == 0 and isinstance(json.get('data'), dict):
-            json = json['data']
-        # Error envelope: {"code": <non-zero>, "msg": "..."}
-        if isinstance(json, dict) and 'code' in json and json.get('code') != 0:
-            return False
+        # BingX envelope: {"code": 0, ...} -> success, non-zero code -> error.
+        if isinstance(json, dict) and 'code' in json:
+            if json['code'] != 0:
+                return False
+            # Enveloped orderbook payload: empty books must be rejected.
+            data = json.get('data')
+            if isinstance(data, dict) and 'bids' in data and 'asks' in data:
+                return len(data.get('bids', [])) > 0 and len(data.get('asks', [])) > 0
+            return True
         # Orderbook payload: empty books must be rejected.
         if isinstance(json, dict) and 'bids' in json and 'asks' in json:
             return len(json.get('bids', [])) > 0 and len(json.get('asks', [])) > 0
-        if isinstance(json, dict) and json.get('code') == 0:
-            return True
         if isinstance(json, list) and len(json) > 0 and isinstance(json[0], dict):
             return True
         return False
@@ -294,6 +294,41 @@ class BingXSpotSdk(Base):
             )
             return response
             
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_currencies(self, delay=-1):
+        """Get the symbol list as currency info.
+
+        BingX spot has no public coin/withdraw-status endpoint, so this wraps
+        get_symbols (same idiom as Bitrue wrapping get_exchange_info). Coins
+        listed as base/quote in data.symbols[] are supported by the exchange.
+        """
+        current_function = inspect.currentframe().f_code.co_name
+        delay = delay if delay != -1 else self.delays.get(current_function, 0)
+
+        if delay > 0:
+            cache_dict = self.redis_cache.get_data(
+                self.redis_cache.STATE_CURRENCIES,
+                self._cache_key(),
+                ""
+            )
+            if self._is_cache_valid(cache_dict, delay):
+                    return cache_dict['value']
+
+        try:
+            response = self.session_unauth.get_symbols()
+            if not self.is_success(response):
+                raise Exception(response)
+
+            self.redis_cache.save_data(
+                self.redis_cache.STATE_CURRENCIES,
+                self._cache_key(),
+                "",
+                response,
+                99999
+            )
+            return response
         except Exception as e:
             return self.log_error(e)
 

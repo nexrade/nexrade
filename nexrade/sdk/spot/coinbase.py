@@ -385,7 +385,43 @@ class CoinbaseSpotSdk(Base):
             
         except Exception as e:
             return self.log_error(e)
-        
+
+
+    def get_currencies(self, delay: int = -1) -> Dict:
+        """Get currencies with per-network online/offline status (public).
+
+        Response: list of {id, status, supported_networks: [{id, name, status}, ...]}
+        """
+        current_function = inspect.currentframe().f_code.co_name
+        delay = delay if delay != -1 else self.delays.get(current_function, 99)
+
+        if delay > 0:
+            cache_dict = self.redis_cache.get_data(
+                self.redis_cache.STATE_CURRENCIES,
+                self._cache_key(),
+                ""
+            )
+            if self._is_cache_valid(cache_dict, delay):
+                    return cache_dict['value']
+
+        try:
+            response = self.session_unauth.get_currencies({})
+
+            if not self.is_success(response):
+                raise Exception(response)
+
+            self.redis_cache.save_data(
+                self.redis_cache.STATE_CURRENCIES,
+                self._cache_key(),
+                "",
+                response,
+                99999
+            )
+            return response
+
+        except Exception as e:
+            return self.log_error(e)
+
 
     def get_market_trades(self, symbol: str, limit: int = 100, delay: int = 0) -> Dict:
         """Get list of market trades"""

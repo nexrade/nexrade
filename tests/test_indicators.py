@@ -53,6 +53,15 @@ from nexrade.indicators import (  # noqa: E402
     LiquidityRatio,
     # New orderbook-based (v4)
     DepthWalls, OrderBookRefreshRate,
+    # Orderbook cleaner (spoof / fake-order removal)
+    SpoofFilter,
+    # Orderbook trust over time (persistence / stability scoring)
+    BookTrust,
+    # Combined clean-then-score pipeline
+    clean_and_score,
+    # Concept-inspired indicators (physics / statistics / economics laws)
+    ZipfLaw, PowerLaw, DiminishingReturns, BayesianDirection,
+    GoodhartIndex, NewtonMomentum,
     # Market trades-based
     BuySellPressure, TradeIntensity, CVD,
     # New trades-based (v4) — needs klines+trades
@@ -731,6 +740,235 @@ def test_orderbook_indicators() -> List[Result]:
     results.append(_run('OrderBookRefreshRate.empty', _test_obr_empty))
     results.append(_run('OrderBookRefreshRate.malformed', _test_obr_malformed))
 
+    # ── SpoofFilter (fake / spoofed order removal) ─────────────────────
+    def _spoof_book_with_fake_bid():
+        # The exact book from the bug report: lone thin bid at 0.026853
+        # sitting far above the real wall at 0.025401.
+        return {
+            'bids': [[0.026853, 1315.5857], [0.025402, 590.6412],
+                     [0.025401, 18467.3888], [0.0254, 5106.1301],
+                     [0.025, 442.9836], [0.024444, 1856.5343],
+                     [0.02438, 1777.0006], [0.02, 17500.0],
+                     [0.013002, 38455.6222], [0.013001, 2139.4932],
+                     [0.011, 3351.7797], [0.0104, 96.5],
+                     [0.002526, 1979.414]],
+            'asks': [[0.028299, 608.4792], [0.0283, 5219.4637],
+                     [0.028388, 4639.5232], [0.028487, 11599.97],
+                     [0.028488, 4776.0007], [0.0285, 3479.6424],
+                     [0.0288, 1852.6617], [0.02881, 78.0963],
+                     [0.0289, 5219.4636], [0.029999, 17642.258]],
+        }
+
+    def _test_spoof_removes_fake_bid():
+        out = SpoofFilter().calculate(_spoof_book_with_fake_bid())
+        assert isinstance(out, dict) and _is_finite(out)
+        assert out['removed_count'] == 1, f"expected 1 removal: {out}"
+        assert out['removed_bids'][0][0] == 0.026853
+        assert out['removed_asks'] == []
+        # Cleaned top bid is the real wall level.
+        assert out['bids'][0][0] == 0.025402
+        # Spread must widen back to the realistic value.
+        assert out['spread_after'] > out['spread_before']
+
+    def _test_spoof_keeps_clean_book():
+        # Uniformly spaced synthetic book → nothing isolated → no removals.
+        out = SpoofFilter().calculate(gen_orderbook(levels=15))
+        assert out['removed_count'] == 0
+        assert out['bids'] and out['asks']
+        assert out['mid_before'] == out['mid_after']
+
+    def _test_spoof_keeps_large_isolated_order():
+        # Isolated but LARGE top bid is real intent → must be kept.
+        book = {
+            'bids': [[100.0, 50.0], [95.0, 10.0], [94.0, 10.0],
+                     [93.0, 10.0], [92.0, 10.0], [91.0, 10.0]],
+            'asks': [[101.0, 10.0], [102.0, 10.0], [103.0, 10.0],
+                     [104.0, 10.0], [105.0, 10.0], [106.0, 10.0]],
+        }
+        out = SpoofFilter().calculate(book)
+        assert out['removed_count'] == 0, f"large order wrongly removed: {out}"
+        assert out['bids'][0][0] == 100.0
+
+    def _test_spoof_removes_thin_isolated_order():
+        # Same shape but the isolated top bid is tiny → spoof → removed.
+        book = {
+            'bids': [[100.0, 0.5], [95.0, 10.0], [94.0, 10.0],
+                     [93.0, 10.0], [92.0, 10.0], [91.0, 10.0]],
+            'asks': [[101.0, 10.0], [102.0, 10.0], [103.0, 10.0],
+                     [104.0, 10.0], [105.0, 10.0], [106.0, 10.0]],
+        }
+        out = SpoofFilter().calculate(book)
+        assert out['removed_count'] == 1
+        assert out['bids'][0][0] == 95.0
+
+    def _test_spoof_malformed():
+        # Bad input must not raise and must return the empty schema.
+        for bad in (None, {}, {'bids': None, 'asks': []}, {'bids': [], 'asks': []}):
+            out = SpoofFilter().calculate(bad)
+            assert isinstance(out, dict)
+            assert out['removed_count'] == 0
+            assert out['bids'] == [] and out['asks'] == []
+
+    def _test_spoof_alias():
+        out = SpoofFilter().calculate_single(_spoof_book_with_fake_bid())
+        assert isinstance(out, dict) and 'removed_count' in out
+
+    results.append(_run('SpoofFilter.removes_fake_bid', _test_spoof_removes_fake_bid))
+    results.append(_run('SpoofFilter.keeps_clean_book', _test_spoof_keeps_clean_book))
+    results.append(_run('SpoofFilter.keeps_large_isolated', _test_spoof_keeps_large_isolated_order))
+    results.append(_run('SpoofFilter.removes_thin_isolated', _test_spoof_removes_thin_isolated_order))
+    results.append(_run('SpoofFilter.malformed', _test_spoof_malformed))
+    results.append(_run('SpoofFilter.calculate_single', _test_spoof_alias))
+
+    # ── BookTrust (orderbook trust over a snapshot stream) ─────────────
+    def _bt_book(mid=0.0268, seed=1, levels=10):
+        rng = random.Random(seed)
+        bids = [[round(mid - (i + 1) * 0.0001, 6), round(rng.uniform(500, 2000), 2)]
+                for i in range(levels)]
+        asks = [[round(mid + (i + 1) * 0.0001, 6), round(rng.uniform(500, 2000), 2)]
+                for i in range(levels)]
+        return {'bids': bids, 'asks': asks}
+
+    def _bt_stable_stream(n=20):
+        # Same price levels every snapshot, sizes jitter mildly → persistent.
+        base = _bt_book(seed=1)
+        out = []
+        for k in range(n):
+            fb = 1 + 0.02 * ((k % 3) - 1)
+            fa = 1 + 0.02 * ((k % 5) - 2)
+            out.append({
+                'bids': [[p, round(q * fb, 2)] for p, q in base['bids']],
+                'asks': [[p, round(q * fa, 2)] for p, q in base['asks']],
+            })
+        return out
+
+    def _bt_spoofy_stream(n=20):
+        # Price levels rotate every snapshot and the mid jumps → nothing persists.
+        return [_bt_book(mid=0.0268 + 0.0004 * ((k % 4) - 1.5), seed=100 + k)
+                for k in range(n)]
+
+    def _test_bt_stable():
+        out = BookTrust(depth=10).calculate(_bt_stable_stream())
+        assert isinstance(out, dict) and _is_finite(out)
+        assert out['sufficient_data'] is True
+        assert out['snapshot_count'] == 20
+        assert out['persistence_score'] > 0.9, f"stable book should persist: {out}"
+        assert out['trust_score'] >= 0.7
+        assert out['verdict'] == 'trustworthy'
+        assert 0 <= out['trust_score'] <= 1
+
+    def _test_bt_spoofy_lower_than_stable():
+        stable = BookTrust(depth=10).calculate(_bt_stable_stream())
+        spoofy = BookTrust(depth=10).calculate(_bt_spoofy_stream())
+        assert spoofy['persistence_score'] < stable['persistence_score']
+        assert spoofy['trust_score'] < stable['trust_score']
+        assert spoofy['verdict'] in ('suspicious', 'untrustworthy')
+
+    def _test_bt_wrapper_format():
+        # Accepts the {'timestamp','orderbook'} wrapper form too.
+        now = 1_719_000_000_000
+        snaps = [{'timestamp': now + i * 1000, 'orderbook': ob}
+                 for i, ob in enumerate(_bt_stable_stream(5))]
+        out = BookTrust(depth=10).calculate(snaps)
+        assert out['sufficient_data'] is True
+        assert out['window_ms'] == 4000
+        assert out['verdict'] == 'trustworthy'
+
+    def _test_bt_insufficient():
+        # Fewer than two valid snapshots → insufficient_data, no raise.
+        for snaps in ([], [_bt_book()], [None, {}, {'bids': [], 'asks': []}]):
+            out = BookTrust().calculate(snaps)
+            assert isinstance(out, dict)
+            assert out['sufficient_data'] is False
+            assert out['verdict'] == 'insufficient_data'
+            assert out['trust_score'] == 0.0
+
+    def _test_bt_alias():
+        out = BookTrust().calculate_single(_bt_stable_stream(3))
+        assert isinstance(out, dict) and 'trust_score' in out
+
+    results.append(_run('BookTrust.stable_book', _test_bt_stable))
+    results.append(_run('BookTrust.spoofy_scores_lower', _test_bt_spoofy_lower_than_stable))
+    results.append(_run('BookTrust.wrapper_format', _test_bt_wrapper_format))
+    results.append(_run('BookTrust.insufficient_data', _test_bt_insufficient))
+    results.append(_run('BookTrust.calculate_single', _test_bt_alias))
+
+    # ── clean_and_score (SpoofFilter -> BookTrust pipeline) ────────────
+    def _cas_stable_book(seed=1, levels=12):
+        rng = random.Random(seed)
+        bids = [[round(0.0263 - i * 0.0001, 6), round(rng.uniform(500, 2000), 2)]
+                for i in range(levels)]
+        asks = [[round(0.0273 + i * 0.0001, 6), round(rng.uniform(500, 2000), 2)]
+                for i in range(levels)]
+        return {'bids': bids, 'asks': asks}
+
+    def _cas_stream_with_spoofs(n=12, every=3):
+        base = _cas_stable_book()
+        out = []
+        for k in range(n):
+            ob = {'bids': [list(l) for l in base['bids']],
+                  'asks': [list(l) for l in base['asks']]}
+            if k % every == 0:  # isolated thin spoof parked mid-spread
+                ob['bids'] = [[0.0269, 0.5]] + ob['bids']
+            out.append({'timestamp': 1000 * k, 'orderbook': ob})
+        return out
+
+    def _test_cas_removes_spoofs_and_scores():
+        out = clean_and_score(_cas_stream_with_spoofs(), depth=12)
+        assert isinstance(out, dict) and _is_finite(out)
+        assert out['spoofs_removed_total'] == 4
+        assert out['snapshots_with_spoofs'] == 4
+        assert abs(out['spoof_rate'] - 4 / 12) < 1e-9
+        # Underlying book is stable → still trustworthy once cleaned.
+        assert out['trust_score'] > 0.7
+        assert out['verdict'] == 'trustworthy'
+        assert out['sufficient_data'] is True
+
+    def _test_cas_clean_stream_zero_spoofs():
+        snaps = [{'timestamp': 1000 * k, 'orderbook': _cas_stable_book()}
+                 for k in range(8)]
+        out = clean_and_score(snaps, depth=12)
+        assert out['spoofs_removed_total'] == 0
+        assert out['spoof_rate'] == 0.0
+        assert out['verdict'] == 'trustworthy'
+
+    def _test_cas_plain_orderbooks():
+        # Accepts a plain list of orderbooks (no wrapper / timestamps).
+        snaps = [_cas_stable_book() for _ in range(6)]
+        out = clean_and_score(snaps, depth=12)
+        assert out['sufficient_data'] is True
+        assert out['snapshot_count'] == 6
+        assert out['window_ms'] == 0  # no timestamps supplied
+
+    def _test_cas_empty():
+        out = clean_and_score([])
+        assert isinstance(out, dict)
+        assert out['sufficient_data'] is False
+        assert out['spoofs_removed_total'] == 0
+        assert out['spoof_rate'] == 0.0
+        assert out['orderbook'] == {'bids': [], 'asks': []}
+
+    def _test_cas_orderbook_field():
+        # Latest snapshot carries a spoof -> the returned cleaned orderbook
+        # must have it removed (drop-in for the caller's signal).
+        base = _cas_stable_book()
+        snaps = [{'timestamp': 1000 * k, 'orderbook': _cas_stable_book()}
+                 for k in range(5)]
+        spoofed = {'bids': [[0.0269, 0.5]] + [list(l) for l in base['bids']],
+                   'asks': [list(l) for l in base['asks']]}
+        snaps.append({'timestamp': 5000, 'orderbook': spoofed})
+        out = clean_and_score(snaps, depth=12)
+        ob = out['orderbook']
+        assert set(ob) == {'bids', 'asks'}
+        assert ob['bids'][0][0] == 0.0263, f"spoof not removed: {ob['bids'][0]}"
+        assert ob['asks'][0][0] == 0.0273
+
+    results.append(_run('clean_and_score.removes_spoofs', _test_cas_removes_spoofs_and_scores))
+    results.append(_run('clean_and_score.clean_stream', _test_cas_clean_stream_zero_spoofs))
+    results.append(_run('clean_and_score.plain_orderbooks', _test_cas_plain_orderbooks))
+    results.append(_run('clean_and_score.empty', _test_cas_empty))
+    results.append(_run('clean_and_score.orderbook_field', _test_cas_orderbook_field))
+
     return results
 
 
@@ -959,6 +1197,207 @@ def test_cross_asset_indicators() -> List[Result]:
     return results
 
 
+def test_concept_indicators() -> List[Result]:
+    """Concept-inspired indicators: Zipf, Power Law, Diminishing Returns,
+    Bayes, Goodhart, Newton momentum."""
+    results: List[Result] = []
+
+    def _zipf_book(levels=20):
+        # True Zipf sizes: size ~ 1/rank -> exponent should recover ~1.
+        rng = random.Random(11)
+        bids = [[100 - i * 0.5, max(0.1, 50.0 / (i + 1) + rng.uniform(-1, 1))]
+                for i in range(levels)]
+        asks = [[100.5 + i * 0.5, max(0.1, 50.0 / (i + 1) + rng.uniform(-1, 1))]
+                for i in range(levels)]
+        return {'bids': bids, 'asks': asks}
+
+    def _wall_book(levels=20):
+        # One dominant wall, tiny everywhere else -> concentrated.
+        bids = [[100 - i * 0.5, 1.0] for i in range(levels)]
+        asks = [[100.5 + i * 0.5, 1.0] for i in range(levels)]
+        bids[0][1] = 10000.0
+        return {'bids': bids, 'asks': asks}
+
+    def _trend_klines(n=120, start=100.0, step=0.5, vol=1000.0):
+        out = []
+        ts = 1_700_000_000_000
+        price = start
+        for i in range(n):
+            o = price
+            c = price + step
+            out.append([ts + i * 60_000, o, c + 0.1, o - 0.1, c, vol, vol * c, int(vol)])
+            price = c
+        return out
+
+    def _exhausting_klines(n=40, vol=1000.0):
+        # Shrinking price increments on constant volume -> diminishing returns.
+        out = []
+        ts = 1_700_000_000_000
+        price = 100.0
+        for i in range(n):
+            o = price
+            price += 2.0 * (0.90 ** i)
+            out.append([ts + i * 60_000, o, price + 0.1, o - 0.1, price,
+                        vol, vol * price, int(vol)])
+        return out
+
+    def _shock_klines(n=250, seed=5):
+        # Mostly calm with occasional huge jumps -> fat tails.
+        rng = random.Random(seed)
+        out = []
+        ts = 1_700_000_000_000
+        price = 100.0
+        for i in range(n):
+            shock = rng.gauss(0, 0.2)
+            if rng.random() < 0.05:
+                shock *= 25.0  # rare extreme move
+            o = price
+            price = max(1.0, price + shock)
+            out.append([ts + i * 60_000, o, max(o, price) + 0.05,
+                        min(o, price) - 0.05, price, 1000.0, 1000.0 * price, 10])
+        return out
+
+    # ── ZipfLaw ────────────────────────────────────────────────────────
+    def _test_zipf_recovers_exponent():
+        out = ZipfLaw(depth=20).calculate(_zipf_book())
+        assert isinstance(out, dict) and _is_finite(out)
+        assert 0.6 < out['zipf_exponent'] < 1.4, f"expected ~1: {out}"
+        assert out['r_squared'] > 0.8
+        assert out['structure'] == 'natural'
+        assert 0 <= out['zipf_score'] <= 1
+
+    def _test_zipf_concentrated():
+        out = ZipfLaw(depth=20).calculate(_wall_book())
+        # A single dominant wall -> high concentration, flagged concentrated.
+        # (The fitted exponent is unreliable here; concentration is the tell.)
+        assert out['top_concentration'] > 0.5, f"wall should dominate: {out}"
+        assert out['structure'] == 'concentrated_walls'
+        assert out['zipf_score'] < 0.5  # far from a natural Zipf
+
+    def _test_zipf_empty():
+        out = ZipfLaw().calculate({'bids': [], 'asks': []})
+        assert out['structure'] == 'insufficient_data'
+        assert out['zipf_exponent'] == 0.0
+
+    results.append(_run('ZipfLaw.recovers_exponent', _test_zipf_recovers_exponent))
+    results.append(_run('ZipfLaw.concentrated_walls', _test_zipf_concentrated))
+    results.append(_run('ZipfLaw.empty', _test_zipf_empty))
+
+    # ── PowerLaw ───────────────────────────────────────────────────────
+    def _test_powerlaw_basic():
+        out = PowerLaw().calculate(gen_klines(300))
+        assert isinstance(out, dict) and _is_finite(out)
+        assert out['tail_exponent'] > 0
+        assert 0 <= out['tail_risk_score'] <= 1
+        assert out['risk_label'] in ('fat_tail_high_risk', 'moderate_tail',
+                                     'thin_tail_low_risk')
+        assert out['n_returns'] > 0
+
+    def _test_powerlaw_fat_tails_lower_exponent():
+        calm = PowerLaw().calculate(gen_klines(300))
+        shock = PowerLaw().calculate(_shock_klines(300))
+        assert shock['tail_exponent'] < calm['tail_exponent'], \
+            f"shocks should fatten tails: calm={calm['tail_exponent']} shock={shock['tail_exponent']}"
+        assert shock['tail_risk_score'] >= calm['tail_risk_score']
+
+    def _test_powerlaw_insufficient():
+        out = PowerLaw().calculate(gen_klines(5))
+        assert out['risk_label'] == 'insufficient_data'
+
+    results.append(_run('PowerLaw.basic', _test_powerlaw_basic))
+    results.append(_run('PowerLaw.fat_tails', _test_powerlaw_fat_tails_lower_exponent))
+    results.append(_run('PowerLaw.insufficient', _test_powerlaw_insufficient))
+
+    # ── DiminishingReturns ─────────────────────────────────────────────
+    def _test_dr_exhausting():
+        out = DiminishingReturns(lookback=40, segments=4).calculate(_exhausting_klines())
+        assert isinstance(out, dict) and _is_finite(out)
+        assert out['diminishing'] is True, f"shrinking steps should exhaust: {out}"
+        assert out['trend_direction'] == 'up'
+        assert out['interpretation'] == 'exhausting_uptrend'
+        assert 0 <= out['exhaustion_score'] <= 1
+        assert len(out['segment_efficiencies']) >= 2
+
+    def _test_dr_sustained():
+        # Constant step + constant volume -> efficiency stable -> sustained.
+        out = DiminishingReturns(lookback=40, segments=4).calculate(_trend_klines(60))
+        assert out['diminishing'] is False, f"steady trend should sustain: {out}"
+        assert out['interpretation'] == 'sustained'
+
+    def _test_dr_insufficient():
+        out = DiminishingReturns().calculate(gen_klines(3))
+        assert out['interpretation'] == 'insufficient_data'
+
+    results.append(_run('DiminishingReturns.exhausting', _test_dr_exhausting))
+    results.append(_run('DiminishingReturns.sustained', _test_dr_sustained))
+    results.append(_run('DiminishingReturns.insufficient', _test_dr_insufficient))
+
+    # ── BayesianDirection ──────────────────────────────────────────────
+    def _test_bayes_basic():
+        out = BayesianDirection(lookback=150).calculate(gen_klines(200))
+        assert isinstance(out, dict) and _is_finite(out)
+        assert 0 <= out['prior_up'] <= 1
+        assert 0 <= out['posterior_up'] <= 1
+        assert out['signal'] in ('bullish', 'bearish', 'neutral')
+        assert out['n_samples'] > 0
+        assert abs(out['edge'] - (out['posterior_up'] - out['prior_up'])) < 1e-9
+
+    def _test_bayes_uptrend_bullish():
+        out = BayesianDirection(lookback=110).calculate(_trend_klines(120))
+        assert out['posterior_up'] >= out['prior_up'], \
+            f"uptrend evidence should not lower P(up): {out}"
+
+    def _test_bayes_insufficient():
+        out = BayesianDirection().calculate(gen_klines(5))
+        assert out['signal'] == 'insufficient_data'
+
+    results.append(_run('BayesianDirection.basic', _test_bayes_basic))
+    results.append(_run('BayesianDirection.uptrend', _test_bayes_uptrend_bullish))
+    results.append(_run('BayesianDirection.insufficient', _test_bayes_insufficient))
+
+    # ── GoodhartIndex ──────────────────────────────────────────────────
+    def _test_goodhart_basic():
+        out = GoodhartIndex(signal_period=5).calculate(gen_klines(300))
+        assert isinstance(out, dict) and _is_finite(out)
+        assert 0 <= out['goodhart_score'] <= 1
+        assert out['verdict'] in ('effective', 'decaying', 'gamed')
+        assert -1 <= out['corr_early'] <= 1 and -1 <= out['corr_recent'] <= 1
+        assert out['n_samples'] > 0
+
+    def _test_goodhart_insufficient():
+        out = GoodhartIndex().calculate(gen_klines(10))
+        assert out['verdict'] == 'insufficient_data'
+
+    results.append(_run('GoodhartIndex.basic', _test_goodhart_basic))
+    results.append(_run('GoodhartIndex.insufficient', _test_goodhart_insufficient))
+
+    # ── NewtonMomentum ─────────────────────────────────────────────────
+    def _test_newton_uptrend():
+        out = NewtonMomentum(period=10).calculate(_trend_klines(60))
+        assert isinstance(out, dict) and _is_finite(out)
+        assert out['velocity'] > 0
+        assert out['trend'] == 'up'
+        assert out['signal'] in ('accelerating_up', 'decelerating_up',
+                                 'accelerating_down', 'decelerating_down', 'neutral')
+        assert 0 <= out['inertia'] <= 1
+
+    def _test_newton_downtrend():
+        down = _trend_klines(60, step=-0.5)
+        out = NewtonMomentum(period=10).calculate(down)
+        assert out['velocity'] < 0
+        assert out['trend'] == 'down'
+
+    def _test_newton_insufficient():
+        out = NewtonMomentum().calculate(gen_klines(3))
+        assert out['signal'] == 'insufficient_data'
+
+    results.append(_run('NewtonMomentum.uptrend', _test_newton_uptrend))
+    results.append(_run('NewtonMomentum.downtrend', _test_newton_downtrend))
+    results.append(_run('NewtonMomentum.insufficient', _test_newton_insufficient))
+
+    return results
+
+
 def test_edge_cases() -> List[Result]:
     """Every indicator must handle empty / short input without throwing."""
     results: List[Result] = []
@@ -972,6 +1411,9 @@ def test_edge_cases() -> List[Result]:
         # New kline-based (v4)
         DEMA, TEMA, AccumulationDistribution, ForceIndex, ElderRay,
         ChoppinessIndex, GarmanKlassVolatility, ParkinsonVolatility,
+        # Concept-inspired kline indicators
+        PowerLaw, DiminishingReturns, BayesianDirection,
+        GoodhartIndex, NewtonMomentum,
     ]
 
     def _test_empty_kline(cls):
@@ -998,7 +1440,7 @@ def test_edge_cases() -> List[Result]:
         results.append(_run(f'{cls.__name__}.malformed_book', lambda c=cls: _test_ob_malformed(c)))
 
     # New orderbook indicators (v4)
-    for cls in [DepthWalls, OrderBookRefreshRate]:
+    for cls in [DepthWalls, OrderBookRefreshRate, SpoofFilter, BookTrust, ZipfLaw]:
         results.append(_run(f'{cls.__name__}.empty_book', lambda c=cls: _test_ob_empty(c)))
         results.append(_run(f'{cls.__name__}.malformed_book', lambda c=cls: _test_ob_malformed(c)))
 
@@ -1103,6 +1545,11 @@ def main() -> int:
     ca_results = test_cross_asset_indicators()
     _section('CROSS-ASSET INDICATORS', ca_results)
     all_results += ca_results
+
+    concept_results = test_concept_indicators()
+    _section('CONCEPT-INSPIRED INDICATORS (laws of physics/stats/economics)',
+             concept_results)
+    all_results += concept_results
 
     edge_results = test_edge_cases()
     _section('EDGE CASES (empty / short / malformed input)', edge_results)

@@ -131,10 +131,12 @@ class LBankSpotApi:
 
     def get_currencies(self, params):
         """
-        Get currency information.
+        Get per-chain withdrawal configs (the old /v2/supplement/currency_list.do is dead).
         params: {}
+        Response: {'msg': 'Success', 'result': 'true',
+                   'data': [{'assetCode', 'chain', 'canWithDraw', 'fee', 'min', ...}, ...]}
         """
-        return self.public_request("GET", "/v2/supplement/currency_list.do", params)
+        return self.public_request("GET", "/v2/withdrawConfigs.do", params)
 
     # ── Trading (authenticated) — all (self, params) ─────────────────────────
 

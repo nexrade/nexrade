@@ -556,7 +556,39 @@ class BinanceSpotSdk(Base):
                 return 0, 0
             
             raise Exception(response)
-            
+
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_currencies(self, delay=-1):
+        """Get coin info (deposit/withdraw enabled per network) for all coins"""
+        current_function = inspect.currentframe().f_code.co_name
+        delay = delay if delay != -1 else self.delays.get(current_function, 0)
+
+        if delay > 0:
+            cache_dict = self.redis_cache.get_data(
+                self.redis_cache.STATE_CURRENCIES,
+                self._cache_key(),
+                self._user_key('')
+            )
+            if self._is_cache_valid(cache_dict, delay):
+                    return cache_dict['value']
+
+        try:
+            response = self.session_auth.get_currencies({})
+
+            if isinstance(response, list) and len(response) > 0 and 'coin' in response[0]:
+                self.redis_cache.save_data(
+                    self.redis_cache.STATE_CURRENCIES,
+                    self._cache_key(),
+                    self._user_key(''),
+                    response,
+                    99999
+                )
+                return response
+
+            raise Exception(response)
+
         except Exception as e:
             return self.log_error(e)
 

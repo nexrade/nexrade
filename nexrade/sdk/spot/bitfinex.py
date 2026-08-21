@@ -847,6 +847,12 @@ class BitfinexSpotSdk(Base):
         return total, usdt, assets
 
     def get_currencies(self, delay=-1):
+        """Get per-chain deposit/withdraw status for every currency.
+
+        Joins /v2/conf/pub:map:tx:method with /v2/conf/pub:info:tx:status into
+        {CURRENCY: [{'method': str, 'deposit_enabled': bool, 'withdraw_enabled': bool}, ...]}
+        e.g. {'BTC': [{'method': 'BITCOIN', ...}], 'UST': [{'method': 'TETHERUSDTSOL', ...}, ...]}
+        """
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
         if delay > 0:
@@ -854,11 +860,24 @@ class BitfinexSpotSdk(Base):
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
         try:
-            response = self.session_unauth.get_currencies({})
-            if not self.is_success(response):
-                raise Exception(response)
-            self.redis_cache.save_data(self.redis_cache.STATE_CURRENCIES, self._cache_key(), "", response, 99999)
-            return response
+            methods = self.session_unauth.get_tx_methods({})
+            status = self.session_unauth.get_tx_status({})
+            if not self.is_success(methods) or not self.is_success(status):
+                raise Exception({'methods': methods, 'status': status})
+            rows = {r[0]: r for r in status[0] if r}
+            result = {}
+            for entry in methods[0]:
+                if not isinstance(entry, (list, tuple)) or len(entry) < 2 or not isinstance(entry[1], list):
+                    continue
+                method, symbols = entry[0], entry[1]
+                row = rows.get(method)
+                if row is None:
+                    continue
+                chain = {'method': method, 'deposit_enabled': row[1] == 1, 'withdraw_enabled': row[2] == 1}
+                for sym in symbols:
+                    result.setdefault(str(sym).upper(), []).append(chain)
+            self.redis_cache.save_data(self.redis_cache.STATE_CURRENCIES, self._cache_key(), "", result, 99999)
+            return result
         except Exception as e:
             return self.log_error(e)
 

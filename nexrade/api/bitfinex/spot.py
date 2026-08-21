@@ -177,6 +177,20 @@ class BitfinexSpotApi:
         """
         return self.public_request("GET", "/v2/conf/pub:list:currency", {})
 
+    def get_tx_methods(self, params):
+        """
+        params: {}
+        Response: [[METHOD, [symbols...]], ...] e.g. [["BITCOIN", ["BTC"]], ...]
+        """
+        return self.public_request("GET", "/v2/conf/pub:map:tx:method", params)
+
+    def get_tx_status(self, params):
+        """
+        params: {}
+        Response: [[METHOD, DEP_STATUS, WD_STATUS, ...], ...] (1 = active, 0 = maintenance)
+        """
+        return self.public_request("GET", "/v2/conf/pub:info:tx:status", params)
+
     # ── Trading (authenticated) — all (self, params) ─────────────────────────
 
     def create_order(self, params):

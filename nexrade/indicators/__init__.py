@@ -82,6 +82,20 @@ from .footprint_chart import FootprintChart
 from .microprice import Microprice
 from .liquidity_ratio import LiquidityRatio
 
+# Orderbook cleaner (spoof / fake-order removal)
+from .spoof_filter import SpoofFilter
+
+# Orderbook trust over time (persistence / stability scoring)
+from .book_trust import BookTrust, clean_and_score
+
+# Concept-inspired indicators (physics / statistics / economics laws)
+from .zipf_law import ZipfLaw
+from .power_law import PowerLaw
+from .diminishing_returns import DiminishingReturns
+from .bayes_direction import BayesianDirection
+from .goodhart_index import GoodhartIndex
+from .newton_momentum import NewtonMomentum
+
 __all__ = [
     # Kline-based indicators
     'EMA', 'SMA', 'MACD', 'BollingerBands', 'BollingerBandsDerived', 'RSI',
@@ -106,6 +120,10 @@ __all__ = [
     'OrderFlowImbalance', 'BidAskSpread', 'VolumeProfile',
     'Microprice', 'LiquidityRatio',
     'DepthWalls', 'OrderBookRefreshRate',
+    'SpoofFilter', 'BookTrust', 'clean_and_score',
+    # Concept-inspired indicators
+    'ZipfLaw', 'PowerLaw', 'DiminishingReturns', 'BayesianDirection',
+    'GoodhartIndex', 'NewtonMomentum',
     # Market trades-based indicators
     'BuySellPressure', 'TradeIntensity', 'CVD',
     'FootprintChart',

@@ -19,6 +19,9 @@ import pyureq
 class CoinbaseSpotApi:
     MAINNET_URL = "https://api.coinbase.com"
     TESTNET_URL = "https://api.sandbox.coinbase.com"
+    # Exchange (CDAX) host — still serves the legacy public market/currency paths
+    EXCHANGE_MAINNET_URL = "https://api.exchange.coinbase.com"
+    EXCHANGE_TESTNET_URL = "https://api.exchange.sandbox.coinbase.com"
 
     def __init__(self, api_key=None, api_secret=None, passphrase=None, timeout=20, scraping=requests, proxies=None,save_header=False, testnet=False):
         self.api_key = api_key
@@ -27,6 +30,7 @@ class CoinbaseSpotApi:
         self.timeout = timeout
         self.proxies = proxies or {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        self.exchange_url = self.EXCHANGE_TESTNET_URL if testnet else self.EXCHANGE_MAINNET_URL
         self.other_url = 'https://api.coinbase.com'
         self.scraping = scraping
         self.session = pyureq.Session()
@@ -48,6 +52,8 @@ class CoinbaseSpotApi:
         url = self.base_url + path
         if 'exchange-rates' in path:
             url = self.other_url+ path
+        if path.startswith('/exchange/'):
+            url = self.exchange_url + path[len('/exchange'):]
         headers = {
             'Accept': 'application/json',
             'Content-Type': 'application/json',
@@ -116,6 +122,13 @@ class CoinbaseSpotApi:
     def get_exchange_rates(self, params=None):
         """Get product candles"""
         return self.public_request('GET', f'/v2/exchange-rates', params)
+
+    def get_currencies(self, params=None):
+        """Get currencies with per-network status (public, Exchange host).
+
+        Response: list of {id, status, supported_networks: [{id, name, status}, ...]}
+        """
+        return self.public_request('GET', '/exchange/currencies', params)
     
   
 

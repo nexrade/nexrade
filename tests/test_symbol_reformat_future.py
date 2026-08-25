@@ -19,6 +19,7 @@ import pytest
 
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
 from nexrade.sdk.future.kraken import KrakenFutureSdk
+from nexrade.sdk.future.poloniex import PoloniexFutureSdk
 
 
 @pytest.fixture(scope="module")
@@ -92,3 +93,46 @@ def test_kraken_symbol_round_trip(kraken):
     for canonical in ('BTCUSDT', 'ETHUSDT', 'SOLUSDT'):
         native = kraken.reformat_symbol(canonical)
         assert kraken.unformat_symbol(native) == canonical
+
+
+@pytest.fixture(scope="module")
+def poloniex():
+    return PoloniexFutureSdk({'enable_cache': False})
+
+
+@pytest.mark.parametrize("canonical,expected", [
+    # Futures contracts carry the _PERP suffix.
+    ('BTCUSDT',    'BTC_USDT_PERP'),
+    ('ETHUSDC',    'ETH_USDC_PERP'),
+    # Already-native: idempotent.
+    ('BTC_USDT_PERP', 'BTC_USDT_PERP'),
+    ('ETH_USDT_PERP', 'ETH_USDT_PERP'),
+    ('1000PEPEUSDT', '1000PEPE_USDT_PERP'),
+])
+def test_poloniex_reformat_symbol(poloniex, canonical, expected):
+    assert poloniex.reformat_symbol(canonical) == expected
+
+
+def test_poloniex_reformat_symbol_is_idempotent(poloniex):
+    """Applying the mapping twice must not change the result."""
+    for symbol in ('BTCUSDT', 'ETHUSDT', '1000PEPEUSDT'):
+        once = poloniex.reformat_symbol(symbol)
+        assert poloniex.reformat_symbol(once) == once, symbol
+
+
+def test_poloniex_reformat_symbol_empty(poloniex):
+    assert poloniex.reformat_symbol('') == ''
+    assert poloniex.reformat_symbol(None) is None
+
+
+def test_poloniex_ticker_symbols_are_canonical(poloniex):
+    """``clean_symbol`` alone would yield BTCUSDTPERP; unified schema wants
+    BTCUSDT so cross-exchange lookups match. Live call — skips offline."""
+    rows = poloniex.get_ticker_normalize()
+    if not isinstance(rows, list) or not rows:
+        import pytest
+        pytest.skip("poloniex tickers unavailable")
+    syms = {r['symbol'] for r in rows}
+    for s in syms:
+        assert '_PERP' not in s and '_' not in s, s
+    assert 'BTCUSDT' in syms

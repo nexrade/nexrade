@@ -4,6 +4,61 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] — 2026-08-25
+
+### Added
+
+- **Poloniex futures SDK** — full 3-layer integration:
+  `nexrade/api/poloniex/v3/future.py` (`PoloniexFutureApi`, v3 HMAC-SHA256
+  base64 signing — GET sorts query params + `signTimestamp`, POST/DELETE sign
+  `requestBody={json}&signTimestamp`), `nexrade/sdk/future/poloniex.py`
+  (`PoloniexFutureSdk(Base)`, ~800 lines, 31 required methods), registered in
+  the Futures aggregator `_REGISTRY`. Symbols map `BTCUSDT` ↔
+  `BTC_USDT_PERP`; hedge mode is config-driven
+  (`is_hedge_mode`, default False) with per-order posSide derivation from
+  side+reduce. Kline/trades layouts live-verified (candles are
+  `[l,h,o,c,amt,qty,tC,sT,cT]`; trades carry taker `side`). Batch cancel caps
+  at 10/request; modify = cancel-only (no amend endpoint).
+- **Gate.io hosted-MCP order transport** (experimental) —
+  `nexrade/api/gate/v4/agent.py`: minimal Streamable-HTTP MCP client for
+  Gate's hosted CEX proxy (`api.gatemcp.ai/mcp/exchange`) to route order
+  mutations through a separate rate-limit bucket. Order wrappers mirror
+  GateSpotApi's `(self, params)` contract; NOT yet wired into the SDK.
+- **Gate.io spot SDK** — `order_transport` config option (`'rest'` default,
+  `'agent'` + `agent_token` to route place/cancel/batch through the hosted
+  MCP transport; market-data reads always stay on REST). Replaces the
+  removed Redis order-queue path (`queue_orders`, `get_queued_orders_count`,
+  `process_queued_orders`, `clear_queued_orders`). `is_success` now accepts
+  Gate's `batch_order_results` / `batch_cancel_results` envelopes.
+- **examples/utilities/gate_mcp_rate_probe.py** — empirical probe for the MCP
+  transport: `probe` mode lists order tools without placing orders; `burst`
+  fires N place/cancel pairs (requires `--yes`) and A/B-compares rate-limit
+  headers against raw REST.
+
+### Fixed
+
+- **Coinbase spot API client** — host migration: `api.coinbase.com` no longer
+  serves the legacy `/products`, `/orders`, `/accounts` paths; both public
+  market data and authenticated trading now live on
+  `api.exchange.coinbase.com` (new `MAINNET_URL`/`TESTNET_URL`; the
+  redundant `/exchange/` prefix routing is dropped). Signing fixed to match
+  the wire: GET signs the urlencoded query (was manual concat), POST/DELETE
+  sign compact-JSON bytes (was `str(dict)`), so signatures no longer diverge
+  whenever params contain reserved characters or non-default separators.
+- **Coinbase spot SDK** — `get_orders` / `get_history_orders` send repeated
+  query keys correctly (`status=open&status=pending`); a dict with a list
+  value was stringified as `"['open', 'pending']"` and matched no orders.
+- **WEEX spot SDK** — `is_success` rejects `{'error': ...}` transport-level
+  failure payloads from the API layer before the `{code, msg}` check.
+
+### Tests
+
+- Poloniex futures added to the parametrized live suites: kline/orderbook/
+  trades/ticker normalize `_SDKS`, symbol-reformat round-trip unit tests
+  (+ live canonical-symbol guard), and section 21 in `test_nexrade_future.py`
+  (factory, registry, aggregator, `is_success` envelope, hedge-mode config,
+  live price/tickers/instruments/orderbook). 14 poloniex tests green.
+
 ## [0.2.5] — 2026-08-21
 
 ### Added

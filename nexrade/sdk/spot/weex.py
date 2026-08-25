@@ -90,6 +90,9 @@ class WeexSpotSdk(Base):
     def is_success(self, json):
         if not isinstance(json, dict):
             return isinstance(json, list)
+        # transport-level failure from the API layer ({'error': str})
+        if 'error' in json:
+            return False
         if 'code' in json and 'msg' in json:
             return json.get('code') == 0 or json.get('code') == '0'
         # bare success shape (ticker, depth)

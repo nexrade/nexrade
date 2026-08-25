@@ -9,7 +9,6 @@ if str(root_dir) not in sys.path:
 import requests
 from time import sleep
 from typing import Any, Dict
-from datetime import datetime,timedelta
 from nexrade.utils import common
 from nexrade.sdk.base import Base
 from nexrade.sdk.base_spot import BaseSpot
@@ -17,7 +16,6 @@ import re
 import random
 from nexrade.api.gate import GateSpotApi
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
-import orjson
 EXCHANGE=os.path.splitext(os.path.basename(__file__))[0]
 
 _TIMEFRAME_MAP = {
@@ -45,7 +43,11 @@ class GateSpotSdk(Base):
         self.handle_error = config.get('handle_error',None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
-        self.queue_orders = config.get('queue_orders', False)
+        # Transport for order mutations only: 'rest' (default, API-key signed)
+        # or 'agent' (Gate agent interface — see nexrade/api/gate/v4/agent.py).
+        # Market-data reads always stay on the REST client.
+        self.order_transport = config.get('order_transport', 'rest')
+        self.agent_token = config.get('agent_token')
         self._delays = {
             'get_bid_ask' : 10,
             'get_orderbook' : 1,
@@ -69,6 +71,16 @@ class GateSpotSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = GateSpotApi("","",self.timeout,scraping=self.scraping,save_header=self.save_header, testnet=self.testnet)
         self.session_auth = GateSpotApi(self.api_key,self.secret,self.timeout,proxies=self.proxies,save_header=self.save_header, testnet=self.testnet)
+        self.session_agent = None
+        if self.order_transport == 'agent':
+            from nexrade.api.gate.v4.agent import GateAgentApi
+            self.session_agent = GateAgentApi(
+                oauth_token=self.agent_token,
+                timeout=self.timeout,
+                proxies=self.proxies,
+                save_header=self.save_header,
+                testnet=self.testnet,
+            )
         if  self.create_symbol_details == True:
             self.symbol_details = self.get_precision()
 
@@ -78,6 +90,10 @@ class GateSpotSdk(Base):
         if type(json)==list:
             return True
         if 'id' in json and 'text' in json:
+            return True
+        if 'batch_order_results' in json:
+            return True
+        if 'batch_cancel_results' in json:
             return True
         if 'bids' in json and 'asks' in json:
             if len(json['bids']) > 0:
@@ -93,8 +109,16 @@ class GateSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _get_queue_key(self):
-        return f"{self._cache_key()}-{self._user_key('order_queue')}"
+    def _order_session(self):
+        """Transport used for order mutations (place / cancel / batch).
+
+        Defaults to the API-key-signed REST client. Set ``order_transport='agent'``
+        in config to route order flow through the Gate agent interface instead.
+        Market-data reads always stay on the REST client.
+        """
+        if self.order_transport == 'agent' and self.session_agent is not None:
+            return self.session_agent
+        return self.session_auth
 
     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
         if self.is_show_error:
@@ -343,13 +367,7 @@ class GateSpotSdk(Base):
                 "account": account
             }
 
-            if self.queue_orders:
-                queue_key = self._get_queue_key()
-                self.redis_cache.redis_client.rpush(queue_key, orjson.dumps(params))
-                self.redis_cache.redis_client.expire(queue_key, 30)
-                return {"queued": True, "text": client_oid}
-
-            response = self.session_auth.create_order(params)
+            response = self._order_session().create_order(params)
 
             if self.is_success(response):
                 return response
@@ -733,7 +751,7 @@ class GateSpotSdk(Base):
             }
             if clientOid!=None:
                 print ("clientOid not support cancel")
-            placeOrder=self.session_auth.cancel_order(params)
+            placeOrder=self._order_session().cancel_order(params)
 
             if not self.is_success(placeOrder):
                 raise Exception(placeOrder)
@@ -749,7 +767,7 @@ class GateSpotSdk(Base):
                 orderIdList = [{"id": str(id),"currency_pair":self.reformat_symbol(symbol)} for id in orderId]
             else:
                 raise Exception("Null Id and Oid")
-            response=self.session_auth.cancel_orders(orderIdList)
+            response=self._order_session().cancel_orders(orderIdList)
             if self.is_success(response):
                 return response
             raise Exception(response)
@@ -849,7 +867,7 @@ class GateSpotSdk(Base):
     
     def batch_place_orders(self,symbol,orderList):
         try:
-            response=self.session_auth.batch_order(orderList)
+            response=self._order_session().batch_order(orderList)
             if not self.is_success(response):
                 raise Exception(response)
             return response
@@ -857,77 +875,6 @@ class GateSpotSdk(Base):
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)
 
-    def get_queued_orders_count(self):
-        """Get the number of queued orders in Redis"""
-        return self.redis_cache.redis_client.llen(self._get_queue_key())
-
-    def process_queued_orders(self, max_orders=10, max_pairs=4):
-        """
-        Process queued orders in batches respecting Gate.io limits.
-        Gate.io limits: max 4 currency pairs and 10 orders per batch.
-
-        Args:
-            max_orders (int): Max orders per batch, default 10
-            max_pairs (int): Max currency pairs per batch, default 4
-
-        Returns:
-            list: List of batch responses
-        """
-        queue_key = self._get_queue_key()
-        results = []
-        while True:
-            batch = []
-            pairs_in_batch = set()
-
-            while len(batch) < max_orders:
-                order_json = self.redis_cache.redis_client.lpop(queue_key)
-                if order_json is None:
-                    break
-
-                order = orjson.loads(order_json)
-                pair = order['currency_pair']
-
-                if pair not in pairs_in_batch and len(pairs_in_batch) >= max_pairs:
-                    self.redis_cache.redis_client.lpush(queue_key, order_json)
-                    break
-
-                batch.append(order)
-                pairs_in_batch.add(pair)
-
-            if not batch:
-                break
-
-            try:
-                response = self.session_auth.batch_order(batch)
-                print (batch)
-                results.append(response)
-                if not self.is_success(response):
-                    self.log(f"Batch order warning: {response}")
-
-                rate_limit_remain = self.session_auth.header.get('x-gate-ratelimit-requests-remain')
-                rate_limit_reset = self.session_auth.header.get('x-gate-ratelimit-reset-timestamp')
-                print (self.session_auth.header)
-                if rate_limit_remain and int(rate_limit_remain) == 0 and rate_limit_reset:
-                    wait_time = int(rate_limit_reset) - int(datetime.now().timestamp())
-                    if wait_time > 0:
-                        self.log(f"Rate limit hit, waiting {wait_time}s until reset")
-                        sleep(wait_time + 1)
-                sleep(3)
-            except Exception as e:
-                self.log(f"Error processing batch: {e}")
-                # for order in reversed(batch):
-                #     self.redis_cache.redis_client.lpush(queue_key, orjson.dumps(order))
-                break
-
-        return results
-
-    def clear_queued_orders(self):
-        """Clear all queued orders from Redis"""
-        queue_key = self._get_queue_key()
-        count = self.redis_cache.redis_client.llen(queue_key)
-        self.redis_cache.redis_client.delete(queue_key)
-        return count
-    
     def create_client_oid(self,symbol,is_custom=False,name_strategy="LOCKTR"):
         '''IMPORTANT classify strategy by name_strategy'''
         '''w == true => oid = lock'''

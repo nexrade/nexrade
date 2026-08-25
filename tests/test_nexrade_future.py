@@ -87,6 +87,14 @@ def futures_weex() -> nexrade.Futures:
     })
 
 
+@pytest.fixture(scope="module")
+def futures_poloniex() -> nexrade.Futures:
+    return nexrade.Futures({
+        "exchanges": ["poloniex"],
+        "is_show_error": False,
+    })
+
+
 # ── 1. Package meta ─────────────────────────────────────────────────────
 
 def test_package_meta() -> None:
@@ -2502,3 +2510,91 @@ def test_bingx_batch_cancel_and_leverage_params() -> None:
     assert [p['side'] for p in lev] == ['LONG', 'SHORT']
     assert all(p['leverage'] == '10' for p in lev)
     assert all(p['symbol'] == 'BTC-USDT' for p in lev)
+
+
+# ── 21. Poloniex futures SDK ────────────────────────────────────────────
+
+
+def test_poloniex_lazy_class_loading() -> None:
+    from nexrade.sdk.future.poloniex import PoloniexFutureSdk
+    assert PoloniexFutureSdk is not None
+
+
+def test_poloniex_factory() -> None:
+    """``future_exchange("poloniex")`` builds the SDK; canonical symbols pass."""
+    sdk = nexrade.future_exchange("poloniex")
+    assert type(sdk).__name__ == "PoloniexFutureSdk"
+    assert sdk.exchange == "poloniex"
+    assert sdk.market_type == "FUTURE"
+
+
+def test_poloniex_registry_entry() -> None:
+    module_path, class_name = _REGISTRY["poloniex"]
+    assert module_path == "nexrade.sdk.future.poloniex"
+    assert class_name == "PoloniexFutureSdk"
+
+
+def test_poloniex_aggregator_listing(futures_poloniex: nexrade.Futures) -> None:
+    assert "poloniex" in futures_poloniex.list()
+
+
+def test_poloniex_aggregator_has(futures_poloniex: nexrade.Futures) -> None:
+    assert futures_poloniex.has("poloniex") is True
+
+
+def test_poloniex_is_success_envelope() -> None:
+    """Poloniex v3 wraps every response in ``{code, msg, data}``; only 200 passes."""
+    sdk = nexrade.future_exchange("poloniex")
+    assert sdk.is_success({"code": 200, "data": []}) is True
+    assert sdk.is_success({"code": "200", "msg": "Success"}) is True
+    assert sdk.is_success({"code": 40001, "msg": "Invalid Apikey or Signature."}) is False
+    for bad in (None, [], "x", {}, {"code": None}):
+        assert sdk.is_success(bad) is False
+
+
+def test_poloniex_hedge_mode_configurable() -> None:
+    """``is_hedge_mode`` is config-driven (default one-way), unlike fixed
+    traits on xt/bingx/weex. posSide derives per-order from side+reduce."""
+    sdk = nexrade.future_exchange("poloniex")
+    assert sdk.is_hedge_mode is False
+    hedged = nexrade.future_exchange("poloniex", {"is_hedge_mode": True})
+    assert hedged.is_hedge_mode is True
+
+
+@pytest.mark.integration
+def test_poloniex_get_price_btc() -> None:
+    """Fetch BTC price from Poloniex (public, no auth)."""
+    sdk = nexrade.future_exchange("poloniex")
+    price = sdk.get_price("BTCUSDT")
+    assert price > 0
+
+
+@pytest.mark.integration
+def test_poloniex_get_tickers(futures_poloniex: nexrade.Futures) -> None:
+    """Verify tickers endpoint returns a populated envelope (raw passthrough)."""
+    sdk = futures_poloniex.poloniex
+    tickers = sdk.get_tickers(delay=-1)
+    assert sdk.is_success(tickers)
+    assert isinstance(tickers["data"], list)
+    assert len(tickers["data"]) > 0
+
+
+@pytest.mark.integration
+def test_poloniex_symbol_details(futures_poloniex: nexrade.Futures) -> None:
+    """Verify instruments load; Poloniex nests them under data."""
+    sdk = futures_poloniex.poloniex
+    details = sdk.get_symbol_details(delay=-1)
+    assert isinstance(details, dict)
+    assert details.get("code") == 200
+    assert len(details["data"]) > 0
+
+
+@pytest.mark.integration
+def test_poloniex_orderbook_normalize() -> None:
+    """Fetch a normalized orderbook; bids must stay below asks."""
+    sdk = nexrade.future_exchange("poloniex")
+    book = sdk.get_orderbook_normalize("BTCUSDT", limit=5)
+    if not isinstance(book, dict) or "bids" not in book:
+        pytest.skip("poloniex orderbook unavailable")
+    assert len(book["bids"]) > 0 and len(book["asks"]) > 0
+    assert book["bids"][0][0] < book["asks"][0][0]

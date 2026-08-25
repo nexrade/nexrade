@@ -44,6 +44,7 @@ _SDKS: List[Tuple[str, str, str]] = [
     ("nexrade.sdk.future.grvt",      "GrvtFutureSdk",      "BTC_USDT_Perp"),
     ("nexrade.sdk.future.xt",        "XtFutureSdk",        "btc_usdt"),
     ("nexrade.sdk.future.bitrue",    "BitrueFutureSdk",    "E-BTC-USDT"),
+    ("nexrade.sdk.future.poloniex",  "PoloniexFutureSdk",  "BTCUSDT"),
 ]
 
 

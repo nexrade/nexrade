@@ -872,10 +872,12 @@ self._user_key(''),
                     return cache_dict['value']
 
         try:
-            params = {'status': ['open', 'pending']}
+            # Repeated keys: the legacy API wants status=open&status=pending;
+            # a dict with a list value would be stringified as "['open', 'pending']".
+            params = [('status', 'open'), ('status', 'pending')]
             if symbol:
-                params['product_id'] = self.reformat_symbol(symbol)
-                
+                params.append(('product_id', self.reformat_symbol(symbol)))
+
             response = self.session_auth.get_orders(params)
             
             if not self.is_success(response):
@@ -897,13 +899,13 @@ self._user_key(''),
         """Get historical orders"""
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {
-                'product_id': re_symbol,
-                'status': ['done'],
-                'start_date': datetime.fromtimestamp(start_time).isoformat(),
-                'end_date': datetime.fromtimestamp(end_time).isoformat(),
-                'limit': limit
-            }
+            params = [
+                ('product_id', re_symbol),
+                ('status', 'done'),
+                ('start_date', datetime.fromtimestamp(start_time).isoformat()),
+                ('end_date', datetime.fromtimestamp(end_time).isoformat()),
+                ('limit', limit),
+            ]
             response = self.session_auth.get_orders(params)
             
             if not self.is_success(response):

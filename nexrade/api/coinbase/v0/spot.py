@@ -2,8 +2,10 @@ import time
 import hmac
 import hashlib
 import base64
+import json
 import requests
 from typing import Dict, Any
+from urllib.parse import urlencode
 import sys
 import os
 
@@ -17,11 +19,11 @@ if project_root not in sys.path:
 import pyureq 
 
 class CoinbaseSpotApi:
-    MAINNET_URL = "https://api.coinbase.com"
-    TESTNET_URL = "https://api.sandbox.coinbase.com"
-    # Exchange (CDAX) host — still serves the legacy public market/currency paths
-    EXCHANGE_MAINNET_URL = "https://api.exchange.coinbase.com"
-    EXCHANGE_TESTNET_URL = "https://api.exchange.sandbox.coinbase.com"
+    # Legacy Exchange API host. api.coinbase.com no longer serves the legacy
+    # /products, /orders, /accounts paths (404 since sunset) — public market
+    # data AND authenticated trading both live on the Exchange host now.
+    MAINNET_URL = "https://api.exchange.coinbase.com"
+    TESTNET_URL = "https://api.exchange.sandbox.coinbase.com"
 
     def __init__(self, api_key=None, api_secret=None, passphrase=None, timeout=20, scraping=requests, proxies=None,save_header=False, testnet=False):
         self.api_key = api_key
@@ -30,8 +32,8 @@ class CoinbaseSpotApi:
         self.timeout = timeout
         self.proxies = proxies or {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
-        self.exchange_url = self.EXCHANGE_TESTNET_URL if testnet else self.EXCHANGE_MAINNET_URL
         self.other_url = 'https://api.coinbase.com'
+        self.save_header = save_header
         self.scraping = scraping
         self.session = pyureq.Session()
 
@@ -51,9 +53,10 @@ class CoinbaseSpotApi:
         """Make public API request"""
         url = self.base_url + path
         if 'exchange-rates' in path:
-            url = self.other_url+ path
+            url = self.other_url + path
         if path.startswith('/exchange/'):
-            url = self.exchange_url + path[len('/exchange'):]
+            # base_url is already the Exchange host; drop the redundant prefix
+            url = self.base_url + path[len('/exchange'):]
         headers = {
             'Accept': 'application/json',
             'Content-Type': 'application/json',
@@ -68,11 +71,17 @@ class CoinbaseSpotApi:
         url = self.base_url + path
         timestamp = self._get_timestamp()
         body = ''
+        query_pairs = None
 
         if method == 'GET' and params:
-            path = path + '?' + '&'.join([f"{k}={v}" for k, v in params.items()])
+            # Sign the urlencoded query exactly as it goes on the wire
+            # (matches the legacy official coinbasepro signing scheme).
+            query_pairs = list(params.items()) if isinstance(params, dict) else list(params)
+            path = path + '?' + urlencode(query_pairs)
         elif params:
-            body = str(params)
+            # Sign the exact bytes sent on the wire (pyureq serializes
+            # json= with compact separators; str(dict) would never match).
+            body = json.dumps(params, separators=(',', ':'))
 
         signature = self._sign_request(timestamp, method, path, body)
 
@@ -88,8 +97,8 @@ class CoinbaseSpotApi:
             method,
             url,
             headers=headers,
-            json=params if method != 'GET' else None,
-            params=params if method == 'GET' else None,
+            data=body.encode('utf-8') if body else None,
+            params=query_pairs if method == 'GET' else None,
             timeout=self.timeout,
             proxies=self.proxies
         )

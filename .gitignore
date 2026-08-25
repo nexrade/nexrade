@@ -59,6 +59,7 @@ coverage.xml
 Thumbs.db
 
 # Rust
+rust/
 rust/*/target/
 rust/target/*
 rust/target-pytest/
@@ -67,4 +68,7 @@ rust/**/*.so
 rust/**/*.pyd
 rust/**/*.dll
 rust/**/Cargo.lock
+
+
+/config
 

@@ -346,6 +346,31 @@ class XtFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('result', {})
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            return {
+                'funding_rate': float(data.get('fundingRate', 0)),
+                'next_funding_time': int(data.get('nextFundingTime', 0)),
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
@@ -429,6 +454,33 @@ class XtFutureSdk(Base):
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
                                            {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from ticker. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            response = self.session_unauth.get_ticker_book({'symbol': re_symbol})
+            if self.is_success(response):
+                data = response.get('result') or {}
+                if data.get('bp') in (None, '') or data.get('ap') in (None, ''):
+                    return 0, 0
+                bid = float(data['bp'])
+                ask = float(data['ap'])
+                if bid <= 0 or ask <= 0 or bid > ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
+                                           {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -1055,6 +1107,24 @@ class XtFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize XT order response to unified dict.
+
+        Input:  nested dict {returnCode, result: {orderId, avgPrice, state, ...}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        result = raw.get("result")
+        if not isinstance(result, dict) or "orderId" not in result:
+            return None
+        return {
+            "orderId": result.get("orderId"),
+            "avgPrice": result.get("avgPrice") or result.get("price"),
+            "status": result.get("state"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "BUY" if is_long else "SELL"

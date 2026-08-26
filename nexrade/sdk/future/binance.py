@@ -214,7 +214,7 @@ self._user_key(''), response, 30,
             if self.is_success(response) and response.get('bids') and response.get('asks'):
                 bid = float(response['bids'][0][0])
                 ask = float(response['asks'][0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(
                     self.redis_cache.BEST_PRICE,
@@ -222,6 +222,36 @@ self._user_key(''), response, 30,
                     symbol, {"bid": bid, "ask": ask}, 30,
                 )
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(
+                self.redis_cache.BEST_PRICE,
+                self._cache_key(), symbol,
+            )
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            params = {'symbol': symbol, 'limit': 5}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response) and response.get('bids') and response.get('asks'):
+                bid = float(response['bids'][0][0])
+                ask = float(response['asks'][0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(
+                    self.redis_cache.BEST_PRICE,
+                    self._cache_key(),
+                    symbol, {"bid": bid, "ask": ask}, 30,
+                )
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -400,7 +430,7 @@ self._user_key(''), response, 30,
         if delay > 0:
             cacheDict = self.redis_cache.get_data(
                 self.redis_cache.PENDING_ORDERS,
-                self._cache_key(), symbol,
+                self._cache_key(), self._user_key(symbol),
             )
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
@@ -410,7 +440,7 @@ self._user_key(''), response, 30,
                 self.redis_cache.save_data(
                     self.redis_cache.PENDING_ORDERS,
                     self._cache_key(),
-                    symbol, response, 30,
+                    self._user_key(symbol), response, 30,
                 )
                 return response
             raise Exception(response)
@@ -562,6 +592,47 @@ self._user_key(''), response, 30,
                     int(candle[8]) if len(candle) > 8 else 0,
                 ])
             return sorted(normalized, key=lambda x: x[0])
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate(self, symbol):
+        """Fetch current funding rate / mark price info for a USDT perpetual.
+
+        Returns raw API response::
+
+            {"symbol": "BTCUSDT", "markPrice": "...", "indexPrice": "...",
+             "lastFundingRate": "0.00010000", "nextFundingTime": ...}
+
+        or ``error_message`` on failure.
+        """
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_funding_rate(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 43250.5}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if raw == self.error_message or not isinstance(raw, dict):
+                return self.error_message
+            return {
+                'funding_rate': float(raw.get('lastFundingRate', 0)),
+                'next_funding_time': int(raw.get('nextFundingTime', 0)),
+                'mark_price': float(raw.get('markPrice', 0)),
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -814,6 +885,24 @@ self._user_key(''), response, 9999,
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Binance order response to unified dict.
+
+        Input:  raw result from get_order / open_position_fill / close_position_limit
+                e.g. {orderId, avgPrice, status, ...} (flat dict)
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        if "orderId" not in raw:
+            return None
+        return {
+            "orderId": raw.get("orderId"),
+            "avgPrice": raw.get("avgPrice"),
+            "status": raw.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "BUY" if is_long else "SELL"

@@ -807,7 +807,7 @@ self._user_key(''),
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.MY_TRADES,
                 self._cache_key(),
-                symbol
+                self._user_key(symbol)
             )
             if self._is_cache_valid(cache_dict, delay):
                     return cache_dict['value']
@@ -827,7 +827,7 @@ self._user_key(''),
             self.redis_cache.save_data(
                 self.redis_cache.MY_TRADES,
                 self._cache_key(),
-                symbol,
+                self._user_key(symbol),
                 response,
                 30
             )

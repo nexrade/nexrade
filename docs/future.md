@@ -237,6 +237,7 @@ check the per-exchange source if you don't see one.
 | `loop_order_fill` | `(symbol, qty, side, reduce, price_precision, is_long, is_market=True)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw final-order response after looping orders until filled |
 | `loop_cancel` | `(symbol, orderId)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw cancel confirmation after looping until confirmed |
 | `cancel_side_orders` | `(symbol, reduce=False, side='BUY', order_ids=None, skip_price=0, all_orders=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | No return value. `side='BUY'` cancels open long entries; `side='SELL'` cancels open short entries. Pass `order_ids` (snake_case) and `all_orders` as a list/dict or `None` — never `[]`/`{}` (mutable-default footgun). |
+| `order_normalize` | `(raw)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Static method. Converts any exchange's raw order response to `{"orderId", "avgPrice", "status"}` or `None`. Available on all futures SDKs. |
 
 ### Cross-exchange helpers
 
@@ -245,6 +246,29 @@ check the per-exchange source if you don't see one.
 | `futures.all_positions(symbol=None)` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: position_data, ...}` — fetched in parallel |
 | `futures.best_ask` / `best_bid` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `(exchange, price)` — same shape as spot |
 | `futures.all_prices` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: price, ...}` — same shape as spot |
+
+### `order_normalize(raw)` → unified order dict
+
+Every futures SDK exposes a **static** `order_normalize(raw)` method that
+converts the exchange-specific raw order response (from `get_order`,
+`open_position_fill`, `close_position_limit`, etc.) into a unified dict:
+
+```python
+{"orderId": str, "avgPrice": str|None, "status": str|None}
+```
+
+Returns `None` if the input is not a valid order response (e.g.
+`error_message` or `skip_message` sentinel). Each SDK handles its own
+key mapping internally — Bybit uses `result.list[0].orderId`, OKX uses
+`data[0].ordId`, Gate uses flat `id`, etc. This lets cross-exchange
+code inspect order results without branching on exchange name:
+
+```python
+result = client.open_position_fill("BTCUSDT", qty, prec, is_long=True)
+norm = client.order_normalize(result)
+if norm and norm["status"] == "filled":
+    fill_price = float(norm["avgPrice"])
+```
 
 ---
 

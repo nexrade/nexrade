@@ -237,6 +237,33 @@ class CoinexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000,
+             "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            # CoinEx next_funding_time is in seconds — convert to ms
+            nft = int(data.get('next_funding_time', 0))
+            if nft > 0 and nft < 1e12:
+                nft = nft * 1000
+            return {
+                'funding_rate': float(data.get('funding_rate', 0)),
+                'next_funding_time': nft,
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
@@ -313,10 +340,36 @@ class CoinexFutureSdk(Base):
                     return 0
                 bid = float(depth['bids'][0][0])
                 ask = float(depth['asks'][0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            params = {'market': symbol, 'limit': 5, 'interval': '0'}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                depth = response['data']['depth']
+                if not depth.get('asks') or not depth.get('bids'):
+                    return 0, 0
+                bid = float(depth['bids'][0][0])
+                ask = float(depth['asks'][0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
         except Exception as e:
             return self.log_error(e)
 
@@ -393,7 +446,7 @@ class CoinexFutureSdk(Base):
 
     def get_pending_orders(self, symbol=None, delay=-1):
         if delay > 0:
-            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol))
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
@@ -402,7 +455,7 @@ class CoinexFutureSdk(Base):
                 params['market'] = symbol
             response = self.session_auth.get_pending_orders(params)
             if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol, response, 30)
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 30)
                 return response
         except Exception as e:
             return self.log_error(e)
@@ -591,8 +644,10 @@ class CoinexFutureSdk(Base):
                     float(c.get('high', 0)),
                     float(c.get('low', 0)),
                     float(c.get('close', 0)),
-                    float(c.get('value', 0)),
+                    # CoinEx v2: volume = base, value = quote — unified slots
+                    # are [volume, quoteVolume], previously mapped reversed.
                     float(c.get('volume', 0)),
+                    float(c.get('value', 0)),
                     0,
                 ])
             return sorted(normalized, key=lambda x: x[0])
@@ -777,6 +832,25 @@ class CoinexFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize CoinEx order response to unified dict.
+
+        Input:  nested dict {code, data: {order_id, price, status}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        Note:   CoinEx uses 'done' for filled status.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "order_id" not in data:
+            return None
+        return {
+            "orderId": data.get("order_id"),
+            "avgPrice": data.get("price"),
+            "status": data.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

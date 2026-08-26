@@ -285,10 +285,47 @@ class GrvtFutureSdk(Base):
 
                 bid = _px(raw_bids[0])
                 ask = _px(raw_asks[0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                v = cacheDict['value']
+                if not v.get('bid') or not v.get('ask'):
+                    return 0, 0
+                if float(v['bid']) >= float(v['ask']):
+                    return 0, 0
+                return float(v['bid']), float(v['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'instrument': re_symbol, 'depth': 1}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                data = response.get('result', response) if isinstance(response, dict) else {}
+                if isinstance(data, list) and data:
+                    data = data[0]
+                raw_bids = data.get('bids', []) if isinstance(data, dict) else []
+                raw_asks = data.get('asks', []) if isinstance(data, dict) else []
+                if not raw_bids or not raw_asks:
+                    return 0, 0
+
+                def _px(e):
+                    return float(e.get('price', 0)) if isinstance(e, dict) else float(e[0])
+
+                bid = _px(raw_bids[0])
+                ask = _px(raw_asks[0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -300,6 +337,35 @@ class GrvtFutureSdk(Base):
             response = self.session_unauth.get_funding_rate(params)
             if self.is_success(response):
                 return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            items = raw.get('result', [])
+            if not items:
+                return self.error_message
+            item = items[0]
+            event_time = int(item.get('event_time', 0))
+            # GRVT uses nanosecond timestamps — convert to ms
+            if event_time > 1e15:
+                event_time = event_time // 1_000_000
+            return {
+                'funding_rate': float(item.get('funding_rate', 0)),
+                'next_funding_time': event_time,
+                'mark_price': 0.0,
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -877,6 +943,35 @@ class GrvtFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize GRVT order response to unified dict.
+
+        Input:  nested dict {result: {order_id, state: {status}, legs: [{limit_price}]}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        result = raw.get("result")
+        if not isinstance(result, dict) or "order_id" not in result:
+            return None
+        # Status may be nested under state.status or directly as status
+        state = result.get("state")
+        if isinstance(state, dict):
+            status = state.get("status")
+        else:
+            status = state or result.get("status")
+        # Price is in legs[0].limit_price
+        avg_price = None
+        legs = result.get("legs")
+        if isinstance(legs, list) and len(legs) > 0 and isinstance(legs[0], dict):
+            avg_price = legs[0].get("limit_price")
+        return {
+            "orderId": result.get("order_id"),
+            "avgPrice": avg_price,
+            "status": status,
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

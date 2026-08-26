@@ -72,6 +72,16 @@ class GateFutureSdk(Base):
         # SDKs. https://www.gate.com/docs/developers/apiv4/en/futures
         self.is_hedge_mode = config.get('is_hedge_mode', False)
 
+    def reformat_symbol(self, symbol):
+        """Map between canonical (``BTCUSDT``) and Gate native (``BTC_USDT``)."""
+        if not symbol:
+            return symbol
+        s = str(symbol).upper()
+        if '_' in s:
+            # Already native or reverse: BTC_USDT → BTCUSDT
+            return s.replace('_', '')
+        return re.sub(r"(USDT|USDC|BTC|ETH|USD|TRY)$", r"_\1", s)
+
     def is_success(self, json):
         if isinstance(json, dict):
             if 'label' in json and 'message' in json:
@@ -189,7 +199,8 @@ class GateFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'contract': symbol, 'limit': limit}
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract': re_symbol, 'limit': limit}
             response = self.session_unauth.get_order_book(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
@@ -199,7 +210,8 @@ class GateFutureSdk(Base):
 
     def get_orderbook_normalize(self, symbol, limit=20):
         try:
-            params = {'contract': symbol, 'limit': limit}
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract': re_symbol, 'limit': limit}
             response = self.session_unauth.get_order_book(params)
 
             if not self.is_success(response):
@@ -217,10 +229,32 @@ class GateFutureSdk(Base):
 
     def get_funding_rate(self, symbol):
         try:
-            params = {'contract': symbol, 'limit': 1}
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract': re_symbol, 'limit': 1}
             response = self.session_unauth.get_funding_rate(params)
             if self.is_success(response) and len(response) > 0:
                 return response[0]
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if raw == self.error_message or not isinstance(raw, dict):
+                return self.error_message
+            return {
+                'funding_rate': float(raw.get('r', 0)),
+                'next_funding_time': 0,
+                'mark_price': 0.0,
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -230,7 +264,8 @@ class GateFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            response = self.session_unauth.get_trades({'contract': symbol, 'limit': limit})
+            re_symbol = self.reformat_symbol(symbol)
+            response = self.session_unauth.get_trades({'contract': re_symbol, 'limit': limit})
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol, response, 60)
                 return response
@@ -292,7 +327,8 @@ class GateFutureSdk(Base):
                     return 0
                 return float(cacheDict['value']['ask']) if is_ask else float(cacheDict['value']['bid'])
         try:
-            params = {'contract': symbol, 'limit': 10}
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract': re_symbol, 'limit': 10}
             response = self.session_unauth.get_order_book(params)
             if self.is_success(response):
                 if not response.get('asks') or not response.get('bids'):
@@ -301,7 +337,7 @@ class GateFutureSdk(Base):
                     return 0
                 bid = float(response['bids'][0]['p'])
                 ask = float(response['asks'][0]['p'])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 if is_ask:
@@ -310,6 +346,35 @@ class GateFutureSdk(Base):
                     return bid
         except Exception as e:
             return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract': re_symbol, 'limit': 10}
+            response = self.session_unauth.get_order_book(params)
+            if self.is_success(response):
+                if not response.get('asks') or not response.get('bids'):
+                    return 0, 0
+                if len(response['asks'][0]['p']) == 0 or len(response['bids'][0]['p']) == 0:
+                    return 0, 0
+                bid = float(response['bids'][0]['p'])
+                ask = float(response['asks'][0]['p'])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+            return 0, 0
+        except Exception as e:
+            self.log_error(e)
+            return 0, 0
 
     def create_client_oid(self, symbol, is_custom=False, name_strategy="LOCKTR"):
         '''IMPORTANT classify strategy by name_strategy'''
@@ -338,8 +403,9 @@ class GateFutureSdk(Base):
             tif = tif_map.get(force, 'gtc')
             if clientOid is None:
                 clientOid = self.create_client_oid(symbol)
+            re_symbol = self.reformat_symbol(symbol)
             params = {
-                'contract': symbol,
+                'contract': re_symbol,
                 'size': order_size,
                 'tif': tif,
                 'text': clientOid,
@@ -376,18 +442,19 @@ class GateFutureSdk(Base):
 
     def get_pending_orders(self, symbol, delay=-1):
         if delay > 0:
-            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol))
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
+            re_symbol = self.reformat_symbol(symbol)
             params = {
-                'contract': symbol,
+                'contract': re_symbol,
                 'status': 'open',
                 'limit': '100'
             }
             response = self.session_auth.list_orders(params)
             if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol, response, 60)
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 60)
                 return response
         except Exception as e:
             return self.log_error(e)
@@ -412,7 +479,8 @@ class GateFutureSdk(Base):
 
     def set_leverage(self, symbol, leverage, is_closs=True):
         try:
-            params = {'contract': symbol}
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract': re_symbol}
             if is_closs:
                 params['cross_leverage_limit'] = leverage
                 params['leverage'] = 0
@@ -456,9 +524,9 @@ class GateFutureSdk(Base):
 
         Gate futures "/api/v4/futures/{settle}/tickers" returns a plain list
         (no envelope). Symbols are like BTC_USDT; clean_symbol strips _
-        so the unified symbol is BTCUSDT. change_percentage is the 24h
-        percent change (decimal form e.g. 0.0123 for +1.23%), volume_24h
-        is base volume and volume_24h_quote is quote volume.
+        so the unified symbol is BTCUSDT. change_percentage is already a
+        percent (e.g. -1.44 = -1.44%); volume_24h is CONTRACT units,
+        volume_24h_base is base volume and volume_24h_quote is quote volume.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -478,10 +546,12 @@ class GateFutureSdk(Base):
                 # Gate returns change_percentage already as a percent value
                 # (e.g. "-7.45" = -7.45%), so feed it straight through without
                 # rescaling. https://www.gate.com/docs/developers/apiv4/en/
+                # volume_24h is CONTRACT units; volume_24h_base is base
+                # volume, volume_24h_quote is quote volume.
                 rec = self.normalize_ticker_record(
                     r,
                     symbol_keys=('symbol', 'contract'),
-                    vol_keys=('volume', 'volume_24h', 'v'),
+                    vol_keys=('volume', 'volume_24h_base', 'volume_24h', 'v'),
                     quote_vol_keys=('quoteVolume', 'volume_24h_quote',
                                     'amount', 'qv'),
                     change_pct_keys=('change_percentage', 'priceChangePercent'),
@@ -506,8 +576,9 @@ class GateFutureSdk(Base):
             native_interval = native_interval_map.get(timeframe, '1m')
             from_time = int(start_time / 1000)
             to_time = int(end_time / 1000)
+            re_symbol = self.reformat_symbol(symbol)
             candlestick_params = {
-                'contract': symbol,
+                'contract': re_symbol,
                 'interval': native_interval,
                 'from_time': from_time,
                 'to_time': to_time
@@ -537,8 +608,9 @@ class GateFutureSdk(Base):
             native_interval = native_interval_map.get(timeframe, '1m')
             from_time = int(start_ms / 1000)
             to_time = int(end_ms / 1000)
+            re_symbol = self.reformat_symbol(symbol)
             candlestick_params = {
-                'contract': symbol,
+                'contract': re_symbol,
                 'interval': native_interval,
                 'from_time': from_time,
                 'to_time': to_time
@@ -571,7 +643,7 @@ class GateFutureSdk(Base):
         config = {}
         if self.is_success(symbol_details):
             for info in symbol_details:
-                symbol = info.get('name', info.get('symbol', ''))
+                symbol = info.get('name', info.get('symbol', '')).replace('_', '')
                 config[symbol] = {
                     'minTradeUSDT': float(info.get('quanto_multiplier', 1)) * float(info.get('index_price', 1)),
                     'minLever': int(info.get('leverage_min', 1)),
@@ -636,7 +708,7 @@ class GateFutureSdk(Base):
                 order_is_buy = order_size > 0
                 order_side = 'BUY' if order_is_buy else 'SELL'
                 order_reduce = single_order.get('is_close', False) or single_order.get('is_reduce_only', False)
-                if single_order.get('contract') != symbol:
+                if single_order.get('contract').replace("_","") != symbol:
                     continue
                 if order_side.upper() != side.upper():
                     continue
@@ -737,6 +809,35 @@ class GateFutureSdk(Base):
             sleep(0.09)
         return placeOrder
 
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Gate.io order response to unified dict.
+
+        Input:  flat dict {id, price, status} (no wrapper)
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        Note:   Gate uses 'finished' for filled status.
+        """
+        if not isinstance(raw, dict):
+            return None
+        oid = raw.get("id")
+        if oid is None:
+            return None
+        # Compute avg fill price: prefer fill_price, fallback to trade_value/size
+        avg_px = raw.get("fill_price") or raw.get("price")
+        if (not avg_px or float(avg_px) == 0):
+            try:
+                tv = float(raw.get("trade_value", 0))
+                sz = float(raw.get("size", 0))
+                if tv > 0 and sz > 0:
+                    avg_px = str(tv / abs(sz))
+            except (ValueError, TypeError, ZeroDivisionError):
+                pass
+        return {
+            "orderId": oid,
+            "avgPrice": avg_px,
+            "status": raw.get("status"),
+        }
+
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"
         reduce = False
@@ -760,8 +861,8 @@ class GateFutureSdk(Base):
                 if tempPrice == 0:
                     sleep(0.05)
                     continue
-                if float(tempPrice) != float(orderStatus['price']):
-                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder['orderId'], None, str(common.random_digits(5)))
+                if placeOrder.get('id') and float(tempPrice) != float(orderStatus['price']):
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder['id'], None, str(common.random_digits(5)))
                     if replaceOrder == self.skip_message:
                         return orderStatus
 
@@ -788,8 +889,8 @@ class GateFutureSdk(Base):
                 if tempPrice == 0:
                     sleep(0.4)
                     continue
-                if float(tempPrice) != float(orderStatus['price']):
-                    replaceOrder = self.modify_order(symbol, tempPrice, qty, placeOrder['orderId'], None, str(common.random_digits(5)))
+                if placeOrder.get('id') and float(tempPrice) != float(orderStatus['price']):
+                    replaceOrder = self.modify_order(symbol, tempPrice, qty, placeOrder['id'], None, str(common.random_digits(5)))
                     if replaceOrder == self.skip_message:
                         return orderStatus
         return orderStatus
@@ -803,7 +904,7 @@ class GateFutureSdk(Base):
         try:
             params = {}
             if symbol:
-                params['contract'] = symbol
+                params['contract'] = self.reformat_symbol(symbol)
             params['limit'] = limit
             response = self.session_auth.get_position_close(params)
             if self.is_success(response):

@@ -235,6 +235,29 @@ class HTXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            return {
+                'funding_rate': float(data.get('funding_rate', 0)),
+                'next_funding_time': int(data.get('next_funding_time', 0)),
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
@@ -325,10 +348,40 @@ class HTXFutureSdk(Base):
                     return 0
                 bid = float(bid_list[0])
                 ask = float(ask_list[0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from merged tick. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'contract_code': re_symbol}
+            response = self.session_unauth.get_merged(params)
+            if self.is_success(response):
+                tick = response.get('tick', {})
+                ask_list = tick.get('ask') or []
+                bid_list = tick.get('bid') or []
+                if not ask_list or not bid_list:
+                    return 0, 0
+                bid = float(bid_list[0])
+                ask = float(ask_list[0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -399,7 +452,7 @@ class HTXFutureSdk(Base):
 
     def get_pending_orders(self, symbol=None, delay=-1):
         if delay > 0:
-            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol))
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
@@ -408,7 +461,7 @@ class HTXFutureSdk(Base):
                 params['contract_code'] = self.reformat_symbol(symbol)
             response = self.session_auth.get_open_orders(params)
             if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol, response, 30)
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 30)
                 return response
             raise Exception(response)
         except Exception as e:
@@ -566,14 +619,21 @@ class HTXFutureSdk(Base):
                 ts = int(c.get('id', 0))
                 if ts < 10**12:
                     ts *= 1000
+                close = float(c.get('close', 0))
+                base_vol = float(c.get('amount', 0))
+                # HTX linear-swap: amount = base currency, trade_turnover =
+                # quote volume. 'vol' is contracts — it used to land in the
+                # quoteVolume slot, corrupting it.
+                quote_vol = c.get('trade_turnover')
+                quote_vol = float(quote_vol) if quote_vol is not None else base_vol * close
                 normalized.append([
                     ts,
                     float(c.get('open', 0)),
                     float(c.get('high', 0)),
                     float(c.get('low', 0)),
-                    float(c.get('close', 0)),
-                    float(c.get('vol', 0)),
-                    float(c.get('amount', 0)),
+                    close,
+                    base_vol,
+                    quote_vol,
                     int(c.get('count', 0)),
                 ])
             return sorted(normalized, key=lambda x: x[0])
@@ -780,6 +840,38 @@ class HTXFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize HTX order response to unified dict.
+
+        Input:  nested dict {status, data: [{order_id, price, status}]} or {data: {...}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        Note:   HTX uses numeric status codes (6=fully filled). Data can be list or dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        # Data can be a list or a dict
+        if isinstance(data, list) and len(data) > 0:
+            item = data[0]
+        elif isinstance(data, dict):
+            item = data
+        else:
+            return None
+        if not isinstance(item, dict) or "order_id" not in item:
+            return None
+        # Map numeric status to string
+        status = item.get("status")
+        _STATUS_MAP = {2: "submitted", 3: "open", 4: "partially_filled",
+                       5: "partially_canceled", 6: "filled", 7: "canceled"}
+        if isinstance(status, int):
+            status = _STATUS_MAP.get(status, str(status))
+        return {
+            "orderId": item.get("order_id"),
+            "avgPrice": item.get("price"),
+            "status": status,
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

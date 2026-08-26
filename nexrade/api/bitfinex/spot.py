@@ -5,6 +5,7 @@ import time
 import requests
 import sys
 import os
+import threading
 from urllib.parse import urlencode
 current_file = os.path.abspath(__file__)
 project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(current_file))))
@@ -29,11 +30,17 @@ class BitfinexSpotApi:
 
         self.header = {}
         self.session = pyureq.Session()
+        self._last_nonce = 0
+        self._nonce_lock = threading.Lock()
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     def _sign(self, params: dict, path: str) -> dict:
         """Return signed headers for authenticated requests (HMAC-SHA384)."""
-        nonce = str(int(time.time() * 1_000_000))
+        # BFX requires strictly increasing nonce; wall-clock alone collides
+        # within OS timer granularity (or across processes sharing the key).
+        with self._nonce_lock:
+            nonce = max(self._last_nonce + 1, int(time.time() * 1_000_000))
+            self._last_nonce = nonce
         body = json.dumps(params) if params else ""
         signature_payload = f"/api{path}{nonce}{body}"
         signature = hmac.new(
@@ -42,7 +49,7 @@ class BitfinexSpotApi:
             hashlib.sha384
         ).hexdigest()
         return {
-            "bfx-nonce": nonce,
+            "bfx-nonce": str(nonce),
             "bfx-apikey": self.api_key,
             "bfx-signature": signature,
             "Content-Type": "application/json",

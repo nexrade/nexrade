@@ -11,6 +11,14 @@ class KrakenSpotApi:
     MAINNET_URL = "https://api.kraken.com"
     TESTNET_URL = "https://api.kraken.com"
 
+    # Class-level nonce state shared across all instances with the same API key.
+    # Prevents "EAPI:Invalid nonce" when multiple SDK instances are created
+    # with identical credentials (each would otherwise have an independent
+    # counter starting from 0, causing out-of-order nonces server-side).
+    _shared_nonce_locks = {}   # api_key → threading.Lock
+    _shared_last_nonces = {}   # api_key → int
+    _registry_lock = threading.Lock()
+
     def __init__(self, api_key=None, api_secret=None, timeout=20, scraping=requests, proxies=None, save_header=False, testnet=False):
         self.api_key = api_key
         self.api_secret = api_secret
@@ -20,8 +28,17 @@ class KrakenSpotApi:
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # Per-instance fallback (used only when api_key is empty/public calls)
         self._last_nonce = 0
         self._nonce_lock = threading.Lock()
+        # Resolve shared nonce state for this api_key
+        key = api_key or ""
+        with KrakenSpotApi._registry_lock:
+            if key not in KrakenSpotApi._shared_nonce_locks:
+                KrakenSpotApi._shared_nonce_locks[key] = threading.Lock()
+                KrakenSpotApi._shared_last_nonces[key] = 0
+        self._shared_lock = KrakenSpotApi._shared_nonce_locks[key]
+        self._shared_nonce_key = key
 
     def public_request(self, method, path, params=None):
         url = self.base_url + path
@@ -45,18 +62,19 @@ class KrakenSpotApi:
     def sign_request(self, method, path, params=None, do_json=False):
         params = params or {}
         
-        # Thread-safe nonce generation
-        with self._nonce_lock:
-            # Keep original microseconds to maintain compatibility
+        # Thread-safe nonce generation using class-level shared state.
+        # All instances with the same api_key share one monotonic counter,
+        # preventing "EAPI:Invalid nonce" from concurrent/multi-instance usage.
+        with self._shared_lock:
             base_nonce = int(time.time() * 100_000_000)
-            
-            if base_nonce <= self._last_nonce:
-                self._last_nonce += 1
-                nonce_int = self._last_nonce
+            last = KrakenSpotApi._shared_last_nonces[self._shared_nonce_key]
+            if base_nonce <= last:
+                last += 1
             else:
-                nonce_int = max(base_nonce, self._last_nonce + 1)
-                self._last_nonce = nonce_int
-        
+                last = max(base_nonce, last + 1)
+            KrakenSpotApi._shared_last_nonces[self._shared_nonce_key] = last
+            nonce_int = last
+
         nonce_str = str(nonce_int)
         params['nonce'] = nonce_str
         

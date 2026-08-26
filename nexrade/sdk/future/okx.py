@@ -178,6 +178,11 @@ class OkxFutureSdk(Base):
                     # OKX: instId is ``BTC-USDT-SWAP``; ``pos`` is signed;
                     # ``posSide`` is net/long/short; ``mgnMode`` is the string
                     # 'cross' or 'isolated'.
+                    # Pre-convert instId to canonical form so clean_symbol
+                    # doesn't produce bogus "BTCUSDTSWAP".
+                    raw_inst = r.get('instId', '')
+                    if raw_inst:
+                        r = {**r, 'instId': self.reformat_symbol(raw_inst)}
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('instId',),
@@ -325,6 +330,36 @@ class OkxFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'instId': re_symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                data = response.get('data', [{}])[0]
+                asks = data.get('asks', [])
+                bids = data.get('bids', [])
+                if not asks or not bids:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+            return 0, 0
+        except Exception as e:
+            self.log_error(e)
+            return 0, 0
+
     def create_client_oid(self, symbol, is_custom=False, name_strategy="LOCKTR"):
         random_suffix = str(common.random_digits(10))
         if is_custom:
@@ -398,7 +433,7 @@ class OkxFutureSdk(Base):
 
     def get_pending_orders(self, symbol=None, delay=-1):
         if delay > 0:
-            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol))
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
@@ -407,7 +442,7 @@ class OkxFutureSdk(Base):
                 params['instId'] = self.reformat_symbol(symbol)
             response = self.session_auth.get_open_orders(params)
             if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol, response, 30)
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 30)
                 return response
             raise Exception(response)
         except Exception as e:
@@ -596,6 +631,53 @@ class OkxFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate(self, symbol):
+        """Fetch current funding rate for a USDT-margined swap.
+
+        Returns raw API response::
+
+            {"code": "0", "data": [{"fundingRate": "0.0001",
+             "fundingTime": "...", "instId": "BTC-USDT-SWAP",
+             "nextFundingRate": "...", "nextFundingTime": "..."}]}
+
+        or ``error_message`` on failure.
+        """
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'instId': re_symbol}
+            response = self.session_unauth.get_funding_rate(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            items = raw.get('data', [])
+            if not items:
+                return self.error_message
+            item = items[0]
+            return {
+                'funding_rate': float(item.get('fundingRate', 0)),
+                'next_funding_time': int(item.get('nextFundingTime', 0)),
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_precision(self, symbol_details=None):
         if symbol_details is None:
             symbol_details = self.get_symbol_details(999)
@@ -613,6 +695,7 @@ class OkxFutureSdk(Base):
             lot_sz = info.get('lotSz') or '0'
             min_sz = info.get('minSz') or '0'
             ct_val = info.get('ctVal') or '0'
+            max_mkt_sz = info.get('maxMktSz') or '0'
             try:
                 price_precision = common.get_precision_float(float(tick_sz)) if float(tick_sz) > 0 else 0
             except Exception:
@@ -627,11 +710,11 @@ class OkxFutureSdk(Base):
                 "qtyPrecision": qty_precision,
                 "minStepPrice": float(tick_sz) if tick_sz else 0,
                 "minStepQty": float(lot_sz) if lot_sz else 0,
-                "sizeMultiplier": float(lot_sz) if lot_sz else 0,
+                "sizeMultiplier": float(ct_val) * float(lot_sz) if ct_val and lot_sz and float(ct_val) > 0 and float(lot_sz) > 0 else 0,
                 "mintradeUSDT": 5.0,
                 "minLever": 1,
                 "maxLever": int(float(info.get('lever') or 1)),
-                "maxtradingQty": None,
+                "maxtradingQty": float(max_mkt_sz) if max_mkt_sz and max_mkt_sz != '0' else None,
                 "ctVal": float(ct_val) if ct_val else 0,
                 "minSz": float(min_sz) if min_sz else 0,
             }
@@ -837,6 +920,28 @@ class OkxFutureSdk(Base):
             sleep(0.09)
         return placeOrder
 
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize OKX order response to unified dict.
+
+        Input:  raw result from get_order / open_position_fill / close_position_limit
+                e.g. {code, msg, data: [{ordId, avgPx, state, ...}]}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        try:
+            item = raw.get("data", [{}])[0]
+        except (IndexError, TypeError, AttributeError):
+            return None
+        if not isinstance(item, dict) or "ordId" not in item:
+            return None
+        return {
+            "orderId": item.get("ordId"),
+            "avgPrice": item.get("avgPx"),
+            "status": item.get("state"),
+        }
+
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"
         reduce = False
@@ -848,13 +953,12 @@ class OkxFutureSdk(Base):
             sleep(0.09)
             if placeOrder == self.skip_message:
                 return self.skip_message
-            ord_id = self._extract_field(placeOrder, 'ordId')
-            if ord_id is None:
-                placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
-                continue
+            if placeOrder == self.error_message:
+                return self.error_message
+            ord_id = placeOrder['data'][0]['ordId']
             orderStatus = self.get_order(symbol, ord_id)
             if self.is_success(orderStatus):
-                state = self._extract_field(orderStatus, 'state')
+                state = orderStatus['data'][0]['state']
                 if state == 'filled':
                     return orderStatus
                 elif state in ('canceled', 'mmp_canceled'):
@@ -864,7 +968,7 @@ class OkxFutureSdk(Base):
                 if tempPrice == 0:
                     sleep(0.05)
                     continue
-                cur_px = self._extract_field(orderStatus, 'px') or 0
+                cur_px = orderStatus['data'][0].get('px') or ''
                 if cur_px and float(tempPrice) != float(cur_px):
                     replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), ord_id, None, str(common.random_digits(5)))
                     if replaceOrder == self.skip_message:
@@ -881,13 +985,12 @@ class OkxFutureSdk(Base):
             sleep(0.05)
             if placeOrder == self.skip_message:
                 break
-            ord_id = self._extract_field(placeOrder, 'ordId')
-            if ord_id is None:
-                placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
-                continue
+            if placeOrder == self.error_message:
+                return self.error_message
+            ord_id = placeOrder['data'][0]['ordId']
             orderStatus = self.get_order(symbol, ord_id)
             if self.is_success(orderStatus):
-                state = self._extract_field(orderStatus, 'state')
+                state = orderStatus['data'][0]['state']
                 if state == 'filled':
                     break
                 elif state in ('canceled', 'mmp_canceled'):
@@ -897,7 +1000,7 @@ class OkxFutureSdk(Base):
                 if tempPrice == 0:
                     sleep(0.4)
                     continue
-                cur_px = self._extract_field(orderStatus, 'px') or 0
+                cur_px = orderStatus['data'][0].get('px') or ''
                 if cur_px and float(tempPrice) != float(cur_px):
                     replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), ord_id, None, str(common.random_digits(5)))
                     if replaceOrder == self.skip_message:

@@ -141,7 +141,38 @@ class PhemexSpotSdk(Base):
                 base = symbol[:-len(quote)]
                 return f"{base}{quote}"
         return symbol
-    
+
+    def _price_scale(self, symbol):
+        """Resolve a symbol's real priceScale (Phemex spot uses heterogeneous
+        scales — e.g. several DOGE/SHIB pairs are not 8). Falls back to 8 if
+        the product list is unreachable; previously 8 was hardcoded, which
+        mis-scaled prices up to 100x for non-8 symbols."""
+        if not isinstance(symbol, str) or not symbol:
+            return 8
+        if symbol.startswith('s'):
+            symbol = symbol[1:]
+        clean = symbol.replace('/', '')
+        cached = getattr(self, '_price_scale_cache', None) or {}
+        if clean in cached:
+            return cached[clean]
+        scale = 8
+        try:
+            details = self.get_precision(clean)
+            if isinstance(details, dict) and clean in details:
+                scale = int(float(details[clean].get('priceScale', 8)))
+            else:
+                products = self.get_symbol_details()
+                items = products.get('data', {}).get('products', []) if isinstance(products, dict) else []
+                for p in items:
+                    if str(p.get('symbol', '')).lstrip('s') == clean:
+                        scale = int(p.get('priceScale', 8))
+                        break
+        except Exception:
+            scale = 8
+        cached[clean] = scale
+        self._price_scale_cache = cached
+        return scale
+
     def scale_price(self, price, price_scale=8):
         """Scale price to Phemex format (priceEp) with proper rounding"""
         price_decimal = Decimal(str(price))
@@ -202,9 +233,7 @@ class PhemexSpotSdk(Base):
                 return 0, 0
 
             # Get price scale from symbol details
-            # symbol_info = self.get_symbol_details(symbol)
-            # price_scale = symbol_info.get('priceScale', 8) if symbol_info else 8
-            price_scale = 8
+            price_scale = self._price_scale(symbol)
             bid = self.unscale_price(bids[0][0], price_scale)
             ask = self.unscale_price(asks[0][0], price_scale)
 
@@ -272,7 +301,7 @@ class PhemexSpotSdk(Base):
             raw_bids = book.get('bids', [])[:limit]
             raw_asks = book.get('asks', [])[:limit]
 
-            price_scale = 8
+            price_scale = self._price_scale(symbol)
             bids = sorted([[self.unscale_price(e[0], price_scale), float(e[1])] for e in raw_bids], key=lambda x: x[0], reverse=True)
             asks = sorted([[self.unscale_price(e[0], price_scale), float(e[1])] for e in raw_asks], key=lambda x: x[0])
 
@@ -313,9 +342,9 @@ class PhemexSpotSdk(Base):
             if not bids or not asks:
                 return 0
 
-            # Phemex prices are scaled integers; unscale via the same
-            # price_scale the public spot API uses.
-            price_scale = 8
+            # Phemex prices are scaled integers; unscale via the symbol's
+            # real priceScale (heterogeneous across pairs).
+            price_scale = self._price_scale(symbol)
             bid = self.unscale_price(bids[0][0], price_scale)
             ask = self.unscale_price(asks[0][0], price_scale)
 
@@ -405,6 +434,9 @@ class PhemexSpotSdk(Base):
             if not isinstance(trades, list):
                 return []
 
+            price_scale = self._price_scale(symbol)
+            price_factor = 10 ** price_scale
+
             normalized = []
             for entry in trades:
                 try:
@@ -418,7 +450,7 @@ class PhemexSpotSdk(Base):
                         is_buyer_maker = str(side_str).lower() in ('sell', 's')
                         ts_ms = int(int(ts_ns) // 1_000_000)
                         normalized.append({
-                            'price': float(price_scaled) / 1e8,
+                            'price': float(price_scaled) / price_factor,
                             'quantity': float(size_scaled) / 1e8,
                             'timestamp': ts_ms,
                             'is_buyer_maker': is_buyer_maker,
@@ -615,53 +647,53 @@ f"{self._user_key('')}-{token}",
         usdt = 0
         assets = {}
 
-        # try:
-        balances = self.get_account_wallet()
+        try:
+            balances = self.get_account_wallet()
 
-        if not self.is_success(balances):
-            return total, usdt, assets
+            if not self.is_success(balances):
+                return total, usdt, assets
 
-        wallets = balances.get('data', [])
-        currencies = self.get_currencies()
+            wallets = balances.get('data', [])
+            currencies = self.get_currencies()
 
-        for wallet in wallets:
-            currency = wallet.get('currency')
-            if currency in skip_token:
-                continue
+            for wallet in wallets:
+                currency = wallet.get('currency')
+                if currency in skip_token:
+                    continue
 
-            balance_ev = wallet.get('balanceEv', 0)
-            locked_trading = wallet.get('lockedTradingBalanceEv', 0)
-            locked_withdraw = wallet.get('lockedWithdrawEv', 0)
+                balance_ev = wallet.get('balanceEv', 0)
+                locked_trading = wallet.get('lockedTradingBalanceEv', 0)
+                locked_withdraw = wallet.get('lockedWithdrawEv', 0)
 
-            # Get value scale
-            value_scale = 8
-            for curr in currencies['data']['currencies']:
-                if curr.get('currency') == currency:
-                    value_scale = curr.get('valueScale', 8)
-                    break
+                # Get value scale
+                value_scale = 8
+                for curr in currencies.get('data', {}).get('currencies', []):
+                    if curr.get('currency') == currency:
+                        value_scale = curr.get('valueScale', 8)
+                        break
 
-            amount = self.unscale_qty(balance_ev, value_scale)
-            available = self.unscale_qty(balance_ev - locked_trading - locked_withdraw, value_scale)
-            locked = self.unscale_qty(locked_trading + locked_withdraw, value_scale)
+                amount = self.unscale_qty(balance_ev, value_scale)
+                available = self.unscale_qty(balance_ev - locked_trading - locked_withdraw, value_scale)
+                locked = self.unscale_qty(locked_trading + locked_withdraw, value_scale)
 
-            if amount > 0:
-                assets[currency] = [amount, available, locked]
+                if amount > 0:
+                    assets[currency] = [amount, available, locked]
 
-                if currency == 'USDT':
-                    usdt = available
-                    total += amount
-                else:
-                    # Convert to USDT
-                    try:
-                        symbol = f"{currency}USDT"
-                        price = self.get_price(symbol, is_ask=False)
-                        if price > 0:
-                            total += amount * price
-                    except Exception:
-                        pass
+                    if currency == 'USDT':
+                        usdt = available
+                        total += amount
+                    else:
+                        # Convert to USDT
+                        try:
+                            symbol = f"{currency}USDT"
+                            price = self.get_price(symbol, is_ask=False)
+                            if price > 0:
+                                total += amount * price
+                        except Exception:
+                            pass
 
-        # except Exception as e:
-        #     self.log(f"Error in total_assets: {e}")
+        except Exception as e:
+            self.log(f"Error in total_assets: {e}")
 
         return total, usdt, assets
 
@@ -1168,9 +1200,7 @@ f"{self._user_key('')}-{token}",
                     continue
                 
                 # Get price scale
-                # symbol_info = self._get_symbol_info(symbol)
-                # price_scale = symbol_info.get('priceScale', 8) if symbol_info else 8
-                price_scale = 8 
+                price_scale = self._price_scale(symbol)
                 order_price = self.unscale_price(order.get('priceEp', 0), price_scale)
                 
                 if float(order_price) == float(ask_price):
@@ -1215,9 +1245,7 @@ f"{self._user_key('')}-{token}",
                     continue
                 
                 # Get price scale
-                # symbol_info = self._get_symbol_info(symbol)
-                # price_scale = symbol_info.get('priceScale', 8) if symbol_info else 8
-                price_scale=8
+                price_scale = self._price_scale(symbol)
                 order_price = self.unscale_price(order.get('priceEp', 0), price_scale)
                 
                 if float(order_price) == float(bid_price):
@@ -1252,9 +1280,7 @@ f"{self._user_key('')}-{token}",
         count_same_price = 0
 
         # Get price scale
-        # symbol_info = self._get_symbol_info(symbol)
-        # price_scale = symbol_info.get('priceScale', 8) if symbol_info else 8
-        price_scale = 8
+        price_scale = self._price_scale(symbol)
         for order in all_orders:
             order_symbol = order.get('symbol', '')
             if order_symbol not in [symbol, re_symbol]:

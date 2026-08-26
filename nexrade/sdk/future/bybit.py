@@ -113,6 +113,10 @@ class BybitFutureSdk(Base):
                 return self.skip_message
             if "No new positions during delisting" in str(error):
                 return self.skip_message
+            if "Qty invalid" in str(error):
+                return self.skip_message
+            if "The number of contracts exceeds minimum limit allowed" in str(error):
+                return self.skip_message
         # if 'Order does not meet minimum order value 5USDT':
         if self.debug == False:
             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
@@ -190,6 +194,30 @@ class BybitFutureSdk(Base):
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            params = {'category': 'linear', 'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                bid = float(response['result']['b'][0][0])
+                ask = float(response['result']['a'][0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+            return 0, 0
+        except Exception as e:
+            self.log_error(e)
+            return 0, 0
 
     def get_orderbook(self, symbol, limit=20, delay=-1):
         if delay > 0:
@@ -347,14 +375,14 @@ class BybitFutureSdk(Base):
 
     def get_pending_orders(self, symbol, delay=-1):
         if delay > 0:
-            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
+            cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol))
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
             params = {"category": "linear", "symbol": symbol}
             response = self.session_auth.get_open_orders(params)
             if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol, response, 30)
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 30)
                 return response
             raise Exception(response)
         except Exception as e:
@@ -464,6 +492,52 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate(self, symbol):
+        """Fetch current funding rate for a linear (USDT) perpetual.
+
+        Returns raw API response::
+
+            {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT",
+             "fundingRate": "0.0001", "fundingRateTimestamp": "...",
+             "nextFundingTime": "..."}]}}
+
+        or ``error_message`` on failure.
+        """
+        try:
+            params = {'category': 'linear', 'symbol': symbol}
+            response = self.session_unauth.get_funding_rate_history(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 43250.5}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            items = raw.get('result', {}).get('list', [])
+            if not items:
+                return self.error_message
+            item = items[0]
+            return {
+                'funding_rate': float(item.get('fundingRate', 0)),
+                'next_funding_time': int(item.get('nextFundingTime', 0)),
+                'mark_price': float(item.get('markPrice', 0)),
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_tickers(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "")
@@ -497,22 +571,28 @@ class BybitFutureSdk(Base):
         try:
             raw = self.get_tickers(delay)
             records = self.unwrap_tickers_response(raw)
-            normalized = [
-                self.normalize_ticker_record(
+            normalized = []
+            for r in records:
+                # price24hPcnt is a FRACTION (−0.0441 = −4.41%); the shared
+                # normalizer expects a percent, so pre-convert it. Feeding it
+                # as change_keys too corrupted the derived priceChange.
+                if isinstance(r, dict) and 'priceChangePercent' not in r \
+                        and 'price24hPcnt' in r:
+                    r = dict(r)
+                    r['priceChangePercent'] = float(r['price24hPcnt']) * 100
+                normalized.append(self.normalize_ticker_record(
                     r,
                     bid_keys=('bidPrice', 'bid1Price', 'bestBidPrice', 'bid'),
                     ask_keys=('askPrice', 'ask1Price', 'bestAskPrice', 'ask'),
-                    high_keys=('highPrice', 'high24h', 'high'),
-                    low_keys=('lowPrice', 'low24h', 'low'),
+                    high_keys=('highPrice', 'highPrice24h', 'high24h', 'high'),
+                    low_keys=('lowPrice', 'lowPrice24h', 'low24h', 'low'),
                     vol_keys=('volume', 'volume24h', 'v'),
                     quote_vol_keys=('quoteVolume', 'turnover24h', 'qv'),
-                    change_keys=('priceChange', 'price24hPcnt', 'change'),
-                    change_pct_keys=('priceChangePercent', 'price24hPcnt',
-                                     'changePct', 'change_percent'),
+                    change_keys=('priceChange', 'change'),
+                    change_pct_keys=('priceChangePercent', 'changePct',
+                                     'change_percent'),
                     ts_keys=('timestamp', 'ts', 't'),
-                )
-                for r in records
-            ]
+                ))
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []
@@ -710,6 +790,28 @@ class BybitFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Bybit order response to unified dict.
+
+        Input:  raw result from get_order / open_position_fill / close_position_limit
+                e.g. {result: {list: [{orderId, avgPrice, orderStatus, ...}]}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        try:
+            item = raw.get("result", {}).get("list", [{}])[0]
+        except (IndexError, TypeError, AttributeError):
+            return None
+        if not isinstance(item, dict) or "orderId" not in item:
+            return None
+        return {
+            "orderId": item.get("orderId"),
+            "avgPrice": item.get("avgPrice"),
+            "status": item.get("orderStatus"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "Buy" if is_long else "Sell"

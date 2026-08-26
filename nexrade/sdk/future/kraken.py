@@ -322,6 +322,31 @@ self._user_key(''), response, 30,
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            rates = raw.get('rates', [])
+            if not rates:
+                return self.error_message
+            item = rates[0]
+            return {
+                'funding_rate': float(item.get('fundingRate', 0)),
+                'next_funding_time': 0,
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(
@@ -431,13 +456,48 @@ self._user_key(''), response, 30,
                     return 0
                 bid = float(bids[0][0])
                 ask = float(asks[0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(
                     self.redis_cache.BEST_PRICE, self._cache_key(),
                     symbol, {"bid": bid, "ask": ask}, 30,
                 )
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(
+                self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
+            )
+            if self._is_cache_valid(cacheDict, delay):
+                v = cacheDict['value']
+                if not v.get('bid') or not v.get('ask'):
+                    return 0, 0
+                if float(v['bid']) >= float(v['ask']):
+                    return 0, 0
+                return float(v['bid']), float(v['ask'])
+        try:
+            params = {'symbol': self.reformat_symbol(symbol)}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                ob = response.get('orderBook', {})
+                bids = ob.get('bids') or []
+                asks = ob.get('asks') or []
+                if not bids or not asks:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(
+                    self.redis_cache.BEST_PRICE, self._cache_key(),
+                    symbol, {"bid": bid, "ask": ask}, 30,
+                )
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -501,9 +561,11 @@ self._user_key(''), response, 30,
         try:
             params = {}
             if orderId:
-                params['orderIds'] = [str(orderId)]
+                # Kraken Futures orderStatus expects comma-separated ids, not a
+                # JSON array — urlencode would emit a literal "['abc']".
+                params['orderIds'] = ','.join(str(orderId).split(','))
             elif clientOid:
-                params['cliOrdIds'] = [str(clientOid)]
+                params['cliOrdIds'] = ','.join(str(clientOid).split(','))
             else:
                 raise Exception("Null Id and Oid")
             response = self.session_auth.get_order_status(params)
@@ -997,6 +1059,27 @@ self._user_key(''), response, 9999,
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Kraken order response to unified dict.
+
+        Input:  nested dict {result, orders: [{order_id, limitPrice, status}]}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        orders = raw.get("orders")
+        if not isinstance(orders, list) or len(orders) == 0:
+            return None
+        item = orders[0]
+        if not isinstance(item, dict) or "order_id" not in item:
+            return None
+        return {
+            "orderId": item.get("order_id"),
+            "avgPrice": item.get("limitPrice") or item.get("price"),
+            "status": item.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

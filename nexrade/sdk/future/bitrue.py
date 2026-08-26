@@ -426,11 +426,41 @@ class BitrueFutureSdk(Base):
                     return 0
                 bid = float(bids[0][0])
                 ask = float(asks[0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
                                            {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                cached = cacheDict['value']
+                if cached.get('bid') in ('', None) or cached.get('ask') in ('', None):
+                    return 0, 0
+                if float(cached['bid']) >= float(cached['ask']):
+                    return 0, 0
+                return float(cached['bid']), float(cached['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            response = self.session_unauth.get_orderbook({'contractName': re_symbol, 'limit': 5})
+            if self.is_success(response):
+                bids = response.get('bids') or []
+                asks = response.get('asks') or []
+                if not bids or not asks:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
+                                           {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -443,6 +473,29 @@ class BitrueFutureSdk(Base):
             if self.is_success(response):
                 return response
             raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 43250.5}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            return {
+                'funding_rate': float(data.get('fundingRate', 0)),
+                'next_funding_time': int(data.get('nextFundingTime', 0)),
+                'mark_price': float(data.get('markPrice', 0)),
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -1275,6 +1328,36 @@ class BitrueFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Bitrue order response to unified dict.
+
+        Input:  nested dict {code, data: {orderId/order_id, avgPrice/price, status/state}}
+                or flat dict {orderId, avgPrice, status}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        # Try nested data wrapper first
+        data = raw.get("data")
+        if isinstance(data, dict):
+            oid = data.get("orderId") or data.get("order_id")
+            if oid is not None:
+                return {
+                    "orderId": oid,
+                    "avgPrice": data.get("avgPrice") or data.get("price"),
+                    "status": data.get("status") or data.get("state"),
+                }
+        # Fall back to flat dict
+        oid = raw.get("orderId") or raw.get("order_id")
+        if oid is None:
+            return None
+        return {
+            "orderId": oid,
+            "avgPrice": raw.get("avgPrice") or raw.get("price"),
+            "status": raw.get("status") or raw.get("state"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "BUY" if is_long else "SELL"

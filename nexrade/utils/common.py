@@ -107,8 +107,10 @@ def get_spread(bid,ask,per=1.3):
     return spread
 
 def string_leter_to_number(txt):
-    txt=re.sub("\d","",txt)
-    return str(sum([(int(ord(x)+97) if x.isalpha() else x) for x in list(txt)]))
+    # Strip non-alphanumeric chars first (digits dropped, symbols like
+    # '-'/'' in BTC-USDT previously stayed as str inside sum() → TypeError).
+    txt=re.sub(r"\d","",txt)
+    return str(sum([int(ord(x)+97) for x in list(txt) if x.isalpha()]))
 
 
 def format_decimal_price(decimal_places):
@@ -365,21 +367,24 @@ def get_token_name(symbol):
 def qty_from_tick_size(qty, qty_tick_size):
     """
     Fix quantity to be a multiple of qty_tick_size
-    
+
     Args:
         qty: The desired quantity
         qty_tick_size: The minimum quantity increment allowed
-    
+
     Returns:
         Fixed quantity as a multiple of qty_tick_size
     """
 
     if qty_tick_size ==0:
         return qty
-    # Round down to nearest multiple of tick size
-    fixed_qty = (float(qty) // qty_tick_size) * qty_tick_size
-    
-    return (fixed_qty)
+    # Round down to nearest multiple of tick size. Decimal avoids the
+    # float-floor artifact (0.3 // 0.1 == 2.9999... → shipped one tick
+    # small and returned dirty floats like 0.6000000000000001).
+    tick = Decimal(str(qty_tick_size))
+    fixed_qty = (Decimal(str(qty)) // tick) * tick
+    places = -tick.as_tuple().exponent if tick.as_tuple().exponent < 0 else 0
+    return float(fixed_qty.quantize(Decimal(1).scaleb(-places), rounding=ROUND_DOWN))
 
 
 def min_trade_quantity(minTradeAmount,currentQty,lastPrice):

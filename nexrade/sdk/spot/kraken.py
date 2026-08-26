@@ -119,10 +119,15 @@ class KrakenSpotSdk(Base):
             if "Invalid arguments" in str(error):
                 return self.skip_message
             if "Invalid nonce" in str(error):
-                return self.skip_message
+                # Nonce collision is transient — sleep briefly then return
+                # error_message so retry loops (open_buy/open_sell) re-fire
+                # with a fresh monotonic nonce instead of silently skipping.
+                sleep(0.25)
+                return self.error_message
         elif func == 'cancel_order' or func == 'cancel_orders':
             if "Invalid nonce" in str(error):
-                return self.skip_message
+                sleep(0.25)
+                return self.error_message
             if "Unknown order" in str(error):
                 return self.skip_message
         
@@ -134,8 +139,10 @@ class KrakenSpotSdk(Base):
 
         if symbol==None:
             return ''
-        symbol = symbol.replace('BTCUSD', 'XBTUSD')
-        symbol = symbol.replace('ETHUSD', 'XETHZUSD')
+        # Anchor to end-of-string: plain str.replace corrupted ETHUSDT into
+        # the invalid XETHZUSDT (substring match on ETHUSD).
+        symbol = re.sub(r'BTCUSD$', 'XBTUSD', symbol)
+        symbol = re.sub(r'ETHUSD$', 'XETHZUSD', symbol)
         return symbol
     
     # Kraken need two format
@@ -483,8 +490,11 @@ class KrakenSpotSdk(Base):
                     float(c[2]),
                     float(c[3]),
                     float(c[4]),
+                    # Unified kline: [ts, o, h, l, c, volume, quoteVolume, count].
+                    # Kraken OHLC: [time, o, h, l, c, vwap, volume, count] —
+                    # no native quote volume; approximate as vwap × volume.
                     float(c[6]) if len(c) > 6 else 0.0,
-                    float(c[5]) if len(c) > 5 else 0.0,
+                    float(c[5]) * float(c[6]) if len(c) > 6 else 0.0,
                     int(c[7]) if len(c) > 7 else 0,
                 ])
             normalized = sorted(normalized, key=lambda x: x[0])

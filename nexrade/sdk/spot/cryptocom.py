@@ -81,6 +81,10 @@ class CryptocomSpotSdk(Base):
         """
         if not symbol:
             return symbol
+        # Already in exchange-native form (BTC_USD) — re.sub would append a
+        # second separator and produce the invalid BTC__USD.
+        if '_' in symbol:
+            return symbol
         return re.sub("(USDT|USDC|BTC|ETH|USD|TRY)$", r"_\1", symbol)
 
     def get_bid_ask(self, symbol, delay=-1):
@@ -694,9 +698,12 @@ self._user_key(''),
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
-        Crypto.com uses a single-letter key scheme where ``c`` means change
-        percent (NOT last price). We pass explicit key lists so the shared
-        helper maps ``k`` → ``lastPrice`` and ``c`` → ``priceChangePercent``.
+        Crypto.com uses a single-letter key scheme where ``a`` means LAST
+        trade price, ``k`` means best ask, ``b`` means best bid, and ``c``
+        means change percent. The previous mapping had ``k`` as last and
+        ``a`` as ask — swapped — which broke the low <= last <= high
+        invariant. We pass explicit key lists so the shared helper maps
+        ``a`` → ``lastPrice`` and ``c`` → ``priceChangePercent``.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -710,9 +717,9 @@ self._user_key(''),
             for item in records:
                 rec = self.normalize_ticker_record(
                     item,
-                    last_keys=('lastPrice', 'k', 'last', 'price'),
+                    last_keys=('lastPrice', 'a', 'last', 'price'),
                     bid_keys=('bidPrice', 'b', 'bid', 'best_bid'),
-                    ask_keys=('askPrice', 'a', 'ask', 'best_ask'),
+                    ask_keys=('askPrice', 'k', 'ask', 'best_ask'),
                     open_keys=('openPrice', 'o', 'open'),
                     high_keys=('highPrice', 'h', 'high'),
                     low_keys=('lowPrice', 'l', 'low'),
@@ -1052,7 +1059,7 @@ self._user_key(''),
                 total+=balance
                 usdt = free
             else:
-                symbol=item['instrument_name']+'USD'
+                symbol=item['instrument_name'].replace('_', '')+'USD'
                 price=prices.get(symbol,0)
                 amount = price * balance
                 assets[item['instrument_name']] =  [amount,free,locked]

@@ -263,7 +263,7 @@ class GateDeliverySdk(Base):
                     return 0
                 bid=float(response['bids'][0]['p'])
                 ask=float(response['asks'][0]['p'])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE,self._cache_key(),symbol,{"bid": bid, "ask": ask},30)
                 if is_ask:
@@ -390,15 +390,15 @@ class GateDeliverySdk(Base):
                 symbol = r.get('contract')
                 if symbol:
                     r = {**r, 'symbol': self.clean_symbol(symbol)}
-                cp = r.get('change_percentage')
-                if cp is not None:
-                    r = {**r, 'priceChangePercent': float(cp) * 100}
+                # Gate already returns change_percentage as a percent value
+                # (e.g. "-1.44" = -1.44%); previously rescaled ×100, inflating
+                # the change 100x.
                 rec = self.normalize_ticker_record(
                     r,
                     symbol_keys=('symbol', 'contract'),
-                    vol_keys=('volume', 'volume_24h', 'v'),
+                    vol_keys=('volume', 'volume_24h_base', 'volume_24h', 'v'),
                     quote_vol_keys=('quoteVolume', 'volume_24h_quote', 'qv'),
-                    change_pct_keys=('priceChangePercent',),
+                    change_pct_keys=('change_percentage', 'priceChangePercent'),
                     ts_keys=('timestamp', 'ts', 't'),
                 )
                 if rec:
@@ -777,18 +777,20 @@ class GateDeliverySdk(Base):
         return orderStatus
 
     def modify_order(self,symbol,newPrice,newSize,orderId=None,clientOid=None,newClientOid=None):
-        # Gate.io doesn't support order modification - need to cancel and recreate
+        # Gate.io doesn't support order modification - cancel and recreate
         try:
-            if orderId:
-                cancel_result = self.session_auth.cancel_order(str(orderId))
-            else:
+            if not orderId:
                 raise Exception("Order ID required for Gate.io")
-
+            old_order = self.session_auth.get_order(str(orderId))
+            if not self.is_success(old_order):
+                return self.error_message
+            cancel_result = self.session_auth.cancel_order(str(orderId))
             if not self.is_success(cancel_result):
                 return self.error_message
-
-            # Return message that order was cancelled and needs to be recreated
-            return {'code': '200000', 'msg': 'Order cancelled. Place new order separately.'}
+            side = 'sell' if int(old_order.get('size', 0)) < 0 else 'buy'
+            reduce = bool(old_order.get('is_reduce_only', False))
+            tif = old_order.get('tif', 'gtc')
+            return self.place_order(symbol,newSize,newPrice,side,reduce,tif,'limit',clientOid=newClientOid)
         except Exception as e:
             return self.log_error(e)
 
@@ -840,8 +842,8 @@ class GateDeliverySdk(Base):
                 if tempPrice==0:
                     sleep(0.05)
                     continue
-                if float(tempPrice)!=float(orderStatus['price']):
-                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice),common.float_to_str(qty),placeOrder['orderId'],None,str(common.random_digits(5)))
+                if placeOrder.get('id') and float(tempPrice)!=float(orderStatus['price']):
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice),common.float_to_str(qty),placeOrder['id'],None,str(common.random_digits(5)))
                     if replaceOrder == self.skip_message:
                         return orderStatus
 
@@ -868,8 +870,8 @@ class GateDeliverySdk(Base):
                 if tempPrice==0:
                     sleep(0.4)
                     continue
-                if float(tempPrice)!=float(orderStatus['price']):
-                    replaceOrder = self.modify_order(symbol, tempPrice,qty,placeOrder['orderId'],None,str(common.random_digits(5)))
+                if placeOrder.get('id') and float(tempPrice)!=float(orderStatus['price']):
+                    replaceOrder = self.modify_order(symbol, tempPrice,qty,placeOrder['id'],None,str(common.random_digits(5)))
                     if replaceOrder == self.skip_message:
                         return orderStatus
         return orderStatus
@@ -903,10 +905,10 @@ class GateDeliverySdk(Base):
                 if cacheDict['timestamp']+timedelta(seconds=delay)>=datetime.now():
                     return (cacheDict['value'])
         try:
-            response = self.session_auth.get_position_close(
-                contract=symbol,
-                limit=limit
-            )
+            params = {'limit': limit}
+            if symbol:
+                params['contract'] = symbol
+            response = self.session_auth.get_position_close(params)
             if self.is_success(response):
                 cache_key = self._user_key(symbol) if symbol else self._user_key("all")
                 self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION,self._cache_key(),cache_key,response,9999)

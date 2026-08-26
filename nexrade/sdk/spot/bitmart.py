@@ -29,8 +29,8 @@ _TIMEFRAME_MAP = {
 def normalize_bitmart_array(item: Any) -> dict:
     """Bitmart returns each ticker as a positional 13-element array.
 
-    Layout (from ``/spot/v1/symbols/ticker``):
-      [SYMBOL, LAST, QUOTE_VOL_24H, BASE_VOL_24H, OPEN_24H, HIGH_24H,
+    Layout (from ``/spot/v1/symbols/ticker``, live-verified):
+      [SYMBOL, LAST, BASE_VOL_24H, QUOTE_VOL_24H, OPEN_24H, HIGH_24H,
        LOW_24H, CHANGE_24H, BID_PRICE, BID_SIZE, ASK_PRICE, ASK_SIZE, TS]
 
     We rebuild a dict and let :func:`normalize_ticker_record` do the final
@@ -41,8 +41,8 @@ def normalize_bitmart_array(item: Any) -> dict:
     return {
         'symbol':             item[0],
         'lastPrice':          item[1],
-        'quoteVolume':        item[2] if len(item) > 2 else 0,
-        'volume':             item[3] if len(item) > 3 else 0,
+        'volume':             item[2] if len(item) > 2 else 0,
+        'quoteVolume':        item[3] if len(item) > 3 else 0,
         'openPrice':          item[4] if len(item) > 4 else 0,
         'highPrice':          item[5] if len(item) > 5 else 0,
         'lowPrice':           item[6] if len(item) > 6 else 0,

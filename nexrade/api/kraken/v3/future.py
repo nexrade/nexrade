@@ -21,6 +21,11 @@ class KrakenFutureApi:
     HISTORY_PATH = "/api/history/v3"
     CHARTS_PATH = "/api/charts/v1"
 
+    # Class-level nonce state shared across all instances with the same API key.
+    _shared_nonce_locks = {}
+    _shared_last_nonces = {}
+    _registry_lock = threading.Lock()
+
     def __init__(self, api_key, secret, passphrase=None, timeout=20,
                  scraping=requests, proxies=None, save_header=False, testnet=False):
         self.api_key = api_key or ""
@@ -37,17 +42,26 @@ class KrakenFutureApi:
             self._secret_decoded = base64.b64decode(self.secret) if self.secret else b""
         except Exception:
             self._secret_decoded = b""
-        self._nonce_lock = threading.Lock()
-        self._last_nonce = 0
+        # Resolve shared nonce state for this api_key
+        key = self.api_key
+        with KrakenFutureApi._registry_lock:
+            if key not in KrakenFutureApi._shared_nonce_locks:
+                KrakenFutureApi._shared_nonce_locks[key] = threading.Lock()
+                KrakenFutureApi._shared_last_nonces[key] = 0
+        self._shared_lock = KrakenFutureApi._shared_nonce_locks[key]
+        self._shared_nonce_key = key
 
     def _nonce(self) -> str:
         # Kraken requires a strictly monotonic nonce; time_ns() avoids the ms
         # collisions that happen when two signed requests fire in the same ms.
-        with self._nonce_lock:
+        # Uses class-level shared state so multiple instances with the same
+        # api_key never produce duplicate/out-of-order nonces.
+        with self._shared_lock:
             n = time.time_ns() // 1_000
-            if n <= self._last_nonce:
-                n = self._last_nonce + 1
-            self._last_nonce = n
+            last = KrakenFutureApi._shared_last_nonces[self._shared_nonce_key]
+            if n <= last:
+                n = last + 1
+            KrakenFutureApi._shared_last_nonces[self._shared_nonce_key] = n
             return str(n)
 
     def _sign(self, post_data: str, nonce: str, endpoint_path: str) -> str:

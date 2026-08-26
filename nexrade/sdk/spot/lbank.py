@@ -300,7 +300,7 @@ class LBankSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.USER_TRADES,
                 self._cache_key(),
-                symbol
+                self._user_key(symbol)
             )
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
@@ -329,7 +329,7 @@ class LBankSpotSdk(Base):
             self.redis_cache.save_data(
                 self.redis_cache.USER_TRADES,
                 self._cache_key(),
-                symbol,
+                self._user_key(symbol),
                 trades,
                 30
             )
@@ -593,7 +593,7 @@ class LBankSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.WALLET,
                 self._cache_key(),
-                'all'
+                self._user_key('all')
             )
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
@@ -607,7 +607,7 @@ class LBankSpotSdk(Base):
             self.redis_cache.save_data(
                 self.redis_cache.WALLET,
                 self._cache_key(),
-                'all',
+                self._user_key('all'),
                 response,
                 30
             )
@@ -623,7 +623,7 @@ class LBankSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.BALANCE,
                 self._cache_key(),
-                currency
+                self._user_key(currency)
             )
             if self._is_cache_valid(cache_dict, delay):
                 total, available = cache_dict['value']['total'], cache_dict['value']['available']
@@ -642,7 +642,7 @@ class LBankSpotSdk(Base):
                     self.redis_cache.save_data(
                         self.redis_cache.BALANCE,
                         self._cache_key(),
-                        currency,
+                        self._user_key(currency),
                         {"total": total, "available": free},
                         30
                     )
@@ -697,7 +697,7 @@ class LBankSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.ORDER_DETAIL,
                 self._cache_key(),
-                cache_key
+                self._user_key(cache_key)
             )
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
@@ -721,7 +721,7 @@ class LBankSpotSdk(Base):
                 self.redis_cache.save_data(
                     self.redis_cache.ORDER_DETAIL,
                     self._cache_key(),
-                    cache_key,
+                    self._user_key(cache_key),
                     response,
                     30
                 )
@@ -737,7 +737,7 @@ class LBankSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.OPEN_ORDER,
                 self._cache_key(),
-                symbol
+                self._user_key(symbol)
             )
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
@@ -756,7 +756,7 @@ class LBankSpotSdk(Base):
             self.redis_cache.save_data(
                 self.redis_cache.OPEN_ORDER,
                 self._cache_key(),
-                symbol,
+                self._user_key(symbol),
                 response,
                 30
             )
@@ -772,7 +772,7 @@ class LBankSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.ALL_ORDER,
                 self._cache_key(),
-                symbol
+                self._user_key(symbol)
             )
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
@@ -792,7 +792,7 @@ class LBankSpotSdk(Base):
             self.redis_cache.save_data(
                 self.redis_cache.ALL_ORDER,
                 self._cache_key(),
-                symbol,
+                self._user_key(symbol),
                 response,
                 30
             )

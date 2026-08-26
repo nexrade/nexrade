@@ -4,6 +4,36 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] — 2026-08-27
+
+### Fixed
+
+- **MEXC futures** — full API/SDK rebuild (host, order wire params, batch cancel, modify).
+- **Hyperliquid EIP-712 auth** — proper L1-action signing with vendored msgpack; live-verified.
+- **Cache-key credential leak** — raw `api_key` removed from Redis keys across 12 SDKs (32 sites); now uses sha256 `_user_key()` fingerprints.
+- **Gate.io futures/delivery** — order id field, delivery modify_order, historical position kwargs fixes.
+- **Bitunix spot** — authenticated calls reshaped to single-params dict contract.
+- **Balance tuples** — WEEX / Backpack / Bitfinex `get_balance` returns `(total, available)`.
+- **Cancel flows** — kucoin/mexc-spot/probit per-order loops; TOOBIT batched; bitget productType + clientOid routing.
+- **Bid/ask guard** — `bid >= ask` rejection across 14 futures + gate delivery (was `>`).
+- **Kraken** — spot reformat_symbol anchored; OHLC quote volume derived; futures orderIds comma-joined; nonce fix (class-level counter + retry on Invalid nonce).
+- **Phemex spot** — per-symbol `_price_scale()` resolver replaces hardcoded scale=8.
+- **Upbit spot** — market orders send volume XOR price; ticker change fraction → percent.
+- **Bitmart spot** — array-ticker base/quote volume un-swapped.
+- **CoinEx futures** — kline volume/value slots corrected.
+- **Bybit** — spot klines use `start`/`end` ms; futures ticker pct + high/low mapping.
+- **HTX** — spot klines pass `from`/`to` seconds; futures quote volume from `trade_turnover`.
+- **Coinbase spot** — `get_klines` sends Unix-second integers; symbol reformat dash guard.
+- **Gate** — base volume from `volume_24h_base`; delivery change_percentage no longer ×100; spot ticker keys aligned.
+- **Poloniex futures** — priceChange absolute delta; percent from fraction.
+- **MEXC futures** — ticker real field names; base volume = quote/last; riseFallRate fraction → percent.
+- **Crypto.com spot** — ticker last/ask key mapping corrected; reformat_symbol underscore guard.
+- **Order-sizing math** (`common.py`) — `qty_from_tick_size` Decimal-based; `string_leter_to_number` strips non-alpha; `insert_price_non_precision` dead branch fixed.
+
+### Added
+
+- **Futures `order_normalize(raw)`** — static method on all 22 futures SDKs converting exchange-specific order responses to unified `{orderId, avgPrice, status}` dict.
+
 ## [0.2.6] — 2026-08-25
 
 ### Added

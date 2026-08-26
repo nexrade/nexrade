@@ -530,7 +530,7 @@ self._user_key(''),
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.BALANCE,
                 self._cache_key(),
-                token
+                self._user_key(token)
             )
             if self._is_cache_valid(cache_dict, delay):
                 return float(cache_dict['value']['balance']), float(cache_dict['value']['available'])
@@ -547,7 +547,7 @@ self._user_key(''),
                     self.redis_cache.save_data(
                         self.redis_cache.BALANCE,
                         self._cache_key(),
-                        token,
+                        self._user_key(token),
                         result,
                         9999
                     )

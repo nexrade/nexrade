@@ -302,19 +302,19 @@ class BitunixSpotSdk(Base):
         
         try:
             # Bitunix doesn't have a direct my trades endpoint, use order history
-            response = self.session_auth.get_order_history(
-                symbol=symbol,
-                start_time=datetime.fromtimestamp(start_time/1000).isoformat(),
-                end_time=datetime.fromtimestamp(end_time/1000).isoformat(),
-                page_size=limit
-            )
-            
+            response = self.session_auth.get_order_history({
+                'symbol': symbol,
+                'startTime': datetime.fromtimestamp(start_time/1000).isoformat(),
+                'endTime': datetime.fromtimestamp(end_time/1000).isoformat(),
+                'pageSize': limit
+            })
+
             if not self.is_success(response):
                 raise Exception(response)
-            
+
             data = response.get('data', {})
             orders = data.get('data', [])
-            
+
             # Transform to trades format
             trades = []
             for order in orders:
@@ -356,11 +356,11 @@ class BitunixSpotSdk(Base):
             }
             interval = interval_map.get(timeframe, '1')
             
-            response = self.session_unauth.get_kline_history(
-                symbol=symbol,
-                interval=interval,
-                limit=limit
-            )
+            response = self.session_unauth.get_kline_history({
+                'symbol': symbol,
+                'interval': interval,
+                'limit': limit
+            })
             
             if not self.is_success(response):
                 raise Exception(response)
@@ -433,13 +433,13 @@ class BitunixSpotSdk(Base):
                 return self.error_message
             start_ms = self._to_ms(start_time)
             end_ms = self._to_ms(end_time)
-            response = self.session_unauth.get_kline_history(
-                symbol=symbol,
-                interval=interval_map[timeframe],
-                startTime=start_ms,
-                endTime=end_ms,
-                limit=limit,
-            )
+            response = self.session_unauth.get_kline_history({
+                'symbol': symbol,
+                'interval': interval_map[timeframe],
+                'startTime': start_ms,
+                'endTime': end_ms,
+                'limit': limit,
+            })
             if not self.is_success(response):
                 return self.error_message
             data = response.get('data', [])
@@ -522,7 +522,7 @@ class BitunixSpotSdk(Base):
             for symbol_info in symbols_response[:50]:  # Limit to avoid rate limits
                 symbol = f"{symbol_info['base']}_{symbol_info['quote']}"
                 try:
-                    price_response = self.session_unauth.get_last_price(symbol)
+                    price_response = self.session_unauth.get_last_price({'symbol': symbol})
                     if self.is_success(price_response):
                         tickers.append({
                             'symbol': symbol,
@@ -633,7 +633,7 @@ class BitunixSpotSdk(Base):
                 return cache_dict['value']
         
         try:
-            response = self.session_auth.get_account()
+            response = self.session_auth.get_account({})
             
             if not self.is_success(response):
                 raise Exception(response)
@@ -711,13 +711,13 @@ self._user_key(''),
             type_map = {'LIMIT': 1, 'MARKET': 2}
             bitunix_type = type_map.get(order_type.upper(), 1)
             
-            response = self.session_auth.place_order(
-                symbol=symbol,
-                side=bitunix_side,
-                order_type=bitunix_type,
-                volume=common.float_to_str(size),
-                price=common.float_to_str(price)
-            )
+            response = self.session_auth.place_order({
+                'symbol': symbol,
+                'side': bitunix_side,
+                'type': bitunix_type,
+                'volume': common.float_to_str(size),
+                'price': common.float_to_str(price)
+            })
             
             if self.is_success(response):
                 return response.get('data', response)
@@ -745,7 +745,7 @@ self._user_key(''),
                     'price': str(order.get('price', 0))
                 })
             
-            response = self.session_auth.place_batch_orders(bitunix_orders)
+            response = self.session_auth.place_batch_orders({'orderList': bitunix_orders})
             
             if not self.is_success(response):
                 raise Exception(response)
@@ -763,13 +763,13 @@ self._user_key(''),
                 raise Exception("orderId is required for Bitunix")
             
             order_id_list = [{'orderId': order_id, 'symbol': symbol}]
-            response = self.session_auth.cancel_order(order_id_list)
-            
+            response = self.session_auth.cancel_order({'orderIdList': order_id_list})
+
             if self.is_success(response):
                 return response
-            
+
             raise Exception(response)
-            
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.handle_error(current_function, e, symbol)
@@ -788,7 +788,7 @@ self._user_key(''),
             if not order_id_list:
                 return []
             
-            response = self.session_auth.cancel_order(order_id_list)
+            response = self.session_auth.cancel_order({'orderIdList': order_id_list})
             
             if self.is_success(response):
                 return response
@@ -818,7 +818,7 @@ self._user_key(''),
             if not order_id:
                 raise Exception("orderId is required for Bitunix")
             
-            response = self.session_auth.get_order_detail(order_id)
+            response = self.session_auth.get_order_detail({'orderId': order_id})
             
             if not self.is_success(response):
                 raise Exception(response)
@@ -855,7 +855,7 @@ self._user_key(''),
             if not symbol:
                 raise Exception("symbol is required for Bitunix")
             
-            response = self.session_auth.get_open_orders(symbol)
+            response = self.session_auth.get_open_orders({'symbol': symbol})
             
             if not self.is_success(response):
                 raise Exception(response)
@@ -1129,7 +1129,7 @@ self._user_key(''),
                 return cache_dict['value']
         
         try:
-            response = self.session_unauth.get_coins()
+            response = self.session_unauth.get_coins({})
             
             if not self.is_success(response):
                 raise Exception(response)

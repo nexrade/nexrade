@@ -241,10 +241,40 @@ class BitmartFutureSdk(Base):
                     return 0
                 bid = float(bids[0][0])
                 ask = float(asks[0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                v = cacheDict['value']
+                if not v.get('bid') or not v.get('ask'):
+                    return 0, 0
+                if float(v['bid']) >= float(v['ask']):
+                    return 0, 0
+                return float(v['bid']), float(v['ask'])
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                data = response.get('data') or {}
+                asks = data.get('asks') or []
+                bids = data.get('bids') or []
+                if not asks or not bids:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -256,6 +286,31 @@ class BitmartFutureSdk(Base):
             if self.is_success(response):
                 return response
             raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            items = raw.get('data', [])
+            if not items:
+                return self.error_message
+            item = items[0] if isinstance(items, list) else items
+            return {
+                'funding_rate': float(item.get('fundingRate', 0)),
+                'next_funding_time': 0,
+                'mark_price': 0.0,
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -822,6 +877,35 @@ class BitmartFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize BitMart order response to unified dict.
+
+        Input:  nested dict {code, data: {order_id, price, state, deal_size, size}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        Note:   BitMart uses numeric state (4=terminal); status mapped to string.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "order_id" not in data:
+            return None
+        # Map numeric state to string
+        state = data.get("state")
+        if state == 4:
+            status = "filled" if data.get("deal_size") and data.get("size") and float(data["deal_size"]) >= float(data["size"]) else "canceled"
+        elif state == 2:
+            status = "open"
+        elif state == 1:
+            status = "submitted"
+        else:
+            status = str(state)
+        return {
+            "orderId": data.get("order_id"),
+            "avgPrice": data.get("deal_price") or data.get("price"),
+            "status": status,
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

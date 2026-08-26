@@ -260,6 +260,28 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            return {
+                'funding_rate': float(data.get('value', 0)),
+                'next_funding_time': int(data.get('timePoint', 0)),
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
@@ -353,7 +375,7 @@ self._user_key(''),
                     return 0
                 bid = float(data['bestBidPrice'])
                 ask = float(data['bestAskPrice'])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(
                     self.redis_cache.BEST_PRICE,
@@ -366,6 +388,40 @@ self._user_key(''),
                     return ask
                 else:
                     return bid
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from ticker. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            response = self.session_unauth.get_ticker({'symbol': re_symbol})
+            if self.is_success(response):
+                if 'data' not in response:
+                    return 0, 0
+                data = response['data']
+                if not data.get('bestAskPrice') or not data.get('bestBidPrice'):
+                    return 0, 0
+                bid = float(data['bestBidPrice'])
+                ask = float(data['bestAskPrice'])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(
+                    self.redis_cache.BEST_PRICE,
+                    self._cache_key(),
+                    symbol,
+                    {"bid": bid, "ask": ask},
+                    30
+                )
+                return bid, ask
         except Exception as e:
             return self.log_error(e)
 
@@ -825,6 +881,28 @@ self._user_key(''),
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize KuCoin order response to unified dict.
+
+        Input:  nested dict {code, data: {orderId/id, price, status}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        Note:   KuCoin uses 'done' for filled status.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict):
+            return None
+        oid = data.get("orderId") or data.get("id")
+        if oid is None:
+            return None
+        return {
+            "orderId": oid,
+            "avgPrice": data.get("avgDealPrice") or data.get("price"),
+            "status": data.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

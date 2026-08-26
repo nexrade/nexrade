@@ -503,18 +503,22 @@ class CoinbaseSpotSdk(Base):
     def get_klines(self, symbol: str, timeframe: str, start_time: int, end_time: int, limit: int = 300) -> Dict:
         """Get historical candlestick data"""
         try:
-            re_symbol = self.reformat_symbol(symbol)
+            # Coinbase symbols are already dash-separated (BTC-USD) — don't
+            # re-reformat or the dash doubles (BTC--USD → 404).
+            re_symbol = self.reformat_symbol(symbol) if '-' not in symbol else symbol
             params = {
                 'granularity': timeframe,
-                'start': datetime.fromtimestamp(start_time).isoformat(),
-                'end': datetime.fromtimestamp(end_time).isoformat()
+                # Coinbase expects Unix timestamps (seconds), not ISO-8601
+                # strings. Callers pass ms — convert then // 1000.
+                'start': self._to_ms(start_time) // 1000,
+                'end': self._to_ms(end_time) // 1000
             }
             response = self.session_unauth.get_candles(re_symbol, params)
-            
+
             if not self.is_success(response):
                 raise Exception(response)
             return response
-            
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)

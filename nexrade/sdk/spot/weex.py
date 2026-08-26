@@ -596,7 +596,7 @@ class WeexSpotSdk(Base):
             return self.log_error(e) or {}
 
     def get_balance(self, token=None):
-        """Single-token balance as (free, frozen).
+        """Single-token balance as (total, available).
 
         ``token`` is normalised to upper-case to match the asset keys
         in ``get_account_wallet``.
@@ -609,7 +609,9 @@ class WeexSpotSdk(Base):
         if token is None:
             return 0, 0
         entry = wallet.get(token.upper()) or {}
-        return entry.get('free', 0), entry.get('frozen', 0)
+        free = float(entry.get('free', 0))
+        frozen = float(entry.get('frozen', 0))
+        return free + frozen, free
 
     def total_assets(self, skip_token=None):
         """Return ``(total_usd, usdt_free, assets_dict)``.

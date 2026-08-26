@@ -216,6 +216,37 @@ class HyperliquidFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                # Hyperliquid levels format: [[bids], [asks]]
+                levels = response.get('levels', [[], []])
+                bids = levels[0] if len(levels) > 0 else []
+                asks = levels[1] if len(levels) > 1 else []
+
+                bid = float(bids[0]['px']) if bids else 0
+                ask = float(asks[0]['px']) if asks else 0
+
+                if bid == 0 or ask == 0 or bid >= ask:
+                    return 0, 0
+
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
+                                         {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
     def get_orderbook(self, symbol, limit=20, delay=-1):
         """Get full orderbook for a symbol"""
         if delay > 0:
@@ -859,6 +890,24 @@ class HyperliquidFutureSdk(Base):
                 elif status in ['canceled', 'rejected']:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Hyperliquid order response to unified dict.
+
+        Input:  flat dict {oid, limitPx, status, ...}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        oid = raw.get("oid")
+        if oid is None:
+            return None
+        return {
+            "orderId": oid,
+            "avgPrice": raw.get("limitPx"),
+            "status": raw.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         """Open position with aggressive fill"""

@@ -365,6 +365,31 @@ class WeexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            return {
+                'funding_rate': float(data.get('fundingRate', 0)),
+                'next_funding_time': int(data.get('nextFundingTime', 0)),
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_price(self, symbol, is_ask=True, delay=-1):
         if delay > 0:
             cache_dict = self.redis_cache.get_data(
@@ -391,6 +416,37 @@ class WeexFutureSdk(Base):
                     self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
                     {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cache_dict = self.redis_cache.get_data(
+                self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cache_dict, delay):
+                v = cache_dict["value"]
+                if v.get("bid") == "" or v.get("ask") == "" or float(v["bid"]) >= float(v["ask"]):
+                    return 0, 0
+                return float(v["bid"]), float(v["ask"])
+        try:
+            # WEEX v2 accepts only limit=15 — clamp to 15 to avoid -1142.
+            params = {"symbol": self.reformat_symbol(symbol), "limit": 15}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                bids = response.get("bids") or []
+                asks = response.get("asks") or []
+                if not bids or not asks:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(
+                    self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
+                    {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -929,6 +985,27 @@ class WeexFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize WEEX order response to unified dict.
+
+        Input:  nested dict {code, data: {order_id/orderId, price/avg_price, status/state}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict):
+            return None
+        oid = data.get("order_id") or data.get("orderId")
+        if oid is None:
+            return None
+        return {
+            "orderId": oid,
+            "avgPrice": data.get("avg_price") or data.get("price"),
+            "status": data.get("status") or data.get("state"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

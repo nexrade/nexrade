@@ -557,24 +557,23 @@ class BitfinexSpotSdk(Base):
             if not self.is_success(response):
                 raise Exception(response)
             
-            free, locked = 0.0, 0.0
+            total_balance, available = 0.0, 0.0
             search_token = token.upper()
             if search_token == 'USDT':
-                search_token = 'UST' 
+                search_token = 'UST'
             elif search_token == 'USD':
                 search_token = 'USD'
 
             if isinstance(response, list):
                 for item in response:
+                    # wallet row: [type, currency, BALANCE, unsettled, AVAILABLE_BALANCE]
                     if len(item) > 4 and item[0] == 'exchange' and item[1].upper() == search_token:
                         total_balance = float(item[2])
-                        free_bal = float(item[4]) if item[4] is not None else float(item[2])
-                        free = free_bal
-                        locked = total_balance - free
+                        available = float(item[4]) if item[4] is not None else total_balance
                         break
 
-            self.redis_cache.save_data(self.redis_cache.BALANCE, self._cache_key(), self._user_key(token), (free, locked), 9999)
-            return free, locked
+            self.redis_cache.save_data(self.redis_cache.BALANCE, self._cache_key(), self._user_key(token), (total_balance, available), 9999)
+            return total_balance, available
         except Exception as e:
             return self.log_error(e)
 

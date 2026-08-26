@@ -97,7 +97,7 @@ class BybitFutureApi:
         return self.public_request("GET", "/v5/market/tickers", params)
 
     def get_funding_rate_history(self, params):
-        return self.public_request("GET", "/v5/market/funding-rate", params)
+        return self.public_request("GET", "/v5/market/funding/history", params)
 
     def get_trades(self, params):
         """Recent public trades (a.k.a. recent-trade).

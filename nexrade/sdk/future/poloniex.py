@@ -202,10 +202,38 @@ class PoloniexFutureSdk(Base):
                     return 0
                 bid = float(bids[0][0])
                 ask = float(asks[0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': 5}
+            response = self.session_unauth.get_order_book(params)
+            if self.is_success(response):
+                data = response.get('data', {})
+                bids = data.get('bids', [])
+                asks = data.get('asks', [])
+                if not bids or not asks:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -357,19 +385,23 @@ class PoloniexFutureSdk(Base):
                 if not isinstance(r, dict):
                     continue
                 symbol = r.get('s', '')
+                open_p = float(r.get('o', 0) or 0)
+                dc = float(r.get('dC', 0) or 0)  # fractional change (0.01 = +1%)
                 rec = {
                     # BTC_USDT_PERP -> BTCUSDT (strip _PERP, then separators)
                     'symbol': self.clean_symbol(re.sub(r'_PERP$', '', symbol)),
                     'lastPrice': float(r.get('c', 0) or 0),
                     'bidPrice': float(r.get('bPx', 0) or 0),
                     'askPrice': float(r.get('aPx', 0) or 0),
-                    'openPrice': float(r.get('o', 0) or 0),
+                    'openPrice': open_p,
                     'highPrice': float(r.get('h', 0) or 0),
                     'lowPrice': float(r.get('l', 0) or 0),
                     'volume': float(r.get('qty', 0) or 0),
                     'quoteVolume': float(r.get('amt', 0) or 0),
-                    'priceChange': float(r.get('dC', 0) or 0),
-                    'priceChangePercent': float(r.get('dC', 0) or 0) * 100,
+                    # dC is a fraction, not a price delta — derive the absolute
+                    # change from open. priceChangePercent is dC rescaled to %.
+                    'priceChange': open_p * dc,
+                    'priceChangePercent': dc * 100,
                     'timestamp': int(r.get('cT', r.get('sT', 0)) or 0),
                     'count': int(r.get('tC', 0) or 0),
                 }
@@ -713,6 +745,24 @@ class PoloniexFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Poloniex order response to unified dict.
+
+        Input:  nested dict {code, data: {ordId, px, state}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "ordId" not in data:
+            return None
+        return {
+            "orderId": data.get("ordId"),
+            "avgPrice": data.get("px"),
+            "status": data.get("state"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

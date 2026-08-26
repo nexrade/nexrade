@@ -261,6 +261,30 @@ class PhemexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            return {
+                'funding_rate': float(data.get('fundingRate', 0)),
+                'next_funding_time': 0,
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
@@ -364,13 +388,45 @@ class PhemexFutureSdk(Base):
                         return 0
                     bid = float(book['bids'][0][0])
                     ask = float(book['asks'][0][0])
-                    if bid > ask:
+                    if bid >= ask:
                         return 0
                     self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                     if is_ask:
                         return ask
                     else:
                         return bid
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            params = {'symbol': symbol}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                book = None
+                if 'result' in response:
+                    if 'orderbook_p' in response['result']:
+                        book = response['result']['orderbook_p']
+                    elif 'book' in response['result']:
+                        book = response['result']['book']
+                if book:
+                    if not book.get('asks') or not book.get('bids'):
+                        return 0, 0
+                    bid = float(book['bids'][0][0])
+                    ask = float(book['asks'][0][0])
+                    if bid >= ask:
+                        return 0, 0
+                    self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                    return bid, ask
         except Exception as e:
             return self.log_error(e)
 
@@ -824,6 +880,25 @@ class PhemexFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Phemex order response to unified dict.
+
+        Input:  nested dict {code, data: {orderID, priceRp, ordStatus}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        Note:   Phemex uses PascalCase status ('Filled') and scaled price (priceRp).
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "orderID" not in data:
+            return None
+        return {
+            "orderId": data.get("orderID"),
+            "avgPrice": data.get("priceRp"),
+            "status": data.get("ordStatus"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

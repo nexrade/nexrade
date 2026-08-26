@@ -208,7 +208,7 @@ class CoinexSpotSdk(Base):
                 raise Exception(response)
             #  get_price {'asks': [], 'bids': [], 'lastUpdateId': 0, 'timestamp': 1753959136920} {} ('HOLDUSDT',) 1
             if not response['data']['depth']['asks'] or not response['data']['depth']['bids']:
-                return Exception(response)
+                raise Exception(response)
             bid = float(response['data']['depth']['bids'][0][0])
             ask = float(response['data']['depth']['asks'][0][0])
             if bid >= ask:

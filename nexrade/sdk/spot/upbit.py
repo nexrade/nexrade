@@ -318,7 +318,7 @@ class UpbitSpotSdk(Base):
             cache_dict = self.redis_cache.get_data(
                 self.redis_cache.MY_TRADES,
                 self._cache_key(),
-                symbol
+                self._user_key(symbol)
             )
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
@@ -338,7 +338,7 @@ class UpbitSpotSdk(Base):
             self.redis_cache.save_data(
                 self.redis_cache.MY_TRADES,
                 self._cache_key(),
-                symbol,
+                self._user_key(symbol),
                 response,
                 30
             )
@@ -650,6 +650,14 @@ class UpbitSpotSdk(Base):
             records = self.unwrap_tickers_response(raw)
             normalized = []
             for item in records:
+                # Upbit's *_change_rate fields are FRACTIONS (0.0441 = 4.41%),
+                # not percents — passing them as priceChangePercent corrupts
+                # the value 100x. Convert to percent before normalizing.
+                if isinstance(item, dict) and 'priceChangePercent' not in item:
+                    rate = item.get('signed_change_rate', item.get('change_rate'))
+                    if rate is not None:
+                        item = dict(item)
+                        item['priceChangePercent'] = float(rate) * 100
                 rec = self.normalize_ticker_record(
                     item,
                     symbol_keys=('market', 'symbol'),
@@ -659,7 +667,7 @@ class UpbitSpotSdk(Base):
                     low_keys=('low_price', 'lowPrice'),
                     vol_keys=('acc_trade_volume_24h', 'volume'),
                     quote_vol_keys=('acc_trade_price_24h', 'quoteVolume'),
-                    change_pct_keys=('change_rate', 'signed_change_rate', 'priceChangePercent'),
+                    change_pct_keys=('priceChangePercent',),
                     change_keys=('change_price', 'signed_change_price', 'priceChange'),
                     ts_keys=('timestamp', 'time'),
                 )
@@ -759,10 +767,18 @@ self._user_key(''),
             params = {
                 "market": re_symbol,
                 "side": side.lower(),
-                "volume": common.float_to_str(size),
-                "price": common.float_to_str(price),
                 "ord_type": order_type,
             }
+            if order_type == 'market':
+                # Upbit market orders take volume XOR price: volume for bid
+                # (buy), price for ask (sell). Sending both is rejected.
+                if side.lower() == 'bid':
+                    params["volume"] = common.float_to_str(size)
+                else:
+                    params["price"] = common.float_to_str(price)
+            else:
+                params["volume"] = common.float_to_str(size)
+                params["price"] = common.float_to_str(price)
             if client_oid:
                 params["identifier"] = client_oid
 

@@ -195,6 +195,36 @@ class BingXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'symbol': re_symbol, 'limit': 5}
+            response = self.session_unauth.get_depth(params)
+            if self.is_success(response):
+                data = response.get('data', {}) or {}
+                bids = data.get('bids') or []
+                asks = data.get('asks') or []
+                if not bids or not asks:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
     def get_orderbook(self, symbol, limit=150, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol)
@@ -830,6 +860,24 @@ class BingXFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize BingX order response to unified dict.
+
+        Input:  nested dict {code, data: {orderId, avgPrice, status, ...}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "orderId" not in data:
+            return None
+        return {
+            "orderId": data.get("orderId"),
+            "avgPrice": data.get("avgPrice") or data.get("price"),
+            "status": data.get("status") or data.get("state"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "BUY" if is_long else "SELL"

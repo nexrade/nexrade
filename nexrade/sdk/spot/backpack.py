@@ -515,8 +515,9 @@ class BackpackSpotSdk(Base):
             info = response.get(token, {})
             free = float(info.get('available', 0) or 0)
             locked = float(info.get('locked', 0) or 0)
-            self.redis_cache.save_data(self.redis_cache.BALANCE, self._cache_key(), self._user_key(token), (free, locked), 9999)
-            return free, locked
+            total = free + locked
+            self.redis_cache.save_data(self.redis_cache.BALANCE, self._cache_key(), self._user_key(token), (total, free), 9999)
+            return total, free
         except Exception as e:
             return self.log_error(e)
 
@@ -732,7 +733,7 @@ class BackpackSpotSdk(Base):
                 total += balance
                 usdt = free
             else:
-                sym = f"{token}_USDT"
+                sym = f"{token}_USDC"
                 price = prices.get(sym, 0)
                 amount = price * balance
                 assets[token] = [amount, free, locked]

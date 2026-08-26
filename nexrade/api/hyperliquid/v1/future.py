@@ -21,6 +21,71 @@ import requests
 import pyureq
 
 
+def _packb(obj):
+    """
+    Minimal msgpack encoder, byte-compatible with ``msgpack.packb`` defaults
+    (strings as str format, compact ints). Covers exactly the value shapes
+    Hyperliquid L1-action hashing produces: dict / str / int / float /
+    bool / None / list.
+    ponytail: swap to the real ``msgpack`` package if actions ever carry
+    exotic types (uint64 overflow, ext types).
+    """
+    if obj is None:
+        return b"\xc0"
+    if obj is True:
+        return b"\xc3"
+    if obj is False:
+        return b"\xc2"
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        if obj >= 0:
+            if obj < 128:
+                return obj.to_bytes(1, "big")
+            if obj <= 0xFF:
+                return b"\xcc" + obj.to_bytes(1, "big")
+            if obj <= 0xFFFF:
+                return b"\xcd" + obj.to_bytes(2, "big")
+            if obj <= 0xFFFFFFFF:
+                return b"\xce" + obj.to_bytes(4, "big")
+            if obj <= 0xFFFFFFFFFFFFFFFF:
+                return b"\xcf" + obj.to_bytes(8, "big")
+        else:
+            if -32 <= obj:
+                return obj.to_bytes(1, "big", signed=True)
+            if -128 <= obj:
+                return b"\xd0" + obj.to_bytes(1, "big", signed=True)
+            if -32768 <= obj:
+                return b"\xd1" + obj.to_bytes(2, "big", signed=True)
+            if -2147483648 <= obj:
+                return b"\xd2" + obj.to_bytes(4, "big", signed=True)
+            if -9223372036854775808 <= obj:
+                return b"\xd3" + obj.to_bytes(8, "big", signed=True)
+        raise OverflowError(f"int out of msgpack range: {obj}")
+    if isinstance(obj, float):
+        import struct
+        return b"\xcb" + struct.pack(">d", obj)
+    if isinstance(obj, str):
+        raw = obj.encode("utf-8")
+        n = len(raw)
+        if n < 32:
+            return bytes([0xA0 | n]) + raw
+        if n < 256:
+            return b"\xd9" + bytes([n]) + raw
+        if n < 65536:
+            return b"\xda" + n.to_bytes(2, "big") + raw
+        return b"\xdb" + n.to_bytes(4, "big") + raw
+    if isinstance(obj, (list, tuple)):
+        n = len(obj)
+        head = bytes([0x90 | n]) if n < 16 else (
+            b"\xdc" + n.to_bytes(2, "big") if n < 65536 else b"\xdd" + n.to_bytes(4, "big"))
+        return head + b"".join(_packb(v) for v in obj)
+    if isinstance(obj, dict):
+        n = len(obj)
+        head = bytes([0x80 | n]) if n < 16 else (
+            b"\xde" + n.to_bytes(2, "big") if n < 65536 else b"\xdf" + n.to_bytes(4, "big"))
+        return head + b"".join(_packb(k) + _packb(v) for k, v in obj.items())
+    raise TypeError(f"type not serializable for L1 action hash: {type(obj)}")
+
+
 class HyperliquidFutureApi:
     MAINNET_URL = "https://api.hyperliquid.xyz"
     TESTNET_URL = "https://api.hyperliquid-testnet.xyz"
@@ -61,24 +126,61 @@ class HyperliquidFutureApi:
                 self.wallet = Account.from_key(self.secret)
             except Exception:
                 self.wallet = None
+        self._pending_vault = None
 
-    def _sign_message(self, message_dict):
+    def _l1_payload(self, action, nonce):
         """
-        Sign a message using eth_account.
-        For now, using simple signing until we implement full EIP-712.
+        Build the EIP-712 ``Agent`` message for an L1 action.
+
+        Hyperliquid verifies: connectionId = keccak256(msgpack(action + nonce +
+        vaultAddress)), signed under domain {name: Exchange, version: 1,
+        chainId: 1337} with primaryType Agent{source, connectionId}.
+        Returns (signable_message, payload_extra) where payload_extra holds
+        the fields that must accompany the signature in the request body.
         """
+        from eth_account import Account  # noqa: F401  (ensures installed)
+        from eth_utils import keccak
+
+        vault = self._pending_vault
+        to_hash = {"action": action, "nonce": nonce}
+        # Official SDK omits the vaultAddress key entirely when absent.
+        if vault:
+            to_hash["vaultAddress"] = vault
+        action_hash = keccak(_packb(to_hash))
+        source = "b" if self.base_url == self.TESTNET_URL else "a"
+
+        from eth_account.messages import encode_typed_data
+        full_message = {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "version", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                ],
+                "Agent": [
+                    {"name": "source", "type": "string"},
+                    {"name": "connectionId", "type": "bytes32"},
+                ],
+            },
+            "primaryType": "Agent",
+            "domain": {"name": "Exchange", "version": "1", "chainId": 1337},
+            "message": {
+                "source": source,
+                "connectionId": "0x" + action_hash.hex(),
+            },
+        }
+        return encode_typed_data(full_message=full_message)
+
+    def _sign_l1(self, action, nonce):
+        """Sign an L1 action; returns HL wire signature {r,s,v} or None."""
         if not self.wallet:
             return None
-
-        from eth_account.messages import encode_defunct
-        message_str = json.dumps(message_dict, sort_keys=True)
-        message = encode_defunct(text=message_str)
-        signed = self.wallet.sign_message(message)
-
+        sm = self._l1_payload(action, nonce)
+        signed = self.wallet.sign_message(sm)
         return {
-            "r": "0x" + signed.r.to_bytes(32, byteorder='big').hex(),
-            "s": "0x" + signed.s.to_bytes(32, byteorder='big').hex(),
-            "v": signed.v
+            "r": "0x" + signed.r.to_bytes(32, "big").hex(),
+            "s": "0x" + signed.s.to_bytes(32, "big").hex(),
+            "v": signed.v,
         }
 
     def public_request(self, path: str, params: dict):
@@ -97,28 +199,27 @@ class HyperliquidFutureApi:
         """Authenticated API request — routes through pyureq.Session."""
         url = self.base_url + path
         try:
-            # Add nonce (current timestamp in milliseconds)
             nonce = int(time.time() * 1000)
 
             # Get action from params
             action = params.get("action", params)
 
-            # Sign the action
-            signature = self._sign_message(action)
-
+            # vaultAddress participates in the action hash; stash it for the
+            # signer then include it in the wire payload.
+            self._pending_vault = params.get("vaultAddress")
+            signature = self._sign_l1(action, nonce)
             if not signature:
                 return {"error": "Failed to sign request - wallet not initialized"}
 
-            # Build signed payload
             payload = {
                 "action": action,
                 "nonce": nonce,
-                "signature": signature
+                "signature": signature,
             }
 
             # Add optional fields
-            if params.get("vaultAddress"):
-                payload["vaultAddress"] = params["vaultAddress"]
+            if self._pending_vault:
+                payload["vaultAddress"] = self._pending_vault
 
             resp = self.session.post(url, json=payload, timeout=self.timeout,
                                      proxies=self.proxies)

@@ -278,10 +278,39 @@ class WhiteBitFutureSdk(Base):
                     return 0
                 bid = float(bids[0][0])
                 ask = float(asks[0][0])
-                if bid > ask:
+                if bid >= ask:
                     return 0
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
                 return ask if is_ask else bid
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            params = {'market': re_symbol, 'limit': 1}
+            response = self.session_unauth.get_orderbook(params)
+            if self.is_success(response):
+                asks = response.get('asks') or []
+                bids = response.get('bids') or []
+                if not asks or not bids:
+                    return 0, 0
+                bid = float(bids[0][0])
+                ask = float(asks[0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -354,6 +383,28 @@ class WhiteBitFutureSdk(Base):
             response = self.session_unauth.get_funding_history(params)
             if self.is_success(response):
                 return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if raw == self.error_message or not isinstance(raw, list) or len(raw) == 0:
+                return self.error_message
+            item = raw[0]
+            return {
+                'funding_rate': float(item.get('fundingRate', 0)),
+                'next_funding_time': 0,
+                'mark_price': 0.0,
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -823,7 +874,7 @@ class WhiteBitFutureSdk(Base):
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
-    def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
+    def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None, reduce=False, force='gtc'):
         try:
             current = self.get_order(symbol, orderId=orderId, clientOid=clientOid)
             if not self.is_success(current):
@@ -832,7 +883,7 @@ class WhiteBitFutureSdk(Base):
             cancel_resp = self.cancel_order(symbol, orderId=orderId, clientOid=clientOid)
             if not self.is_success(cancel_resp) and cancel_resp != self.skip_message:
                 return self.error_message
-            response = self.place_order(symbol, newSize, newPrice, side, False, force='gtc', orderType='limit', clientOid=newClientOid)
+            response = self.place_order(symbol, newSize, newPrice, side, reduce, force, orderType='limit', clientOid=newClientOid)
             if self.is_success(response):
                 return response
             return self.error_message
@@ -863,6 +914,23 @@ class WhiteBitFutureSdk(Base):
             sleep(0.09)
         return placeOrder
 
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize WhiteBit order response to unified dict.
+
+        Input:  flat dict {orderId, price, status} (no wrapper)
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        if "orderId" not in raw:
+            return None
+        return {
+            "orderId": raw.get("orderId"),
+            "avgPrice": raw.get("price"),
+            "status": raw.get("status"),
+        }
+
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"
         reduce = False
@@ -887,7 +955,7 @@ class WhiteBitFutureSdk(Base):
                     sleep(0.05)
                     continue
                 if float(tempPrice) != float(orderStatus.get('price') or 0):
-                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder.get('orderId'), None)
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder.get('orderId'), None, reduce=reduce, force=time_in_force)
                     if replaceOrder == self.skip_message:
                         return orderStatus
                     if self.is_success(replaceOrder):
@@ -917,7 +985,7 @@ class WhiteBitFutureSdk(Base):
                     sleep(0.4)
                     continue
                 if float(tempPrice) != float(orderStatus.get('price') or 0):
-                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder.get('orderId'), None)
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder.get('orderId'), None, reduce=reduce, force=time_in_force)
                     if replaceOrder == self.skip_message:
                         return orderStatus
                     if self.is_success(replaceOrder):

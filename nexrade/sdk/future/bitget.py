@@ -228,6 +228,30 @@ class BitgetFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            return {
+                'funding_rate': float(data.get('fundingRate', 0)),
+                'next_funding_time': 0,
+                'mark_price': 0.0,
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol)
@@ -313,6 +337,33 @@ class BitgetFutureSdk(Base):
                 return ask if is_ask else bid
         except Exception as e:
             return self.log_error(e)
+
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                bid, ask = cacheDict['value']['bid'], cacheDict['value']['ask']
+                if bid == '' or ask == '' or float(bid) >= float(ask):
+                    return 0, 0
+                return float(bid), float(ask)
+        try:
+            params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'marginCoin': 'USDT'}
+            response = self.session_unauth.mix_orderbook(params)
+            if self.is_success(response):
+                if not response['data']['asks'] or not response['data']['bids']:
+                    return 0, 0
+                bid = float(response['data']['bids'][0][0])
+                ask = float(response['data']['asks'][0][0])
+                if bid >= ask:
+                    return 0, 0
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+            return 0, 0
+        except Exception as e:
+            self.log_error(e)
+            return 0, 0
+
     def create_client_oid(self,symbol,is_custom=False,name_strategy="LOCKTR"):
         '''IMPORTANT classify strategy by name_strategy'''
         '''w == true => oid = lock'''
@@ -762,6 +813,24 @@ class BitgetFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize Bitget order response to unified dict.
+
+        Input:  nested dict {code, data: {orderId, avgPrice, state, ...}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "orderId" not in data:
+            return None
+        return {
+            "orderId": data.get("orderId"),
+            "avgPrice": data.get("avgPrice") or data.get("priceAvg"),
+            "status": data.get("state") or data.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"

@@ -513,7 +513,7 @@ class BitgetSpotSdk(Base):
                 return cacheDict['value']
         try:
             params = {
-                "productType": "USDT-FUTURES",
+                "productType": "SPOT",
             }
             response=self.session_auth.spot_account_assets(params)
             if not self.is_success(response):
@@ -553,7 +553,7 @@ class BitgetSpotSdk(Base):
             }
             if orderId!=None:
                 params['orderId']=str(orderId)
-            elif orderId!=None:
+            elif clientOid!=None:
                 params['clientOid']=str(clientOid)
             else:
                 raise Exception("Null Id and Oid")

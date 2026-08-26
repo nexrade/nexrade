@@ -124,7 +124,7 @@ class MexcFutureSdk(Base):
                 return cacheDict['value']
         try:
             params = {'productType': 'USDT-FUTURES', 'marginCoin': 'USDT'}
-            response = self.session_auth.mix_all_position(params)
+            response = self.session_auth.all_position(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''), response, 30)
                 return response
@@ -177,9 +177,7 @@ class MexcFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'limit': limit, 'precision': precision}
-            if precision == 'step0':
-                del params['precision']
+            params = {'symbol': self.reformat_symbol(symbol), 'limit': limit}
             response = self.session_unauth.mix_orderbook(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
@@ -190,7 +188,7 @@ class MexcFutureSdk(Base):
     def get_orderbook_normalize(self, symbol, limit=20):
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'symbol': re_symbol, 'productType': 'USDT-FUTURES', 'limit': limit}
+            params = {'symbol': re_symbol, 'limit': limit}
             response = self.session_unauth.mix_orderbook(params)
 
             if not self.is_success(response):
@@ -213,9 +211,32 @@ class MexcFutureSdk(Base):
                 "symbol": symbol,
                 "productType": "USDT-FUTURES",
             }
-            response = self.session_unauth.mix_funding_rate(params)
+            response = self.session_unauth.funding_rate(params)
             if self.is_success(response):
                 return response
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 0.0}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            return {
+                'funding_rate': float(data.get('fundingRate', 0)),
+                'next_funding_time': int(data.get('nextCalculateTime', 0)),
+                'mark_price': 0.0,
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -298,12 +319,12 @@ class MexcFutureSdk(Base):
                     return 0
                 return float(cacheDict['value']['ask']) if is_ask else float(cacheDict['value']['bid'])
         try:
-            params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'marginCoin': 'USDT'}
+            params = {'symbol': self.reformat_symbol(symbol)}
             response = self.session_unauth.mix_orderbook(params)
             if self.is_success(response):
                 if response['data']['asks'] == [] or response['data']['bids'] == []:
                     return 0
-                if float(response['data']['bids'][0][0]) > float(response['data']['asks'][0][0]):
+                if float(response['data']['bids'][0][0]) >= float(response['data']['asks'][0][0]):
                     return 0
                 bid = float(response['data']['bids'][0][0])
                 ask = float(response['data']['asks'][0][0])
@@ -315,32 +336,58 @@ class MexcFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_bid_ask(self, symbol, delay=-1):
+        """Return (bid, ask) tuple from orderbook. One API call for both."""
+        if delay > 0:
+            cacheDict = self.redis_cache.get_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol)
+            if self._is_cache_valid(cacheDict, delay):
+                if cacheDict['value']['bid'] == '' or cacheDict['value']['ask'] == '':
+                    return 0, 0
+                if float(cacheDict['value']['bid']) >= float(cacheDict['value']['ask']):
+                    return 0, 0
+                return float(cacheDict['value']['bid']), float(cacheDict['value']['ask'])
+        try:
+            params = {'symbol': self.reformat_symbol(symbol)}
+            response = self.session_unauth.mix_orderbook(params)
+            if self.is_success(response):
+                if response['data']['asks'] == [] or response['data']['bids'] == []:
+                    return 0, 0
+                if float(response['data']['bids'][0][0]) >= float(response['data']['asks'][0][0]):
+                    return 0, 0
+                bid = float(response['data']['bids'][0][0])
+                ask = float(response['data']['asks'][0][0])
+                self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol, {"bid": bid, "ask": ask}, 30)
+                return bid, ask
+        except Exception as e:
+            return self.log_error(e)
+
     '''Support hedge-mode'''
     def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None):
         try:
-            if reduce == False:
-                tradeSide = 'open'
-            else:
-                tradeSide = 'close'
             prefix = 'MARKET'
             if force == 'post_only' and reduce or force == 'gtc' and not reduce:
                 prefix = 'LIMIT'
             if clientOid is None:
                 clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
+            # MEXC contract API wire fields: vol, side (1=buy/4=sell),
+            # type (1=limit/5=market), openType (1=isolated/2=cross).
+            # Close intent rides on positionId + reduceOnly (v1 has no tradeSide).
+            open_type = 2 if marginMode == 'crossed' else 1
+            side_num = 1 if str(side).lower() == 'buy' else 4
+            order_type = 5 if orderType == 'market' else 1
             params = {
                 "symbol": symbol,
-                "size": str(size),
-                "side": side.lower(),
-                "price": str(price),
-                "tradeSide": tradeSide,
-                "clientOid": clientOid,
-                "force": force,
-                "orderType": orderType,
-                "marginCoin": "USDT",
-                "marginMode": marginMode,
-                "productType": "USDT-FUTURES",
+                "vol": int(float(size)),
+                "side": side_num,
+                "price": float(price) if orderType != 'market' else None,
+                "type": order_type,
+                "openType": open_type,
+                "externalOid": clientOid,
+                "leverage": getattr(self, '_last_leverage', None) or 20,
+                "reduceOnly": True if reduce else False,
             }
-            response = self.session_auth.mix_place_order(params)
+            params = {k: v for k, v in params.items() if v is not None}
+            response = self.session_auth.create_order(params)
             if self.is_success(response):
                 return response
             raise Exception(response)
@@ -354,17 +401,13 @@ class MexcFutureSdk(Base):
                 if self._is_cache_valid(cacheDict, delay):
                     return cacheDict['value']
         try:
-            params = {
-                "symbol": symbol,
-                "productType": "USDT-FUTURES",
-            }
             if orderId is not None:
-                params['orderId'] = str(orderId)
+                params = {'order_id': str(orderId)}
             elif clientOid is not None:   # BUG FIX: was `elif orderId!=None`
-                params['clientOid'] = str(clientOid)
+                params = {'order_id': str(clientOid)}  # v1 wire has no client-oid lookup
             else:
                 raise Exception("Null Id and Oid")
-            response = self.session_auth.mix_order_detail(params)
+            response = self.session_auth.get_order(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), response, 300)
                 return response
@@ -377,11 +420,8 @@ class MexcFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {
-                "symbol": symbol,
-                "productType": "USDT-FUTURES",
-            }
-            response = self.session_auth.mix_orders_pending(params)
+            params = {'symbol': self.reformat_symbol(symbol)}
+            response = self.session_auth.open_orders(params)
             if self.is_success(response):
                 return response
         except Exception as e:
@@ -390,13 +430,17 @@ class MexcFutureSdk(Base):
     def cancel_orders(self, symbol, orderId=[], clientOid=[]):
         try:
             if len(orderId) > 0:
-                orderIdList = [{"orderId": str(id)} for id in orderId]
+                order_ids = [str(id) for id in orderId]
             elif len(clientOid) > 0:
-                orderIdList = [{"orderId": str(id)} for id in clientOid]
+                # v1 wire has no batch-by-client-oid; cancel each externally.
+                results = []
+                for oid in clientOid:
+                    resp = self.session_auth.cancel_with_external({'symbol': self.reformat_symbol(symbol), 'externalOid': str(oid)})
+                    results.append(resp)
+                return results
             else:
                 raise Exception("Null Id and Oid")
-            params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'marginCoin': 'USDT', 'orderIdList': orderIdList}
-            response = self.session_auth.mix_batch_cancel_orders(params)
+            response = self.session_auth.cancel_order({'orderIds': order_ids})
             if self.is_success(response):
                 return response
             return self.error_message
@@ -405,13 +449,13 @@ class MexcFutureSdk(Base):
 
     def set_leverage(self, symbol, leverage):
         try:
+            self._last_leverage = leverage
             params = {
                 "symbol": symbol,
-                "marginCoin": "USDT",
-                "leverage": str(leverage),
-                "productType": "USDT-FUTURES",
+                "leverage": leverage,
+                "openType": 2,  # crossed
             }
-            response = self.session_auth.mix_set_leverage(params)
+            response = self.session_auth.change_leverage(params)
             if self.is_success(response):
                 return response
         except Exception as e:
@@ -423,8 +467,7 @@ class MexcFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {"productType": "USDT-FUTURES"}
-            response = self.session_auth.mix_contracts(params)
+            response = self.session_auth.contracts({})
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "", response, 9999)
                 return response
@@ -452,9 +495,10 @@ class MexcFutureSdk(Base):
         MEXC contract ``/contract/ticker`` wraps records in ``{"data": [...]}``.
         Symbols use ``BTC_USDT`` (underscore); the shared helper strips ``_``
         via ``clean_symbol`` so the unified symbol is ``BTCUSDT``.
-        ``riseFallRate`` is the 24h percent change and ``riseFallValue`` is the
-        absolute change; ``bid1`` / ``ask1`` are top-of-book; ``volume24h`` and
-        ``amount24h`` are base and quote volume.
+        ``riseFallRate`` is the 24h change as a fraction (0.0013 = +0.13%) and
+        ``riseFallValue`` is the absolute change; ``bid1`` / ``ask1`` are
+        top-of-book; ``volume24`` and ``amount24`` are base and quote volume
+        (``holdVol`` is open interest, not volume).
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -464,20 +508,46 @@ class MexcFutureSdk(Base):
         try:
             raw = self.get_tickers(delay)
             records = self.unwrap_tickers_response(raw)
-            normalized = [
-                self.normalize_ticker_record(
-                    r,
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                # MEXC contract wire fields (live-verified): volume24 = CONTRACT
+                # volume, amount24 = quote volume (USDT), holdVol = OPEN
+                # INTEREST, high24Price/lower24Price = 24h high/low,
+                # riseFallRate is a FRACTION (0.0013 = +0.13%). Old key
+                # candidates (volume24h/amount24h) never matched, so volume
+                # fell back to holdVol (open interest), quoteVolume/high/low
+                # read 0 and the pct was 100x off.
+                rr = r.get('riseFallRate')
+                rec = dict(r)
+                if rr is not None:
+                    try:
+                        rec['priceChangePercent'] = float(rr) * 100
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    quote_v = float(r.get('amount24') or 0)
+                    last_px = float(r.get('lastPrice') or 0)
+                    if quote_v > 0 and last_px > 0:
+                        # Derive base volume: contract volume24 carries
+                        # contract units, not base currency.
+                        rec['volume'] = quote_v / last_px
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+                normalized.append(self.normalize_ticker_record(
+                    rec,
                     bid_keys=('bidPrice', 'bid1', 'bestBidPrice', 'bid'),
                     ask_keys=('askPrice', 'ask1', 'bestAskPrice', 'ask'),
-                    vol_keys=('volume', 'volume24h', 'holdVol', 'v'),
-                    quote_vol_keys=('quoteVolume', 'amount24h', 'amount', 'qv'),
+                    high_keys=('highPrice', 'high24Price', 'high'),
+                    low_keys=('lowPrice', 'lower24Price', 'low'),
+                    vol_keys=('volume', 'volume24', 'v'),
+                    quote_vol_keys=('quoteVolume', 'amount24', 'amount', 'qv'),
                     change_keys=('priceChange', 'riseFallValue', 'change'),
-                    change_pct_keys=('priceChangePercent', 'riseFallRate',
-                                     'changePct', 'change_percent'),
+                    change_pct_keys=('priceChangePercent', 'changePct',
+                                     'change_percent'),
                     ts_keys=('timestamp', 'ts', 't'),
-                )
-                for r in records
-            ]
+                ))
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []
@@ -549,18 +619,20 @@ class MexcFutureSdk(Base):
     def get_precision(self, symbol_details=None):
         if symbol_details is None:
             symbol_details = self.get_symbol_details(999)
+        if not self.is_success(symbol_details) or not isinstance(symbol_details.get('data'), list):
+            return {}
         config = {}
         for info in symbol_details['data']:
             config[info['symbol']] = {
-                'mintradeUSDT': info['minTradeUSDT'],
-                "minLever": info['minLever'],
-                "maxLever": info['maxLever'],
+                'mintradeUSDT': float(info['minVol']) * float(info.get('contractSize', 1)),
+                "minLever": info['minLeverage'],
+                "maxLever": info['maxLeverage'],
                 "maxtradingQty": None,
-                'minStepQty': info['sizeMultiplier'],
-                'minStepPrice': common.format_decimal_price(float(info['pricePlace'])),
-                'qtyPrecision': int(info['volumePlace']),
-                'pricePrecision': int(info['pricePlace']),
-                'sizeMultiplier': float(info['sizeMultiplier'])
+                'minStepQty': float(info.get('volUnit', 1)),
+                'minStepPrice': common.format_decimal_price(float(info.get('priceUnit', 0.1))),
+                'qtyPrecision': int(info.get('volScale', 0)),
+                'pricePrecision': int(info.get('amountScale', 4)),
+                'sizeMultiplier': float(info.get('contractSize', 1))
             }
         return config
 
@@ -571,7 +643,7 @@ class MexcFutureSdk(Base):
                 return cacheDict['value']
         try:
             params = {"productType": "USDT-FUTURES"}
-            response = self.session_auth.mix_accounts(params)
+            response = self.session_auth.assets(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.WALLET, self._cache_key(),self._user_key(''), response, 9999)
                 return response
@@ -591,9 +663,10 @@ class MexcFutureSdk(Base):
                     break
             sleep(1)
 
-    def cancel_all_orders(self):
+    def cancel_all_orders(self, symbol=None):
         try:
-            result_cancel = self.session_auth.cancel_all_orders({})
+            params = {'symbol': self.reformat_symbol(symbol)} if symbol else {}
+            result_cancel = self.session_auth.cancel_all_orders(params)
             if self.is_success(result_cancel):
                 return result_cancel
         except Exception as e:
@@ -698,15 +771,29 @@ class MexcFutureSdk(Base):
         return orderStatus
 
     def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
+        """MEXC contract v1 has no amend endpoint — cancel + re-place."""
         try:
-            params = {'symbol': symbol, 'productType': 'USDT-FUTURES', 'newPrice': newPrice, 'newClientOid': newClientOid, 'newSize': newSize}
-            if orderId:
-                params['orderId'] = orderId
-            elif clientOid and len(clientOid) > 0:
-                params['clientOid'] = clientOid
-            else:
-                raise Exception("Null Id and Oid")
-            response = self.session_auth.mix_modify_order(params)
+            old = self.get_order(symbol, orderId=orderId, clientOid=clientOid)
+            if not self.is_success(old):
+                return self.error_message
+            info = (old.get('data') or [{}])[0] if isinstance(old.get('data'), list) else old.get('data', {})
+            side = info.get('side', 1)
+            open_type = info.get('openType', 2)
+            cancel_resp = self.cancel_orders(symbol, orderId=[orderId]) if orderId else self.error_message
+            if not self.is_success(cancel_resp) and cancel_resp != self.error_message:
+                pass
+            params = {
+                "symbol": symbol,
+                "vol": int(float(newSize)),
+                "side": side,
+                "price": float(newPrice),
+                "type": 1,
+                "openType": open_type,
+                "externalOid": newClientOid,
+                "reduceOnly": True if info.get('tradeSide', 'open') == 'close' else False,
+            }
+            params = {k: v for k, v in params.items() if v is not None}
+            response = self.session_auth.create_order(params)
             if self.is_success(response):
                 return response
             return self.error_message
@@ -738,6 +825,24 @@ class MexcFutureSdk(Base):
                 placeOrder = self.error_message
             sleep(0.09)
         return placeOrder
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize MEXC order response to unified dict.
+
+        Input:  nested dict {success, data: {orderId, price, state/status}}
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data")
+        if not isinstance(data, dict) or "orderId" not in data:
+            return None
+        return {
+            "orderId": data.get("orderId"),
+            "avgPrice": data.get("price"),
+            "status": data.get("state") or data.get("status"),
+        }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         side = "buy" if is_long else "sell"
@@ -809,7 +914,7 @@ class MexcFutureSdk(Base):
             }
             if symbol:
                 params['symbol'] = symbol
-            response = self.session_auth.mix_historical_position(params)
+            response = self.session_auth.history_positions(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)
                 return response

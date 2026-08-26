@@ -804,9 +804,9 @@ self._user_key(''),
             response = self.session_auth.cancel_all_orders(params)
             if not self.is_success(response):
                 raise Exception(response)
-                
+
             return response
-            
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)

@@ -670,7 +670,19 @@ class GateSpotSdk(Base):
         try:
             raw = self.get_tickers(delay)
             records = self.unwrap_tickers_response(raw)
-            normalized = [self.normalize_ticker_record(r) for r in records]
+            normalized = [
+                self.normalize_ticker_record(
+                    r,
+                    # Gate spot fields: high_24h / low_24h / base_volume /
+                    # quote_volume / change_percentage (already a percent).
+                    high_keys=('highPrice', 'high_24h', 'high', 'h'),
+                    low_keys=('lowPrice', 'low_24h', 'low', 'l'),
+                    vol_keys=('volume', 'base_volume', 'base_volume_24h', 'v'),
+                    quote_vol_keys=('quoteVolume', 'quote_volume', 'qv'),
+                    change_pct_keys=('change_percentage', 'priceChangePercent'),
+                    ts_keys=('timestamp', 'ts', 't'),
+                ) for r in records
+            ]
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

@@ -67,7 +67,8 @@ class PoloniexFutureSdk(Base):
         self.session_unauth = PoloniexFutureApi("", "", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = PoloniexFutureApi(self.api_key, self.secret, None, self.timeout,
                                               proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # Poloniex futures supports hedge mode (LONG/SHORT posSide) but defaults
         # to one-way (BOTH); orders here always send the configured posSide.
         self.is_hedge_mode = config.get('is_hedge_mode', False)

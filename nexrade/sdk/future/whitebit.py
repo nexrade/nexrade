@@ -69,7 +69,8 @@ class WhiteBitFutureSdk(Base):
         self.session_unauth = WhiteBitFutureApi("", "", "", self.timeout, scraping=self.scraping,
             testnet=self.testnet)
         self.session_auth = WhiteBitFutureApi(self.api_key, self.secret, "", self.timeout, proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def reformat_symbol(self, symbol):

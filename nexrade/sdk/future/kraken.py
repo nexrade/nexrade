@@ -50,6 +50,7 @@ class KrakenFutureSdk(Base):
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
+        self.enable_time_sync = config.get('enable_time_sync', False)
         self._delays = {
             'get_bid_ask': 1,
             'get_orderbook': 1,
@@ -72,12 +73,16 @@ class KrakenFutureSdk(Base):
         self.exchange = EXCHANGE
         self.redis_cache = resolve_cache(config)
         self.qtyPrecisions = {}
-        self.session_unauth = KrakenFutureApi("", "", timeout=self.timeout, scraping=self.scraping, testnet=self.testnet)
+        self.session_unauth = KrakenFutureApi(
+            "", "", timeout=self.timeout, scraping=self.scraping,
+            testnet=self.testnet, enable_time_sync=self.enable_time_sync
+        )
         self.session_auth = KrakenFutureApi(
             self.api_key, self.secret, timeout=self.timeout, proxies=self.proxies,
-            testnet=self.testnet
+            testnet=self.testnet, enable_time_sync=self.enable_time_sync
         )
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = False
 
     def reformat_symbol(self, symbol):

@@ -122,7 +122,8 @@ class XtFutureSdk(Base):
                                           testnet=self.testnet)
         self.session_auth = XtFutureApi(self.api_key, self.secret, None, self.timeout,
                                         proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # XT is always two-way: positionSide is mandatory on every order, its
         # only values are LONG/SHORT, and no endpoint switches position mode.
         # Hardcoded like grvt/kraken/bitmart rather than read from config,

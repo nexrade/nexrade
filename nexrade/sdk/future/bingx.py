@@ -80,7 +80,8 @@ class BingXFutureSdk(Base):
         # BingX has no passphrase — same (api_key, secret) pair as the spot client.
         self.session_unauth = BingXFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = BingXFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # BingX perpetual swap is always two-way: positionSide is LONG/SHORT
         # only (no BOTH), there is no reduceOnly parameter, and no endpoint
         # switches position mode. Hardcoded like grvt/kraken/xt rather than

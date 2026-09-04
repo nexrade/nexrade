@@ -81,8 +81,8 @@ class GateSpotSdk(Base):
                 save_header=self.save_header,
                 testnet=self.testnet,
             )
-        if  self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self,json):
         if json is None:
@@ -141,6 +141,8 @@ class GateSpotSdk(Base):
                 return self.skip_message
             if 'TOO_MANY_REQUESTS'  in str(error):
                 return self.skip_message
+            if "'_http_status': 401" in str(error):
+                return self.skip_message
         elif func=='get_my_trades':
             None
         elif func=='get_market_trades':
@@ -160,10 +162,14 @@ class GateSpotSdk(Base):
         elif func=='cancel_order':
             if "Order not found" in str(error):
                 return self.skip_message
+            if "'_http_status': 401" in str(error):
+                return self.skip_message
         elif func=='cancel_orders':
             if "Cancellation failed as the order is already been cancelled" in str(error):
                 return self.skip_message
             if "Order not found" in str(error):
+                return self.skip_message
+            if "'_http_status': 401" in str(error):
                 return self.skip_message
         elif func=='get_order':
             None

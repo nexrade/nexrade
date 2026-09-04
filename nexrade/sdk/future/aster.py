@@ -65,7 +65,8 @@ class AsterFutureSdk(Base):
         self.session_auth = AsterFutureApi(self.api_key, self.secret, self.passphrase,
                                            self.timeout, proxies=self.proxies, testnet=self.testnet)
 
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # Aster is a Binance-Futures-API clone with real account-level hedge
         # mode (POST /fapi/v3/positionSide/dual). Default to one-way, same
         # as nexrade's binance.py, unless the caller opts in.

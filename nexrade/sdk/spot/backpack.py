@@ -56,7 +56,7 @@ class BackpackSpotSdk(Base):
         self.session_unauth = BackpackSpotApi("", "", self.timeout, scraping=self.scraping, save_header=self.save_header, testnet=self.testnet)
         self.session_auth = BackpackSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, save_header=self.save_header, testnet=self.testnet)
         if self.create_symbol_details:
-            self.symbol_details = self.get_precision()
+            self.load_symbols()
 
     def is_success(self, j):
         if isinstance(j, list):

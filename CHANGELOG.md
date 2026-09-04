@@ -4,6 +4,27 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.8] — 2026-09-04
+
+### Added
+
+- **`order_normalize(raw)`** — every futures SDK now exposes a static method that converts exchange-specific raw order responses (from `get_order` / `open_position_fill` / `close_position_limit`) into a unified `{"orderId", "avgPrice", "status"}` dict (or `None` for non-order inputs). Each SDK maps its own key names/nesting in isolation (Bybit `result.list[0]`, OKX `data[0].ordId`, Gate flat `id`, HTX numeric status codes, GRVT `legs[0].limit_price`, …), so cross-exchange order handling no longer branches on exchange name.
+- **Bybit `enable_time_sync` option** — spot/futures SDKs accept `config['enable_time_sync']=True` (default `False` = original behavior). Signed timestamps are corrected by an offset measured against the public `/v5/market/time` endpoint (`server − roundtrip_midpoint`, re-synced at most every 60 s — the `loadTimeDifference` / pybit `enable_time_sync` approach), so a drifting OS clock no longer trips retCode 10002 ("check your server timestamp or recv_window").
+- **Kraken spot + futures `enable_time_sync` option** — same opt-in flag (`config['enable_time_sync']`, default `False` = original behavior). The nonce time-base is corrected by an offset measured against server time (spot: public `/0/public/Time`; futures: the `serverTime` field on a public `/derivatives/api/v3/tickers` response, since the futures host has no time endpoint), re-synced at most every 60 s, so a drifting OS clock no longer emits nonces below the last value Kraken saw (`EAPI:Invalid nonce` / `nonceBelowThreshold`). The monotonic nonce base is now computed outside the shared lock — a sync HTTP call can't serialize concurrent signed traffic; the in-lock `max()` still guarantees strict monotonicity.
+
+### Changed
+
+- **Symbol precision loading** — 51 SDKs now call the inherited `Base.load_symbols()` instead of assigning `self.symbol_details = self.get_precision()` inline. Idempotent, `force_reload=True` to re-fetch, failed fetches stay retryable, error sentinels coerced to `{}`. `Base.__init__` seeds `symbol_details = {}` so it's always a dict.
+- **`delivery/gate` honours `create_symbol_details`** — was the only SDK without the flag. **Behaviour change:** no longer fetches contracts on construction; pass `create_symbol_details=True` or call `load_symbols()`.
+- **`future/bybit.get_precision`** — requests `limit=1000` instruments so precision maps cover the full symbol set, not just the default page.
+- **`future/bybit.get_positions`** — requests `limit=200` (Bybit's max page size) instead of relying on the endpoint default.
+
+### Fixed
+
+- **Bitfinex `10114 nonce: small` across instances** — the strictly-increasing nonce counter is now class-level shared per `api_key` (the Kraken registry pattern) instead of per-instance, so multiple SDK instances with the same credentials can no longer interleave wall-clock nonces under the last value Bitfinex accepted.
+- **`future/gate.reformat_symbol`** — symbols already containing `_` are returned verbatim (preserving the caller's casing) instead of being upper-cased and stripped to canonical form.
+- **Gate 401 handling** — `future/gate` and `spot/gate` now return `skip_message` (not retry) on HTTP 401 for cancel flows instead of sleeping and erroring.
+
 ## [0.2.7] — 2026-08-27
 
 ### Fixed

@@ -42,7 +42,8 @@ class KrakenSpotSdk(Base):
         self.error_waiting = config.get('error_waiting', self.error_waiting)
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
-        self.testnet = config.get('testnet', False) 
+        self.testnet = config.get('testnet', False)
+        self.enable_time_sync = config.get('enable_time_sync', False)
 
         self._delays = {
             'get_bid_ask': 1,
@@ -71,7 +72,8 @@ class KrakenSpotSdk(Base):
             scraping=self.scraping,
             proxies=self.proxies,
             save_header=self.save_header,
-            testnet=self.testnet
+            testnet=self.testnet,
+            enable_time_sync=self.enable_time_sync
         )
         self.session_auth = KrakenSpotApi(
             self.api_key, 
@@ -79,10 +81,11 @@ class KrakenSpotSdk(Base):
             self.timeout, 
             proxies=self.proxies,
             save_header=self.save_header,
-            testnet=self.testnet
+            testnet=self.testnet,
+            enable_time_sync=self.enable_time_sync
         )
-        if  self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, json):
         if isinstance(json, dict):

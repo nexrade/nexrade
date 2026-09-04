@@ -69,7 +69,8 @@ class MexcFutureSdk(Base):
             testnet=self.testnet)
         self.session_auth = MexcFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
             testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, json):
         if 'success' in json:

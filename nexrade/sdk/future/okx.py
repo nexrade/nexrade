@@ -67,7 +67,8 @@ class OkxFutureSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = OkxFutureApi("", "", "", self.timeout, scraping=self.scraping, save_header=self.save_header, testnet=self.testnet)
         self.session_auth = OkxFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies, save_header=self.save_header, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):

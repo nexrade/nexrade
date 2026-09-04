@@ -18,8 +18,9 @@ class KrakenSpotApi:
     _shared_nonce_locks = {}   # api_key → threading.Lock
     _shared_last_nonces = {}   # api_key → int
     _registry_lock = threading.Lock()
+    TIME_SYNC_INTERVAL = 60    # seconds between re-syncs against /0/public/Time
 
-    def __init__(self, api_key=None, api_secret=None, timeout=20, scraping=requests, proxies=None, save_header=False, testnet=False):
+    def __init__(self, api_key=None, api_secret=None, timeout=20, scraping=requests, proxies=None, save_header=False, testnet=False, enable_time_sync=False):
         self.api_key = api_key
         self.api_secret = api_secret
         self.timeout = timeout
@@ -28,6 +29,9 @@ class KrakenSpotApi:
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        self.enable_time_sync = enable_time_sync
+        self._time_offset = 0.0        # Kraken server time − local time (seconds)
+        self._last_time_sync = 0.0     # 0 forces a sync before the first nonce when enabled
         # Per-instance fallback (used only when api_key is empty/public calls)
         self._last_nonce = 0
         self._nonce_lock = threading.Lock()
@@ -39,6 +43,38 @@ class KrakenSpotApi:
                 KrakenSpotApi._shared_last_nonces[key] = 0
         self._shared_lock = KrakenSpotApi._shared_nonce_locks[key]
         self._shared_nonce_key = key
+
+    def _sync_time_offset(self):
+        """Measure local-clock skew against Kraken server time (public, no auth).
+
+        offset = server_s − (before + after) / 2 in seconds; the round-trip
+        midpoint cancels request latency (same approach as ccxt's
+        loadTimeDifference). Nonces are then derived from the corrected clock
+        so a drifting OS clock no longer emits nonces below the last value
+        the server saw (EAPI:Invalid nonce).
+        """
+        try:
+            before = time.time()
+            response = self.scraping.request("GET", self.base_url + "/0/public/Time", timeout=self.timeout, proxies=self.proxies)
+            after = time.time()
+            result = (response.json().get("result") or {})
+            server_s = float(result.get("time") or 0)
+            if server_s > 0:
+                self._time_offset = server_s - (before + after) / 2
+        except Exception:
+            pass  # keep the previous offset (or 0 if never synced)
+        self._last_time_sync = time.time()
+        return self._time_offset
+
+    def _current_time_seconds(self):
+        """Server-corrected clock when `enable_time_sync` is set, else the
+        original raw local clock (default — no extra HTTP call, no behavior change).
+        """
+        if not self.enable_time_sync:
+            return time.time()
+        if time.time() - self._last_time_sync >= self.TIME_SYNC_INTERVAL:
+            self._sync_time_offset()
+        return time.time() + self._time_offset
 
     def public_request(self, method, path, params=None):
         url = self.base_url + path
@@ -65,8 +101,11 @@ class KrakenSpotApi:
         # Thread-safe nonce generation using class-level shared state.
         # All instances with the same api_key share one monotonic counter,
         # preventing "EAPI:Invalid nonce" from concurrent/multi-instance usage.
+        # The time base is read outside the lock (a sync HTTP call must not
+        # serialize all signed traffic); the max() below still guarantees
+        # strict monotonicity regardless of compute order.
+        base_nonce = int(self._current_time_seconds() * 100_000_000)
         with self._shared_lock:
-            base_nonce = int(time.time() * 100_000_000)
             last = KrakenSpotApi._shared_last_nonces[self._shared_nonce_key]
             if base_nonce <= last:
                 last += 1

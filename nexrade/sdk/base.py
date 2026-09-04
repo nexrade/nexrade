@@ -65,6 +65,11 @@ class Base:
         self.error_message= {'msg': 'failed'}
         self.skip_message= {'msg': 'skip'}
         self.logger =None
+        # Exchange precision/contract map, keyed by unified symbol. Always a
+        # dict so `self.symbol_details.get(sym)` is safe before any fetch.
+        # Populated by `load_symbols()` (see below), which SDK __init__s call
+        # when `create_symbol_details` is set.
+        self.symbol_details = {}
         # Default: dump non-sensitive request context into error logs. Set False to silence.
         self.is_show_error = True
 
@@ -101,6 +106,43 @@ class Base:
         import gc
         gc.collect()
         return True
+
+    # ── Symbol precision loading ───────────────────────────────────────────────
+    def load_symbols(self, force_reload: bool = False):
+        """Populate ``self.symbol_details`` from ``get_precision()``, once.
+
+        Every SDK's ``__init__`` calls this when ``create_symbol_details`` is
+        set, but it is also safe to call lazily so a caller that needs
+        precision can pay the fetch cost on demand instead of at construction
+        time.
+
+        Idempotent: a second call is a no-op while ``symbol_details`` holds a
+        populated dict. An empty result is NOT treated as loaded -- a failed
+        fetch (``get_precision`` returns ``{}``, or routes through
+        ``log_error`` and returns ``error_message``/``None``) stays retryable
+        instead of being cached as "no symbols exist" for the process
+        lifetime. Pass ``force_reload=True`` to re-fetch a populated map.
+
+        Never raises: ``get_precision`` already funnels failures through
+        ``log_error``, and a non-dict sentinel is coerced to ``{}`` here so
+        ``self.symbol_details`` is always a dict for ``.get()`` callers.
+        """
+        if not force_reload and getattr(self, 'symbol_details', None):
+            return self.symbol_details
+        # The aggregators (Spot/Futures/Delivery) and the public data providers
+        # also inherit Base but have no precision endpoint to call.
+        get_precision = getattr(self, 'get_precision', None)
+        if not callable(get_precision):
+            return self.symbol_details
+        details = get_precision()
+        # get_precision may hand back error_message/skip_message/None via
+        # log_error. error_message is itself a dict ({'msg': 'failed'}), so an
+        # isinstance check alone would store it -- and being truthy, it would
+        # then look "loaded" and block every retry for the process lifetime.
+        if not isinstance(details, dict) or details in (self.error_message, self.skip_message):
+            details = {}
+        self.symbol_details = details
+        return self.symbol_details
 
 
     # ── Cache-key helpers ──────────────────────────────────────────────────────

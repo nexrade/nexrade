@@ -64,13 +64,14 @@ class GateFutureSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = GateFutureApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = GateFutureApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
         # Gate's dual-mode (hedge) uses the same signed-size convention as
         # one-way mode (buy=+size, sell=-size; see place_order) -- there is
         # no separate positionSide/posSide field to derive, so this flag is
         # tracked only for interface consistency with the other exchange
         # SDKs. https://www.gate.com/docs/developers/apiv4/en/futures
         self.is_hedge_mode = config.get('is_hedge_mode', False)
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def reformat_symbol(self, symbol):
         """Map between canonical (``BTCUSDT``) and Gate native (``BTC_USDT``)."""
@@ -79,7 +80,7 @@ class GateFutureSdk(Base):
         s = str(symbol).upper()
         if '_' in s:
             # Already native or reverse: BTC_USDT → BTCUSDT
-            return s.replace('_', '')
+            return symbol
         return re.sub(r"(USDT|USDC|BTC|ETH|USD|TRY)$", r"_\1", s)
 
     def is_success(self, json):
@@ -140,11 +141,17 @@ class GateFutureSdk(Base):
                 return self.skip_message
             if "leverage" in err.lower():
                 return self.skip_message
+            if "'_http_status': 401" in err.lower():
+                return self.skip_message
         elif func == 'cancel_order':
             if "Order not found" in str(error):
                 return self.skip_message
+            if "'_http_status': 401" in str(error):
+                return self.skip_message
         elif func == 'cancel_orders':
             if "Order not found" in str(error):
+                return self.skip_message
+            if "'_http_status': 401" in str(error):
                 return self.skip_message
         if self.debug == False:
             sleep(random.randint(self.error_waiting, self.error_waiting * 2))

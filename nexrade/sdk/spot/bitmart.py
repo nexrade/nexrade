@@ -95,8 +95,8 @@ class BitmartSpotSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = BitmartSpotApi("", "", "", self.timeout, scraping=self.scraping,save_header=self.save_header, testnet=self.testnet)
         self.session_auth = BitmartSpotApi(self.api_key, self.secret ,self.passphrase, self.timeout, proxies=self.proxies,save_header=self.save_header, testnet=self.testnet)
-        if  self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, json_response):
         if not isinstance(json_response, dict):

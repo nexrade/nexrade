@@ -4,6 +4,7 @@ import hashlib
 import base64
 import threading
 import requests
+from datetime import datetime
 from urllib.parse import urlencode
 
 
@@ -25,9 +26,11 @@ class KrakenFutureApi:
     _shared_nonce_locks = {}
     _shared_last_nonces = {}
     _registry_lock = threading.Lock()
+    TIME_SYNC_INTERVAL = 60    # seconds between re-syncs against serverTime
 
     def __init__(self, api_key, secret, passphrase=None, timeout=20,
-                 scraping=requests, proxies=None, save_header=False, testnet=False):
+                 scraping=requests, proxies=None, save_header=False, testnet=False,
+                 enable_time_sync=False):
         self.api_key = api_key or ""
         self.secret = secret or ""
         self.passphrase = passphrase
@@ -37,6 +40,9 @@ class KrakenFutureApi:
         self.save_header = save_header
         self.header = {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        self.enable_time_sync = enable_time_sync
+        self._time_offset = 0.0        # Kraken server time − local time (seconds)
+        self._last_time_sync = 0.0     # 0 forces a sync before the first nonce when enabled
         # Decode the secret once; signing runs on every authenticated request.
         try:
             self._secret_decoded = base64.b64decode(self.secret) if self.secret else b""
@@ -51,13 +57,53 @@ class KrakenFutureApi:
         self._shared_lock = KrakenFutureApi._shared_nonce_locks[key]
         self._shared_nonce_key = key
 
+    def _sync_time_offset(self):
+        """Measure local-clock skew against Kraken futures server time.
+
+        Public endpoint, no auth; every futures API envelope carries
+        ``serverTime``. offset = server_s − (before + after) / 2 in seconds;
+        the round-trip midpoint cancels request latency (same approach as
+        ccxt's loadTimeDifference). Nonces are then derived from the
+        corrected clock so a drifting OS clock no longer emits nonces below
+        Kraken's server-time threshold (nonceBelowThreshold / duplicate).
+        """
+        try:
+            before = time.time()
+            response = self.scraping.get(
+                self.base_url + self.DERIV_PATH + "/tickers",
+                params={'symbol': 'PF_XBTUSD'},
+                timeout=self.timeout, proxies=self.proxies,
+            )
+            after = time.time()
+            server_time = (response.json() or {}).get('serverTime')
+            if server_time:
+                server_s = datetime.fromisoformat(str(server_time).replace('Z', '+00:00')).timestamp()
+                self._time_offset = server_s - (before + after) / 2
+        except Exception:
+            pass  # keep the previous offset (or 0 if never synced)
+        self._last_time_sync = time.time()
+        return self._time_offset
+
+    def _current_time_seconds(self):
+        """Server-corrected clock when `enable_time_sync` is set, else the
+        original raw local clock (default — no extra HTTP call, no behavior change).
+        """
+        if not self.enable_time_sync:
+            return time.time()
+        if time.time() - self._last_time_sync >= self.TIME_SYNC_INTERVAL:
+            self._sync_time_offset()
+        return time.time() + self._time_offset
+
     def _nonce(self) -> str:
-        # Kraken requires a strictly monotonic nonce; time_ns() avoids the ms
-        # collisions that happen when two signed requests fire in the same ms.
-        # Uses class-level shared state so multiple instances with the same
-        # api_key never produce duplicate/out-of-order nonces.
+        # Kraken requires a strictly monotonic nonce; microsecond resolution
+        # avoids the ms collisions that happen when two signed requests fire
+        # in the same ms. Uses class-level shared state so multiple instances
+        # with the same api_key never produce duplicate/out-of-order nonces.
+        # The time base is read outside the lock (a sync HTTP call must not
+        # serialize all signed traffic); the bump below still guarantees
+        # strict monotonicity regardless of compute order.
+        n = int(self._current_time_seconds() * 1_000_000)
         with self._shared_lock:
-            n = time.time_ns() // 1_000
             last = KrakenFutureApi._shared_last_nonces[self._shared_nonce_key]
             if n <= last:
                 n = last + 1

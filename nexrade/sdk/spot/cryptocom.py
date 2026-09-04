@@ -66,8 +66,8 @@ class CryptocomSpotSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = CryptocomSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
         self.session_auth = CryptocomSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
-        if  self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
 
     def is_success(self, json):

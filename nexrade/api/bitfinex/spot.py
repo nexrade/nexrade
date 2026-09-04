@@ -19,6 +19,17 @@ class BitfinexSpotApi:
     PUB_URL  = "https://api-pub.bitfinex.com"
     AUTH_URL = "https://api.bitfinex.com"
 
+    # Class-level nonce state shared across all instances with the same API key.
+    # Prevents "nonce: small" (10114) when multiple SDK instances are created
+    # with identical credentials — per-instance counters interleave and a late
+    # small nonce arrives under the last value Bitfinex accepted. Bitfinex
+    # requires strictly increasing nonces per API key; the shared monotonic
+    # counter keeps generation ordered for every instance in the process
+    # (same registry pattern as KrakenSpotApi / KrakenFutureApi).
+    _shared_nonce_locks = {}   # api_key → threading.Lock
+    _shared_last_nonces = {}   # api_key → int
+    _registry_lock = threading.Lock()
+
     def __init__(self, api_key, secret, timeout=15,
                  scraping=requests, proxies=None, save_header=False, testnet=False):
         self.api_key = api_key
@@ -30,17 +41,26 @@ class BitfinexSpotApi:
 
         self.header = {}
         self.session = pyureq.Session()
-        self._last_nonce = 0
-        self._nonce_lock = threading.Lock()
+        # Resolve shared nonce state for this api_key
+        key = api_key or ""
+        with BitfinexSpotApi._registry_lock:
+            if key not in BitfinexSpotApi._shared_nonce_locks:
+                BitfinexSpotApi._shared_nonce_locks[key] = threading.Lock()
+                BitfinexSpotApi._shared_last_nonces[key] = 0
+        self._shared_lock = BitfinexSpotApi._shared_nonce_locks[key]
+        self._shared_nonce_key = key
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     def _sign(self, params: dict, path: str) -> dict:
         """Return signed headers for authenticated requests (HMAC-SHA384)."""
         # BFX requires strictly increasing nonce; wall-clock alone collides
         # within OS timer granularity (or across processes sharing the key).
-        with self._nonce_lock:
-            nonce = max(self._last_nonce + 1, int(time.time() * 1_000_000))
-            self._last_nonce = nonce
+        # The counter is class-level shared per api_key so concurrent SDK
+        # instances never emit interleaved nonces.
+        with self._shared_lock:
+            nonce = max(BitfinexSpotApi._shared_last_nonces[self._shared_nonce_key] + 1,
+                        int(time.time() * 1_000_000))
+            BitfinexSpotApi._shared_last_nonces[self._shared_nonce_key] = nonce
         body = json.dumps(params) if params else ""
         signature_payload = f"/api{path}{nonce}{body}"
         signature = hmac.new(

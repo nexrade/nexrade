@@ -85,7 +85,7 @@ class WeexSpotSdk(Base):
             self.timeout, proxies=self.proxies, save_header=self.save_header)
 
         if self.create_symbol_details:
-            self.symbol_details = self.get_precision()
+            self.load_symbols()
 
     def is_success(self, json):
         if not isinstance(json, dict):

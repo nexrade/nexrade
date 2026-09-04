@@ -78,7 +78,8 @@ class BinanceFutureSdk(Base):
             self.timeout, proxies=self.proxies,
             testnet=self.testnet
         )
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = config.get('is_hedge_mode', False)  # Binance one-way mode by default
 
     def is_success(self, json):

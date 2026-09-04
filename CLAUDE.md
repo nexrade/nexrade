@@ -106,6 +106,14 @@ Each aggregator class is a multi-exchange orchestrator:
   forward `config.get('testnet', False)` to both `session_unauth` and
   `session_auth`. Testnet flag is a no-op for exchanges without a real
   testnet endpoint (same URL is used).
+- **Symbol precision loads via `Base.load_symbols()`** — never assign
+  `self.symbol_details` in an SDK. `Base.__init__` sets it to `{}`; the
+  `__init__` ends with `if self.create_symbol_details: self.load_symbols()`.
+  `load_symbols()` calls the SDK's `get_precision()`, is idempotent once
+  populated (`force_reload=True` to re-fetch), leaves a failed fetch
+  retryable, and coerces error sentinels to `{}` so the attribute is always
+  a dict. It's also callable lazily, so a caller needing precision can pay
+  the fetch cost on demand instead of at construction.
 
 ### Caching layer
 
@@ -160,6 +168,8 @@ If hand-rolling:
 5. `_default_handle_error`: extend with exchange-specific non-retryable
    error patterns. Common inherited patterns: `insufficient balance`,
    `position size`, `not found`.
+6. End `__init__` with `if self.create_symbol_details: self.load_symbols()`
+   — don't assign `self.symbol_details` yourself.
 
 ## Release process (from CONTRIBUTING.md)
 

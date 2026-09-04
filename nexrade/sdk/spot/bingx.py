@@ -79,8 +79,8 @@ class BingXSpotSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = BingXSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet, save_header=self.save_header)
         self.session_auth = BingXSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet, save_header=self.save_header)
-        if self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, json):
         # BingX envelope: {"code": 0, ...} -> success, non-zero code -> error.

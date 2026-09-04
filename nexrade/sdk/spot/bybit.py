@@ -43,7 +43,10 @@ class BybitSpotSdk(Base):
         self.error_waiting = config.get('error_waiting', self.error_waiting)
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
-        self.testnet = config.get('testnet', False) 
+        self.testnet = config.get('testnet', False)
+        # Opt-in: correct signed timestamps against Bybit's server clock to
+        # avoid retCode 10002 on a drifting machine. Off = original behavior.
+        self.enable_time_sync = config.get('enable_time_sync', False)
         self._delays={
             'get_bid_ask' : 1,
             'get_orderbook' : 1,
@@ -65,10 +68,10 @@ class BybitSpotSdk(Base):
         self.market_type = 'SPOT'
         self.exchange = EXCHANGE
         self.qtyPrecisions = {}
-        self.session_unauth = BybitSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet)
-        self.session_auth = BybitSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
-        if  self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        self.session_unauth = BybitSpotApi("", "", self.timeout, scraping=self.scraping, testnet=self.testnet, enable_time_sync=self.enable_time_sync)
+        self.session_auth = BybitSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet, enable_time_sync=self.enable_time_sync)
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, json):
         if not json or not isinstance(json, dict):

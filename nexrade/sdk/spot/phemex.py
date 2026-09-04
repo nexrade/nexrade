@@ -68,8 +68,8 @@ class PhemexSpotSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = PhemexSpotApi("", "", scraping=self.scraping, save_header=self.save_header, testnet=self.testnet)
         self.session_auth = PhemexSpotApi(self.api_key, self.secret, scraping=self.scraping, proxies=self.proxies, save_header=self.save_header, testnet=self.testnet)
-        if self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, json):
         """Check if API response is successful"""

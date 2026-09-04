@@ -71,7 +71,8 @@ class CryptocomFutureSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = CryptocomFutureApi("", "", timeout=self.timeout, scraping=self.scraping, proxies=self.proxies, testnet=self.testnet)
         self.session_auth = CryptocomFutureApi(self.api_key, self.secret, timeout=self.timeout, scraping=self.scraping, proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = False
 
     def is_success(self, json):

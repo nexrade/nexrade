@@ -68,8 +68,11 @@ class LBankSpotSdk(Base):
         self.session_auth = LBankSpotApi(self.api_key, self.secret, self.timeout,
             proxies=self.proxies, save_header=self.save_header, testnet=self.testnet)
 
+        # Precision loading is intentionally left disabled for LBank
+        # (get_precision returns hardcoded 8-decimal defaults, so eager
+        # loading buys nothing). Re-enable with:
         # if self.create_symbol_details:
-        #     self.symbol_details = self.get_precision()
+        #     self.load_symbols()
 
     def is_success(self, json):
         if json is None:

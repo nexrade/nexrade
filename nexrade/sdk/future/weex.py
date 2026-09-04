@@ -90,7 +90,8 @@ class WeexFutureSdk(Base):
         self.session_auth = WeexFutureApi(
             self.api_key, self.secret, self.passphrase,
             self.timeout, proxies=self.proxies)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # WEEX is always one-way (no ``positionSide`` parameter anywhere in
         # the v2 docs), so is_hedge_mode is hardcoded False like XT/Phemex
         # where the exchange offers no alternative mode.

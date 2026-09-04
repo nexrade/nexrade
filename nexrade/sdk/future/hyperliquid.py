@@ -68,7 +68,8 @@ class HyperliquidFutureSdk(Base):
         # Symbol to asset ID mapping (will be populated from metadata)
         self.symbol_to_asset = {}
         self.asset_to_symbol = {}
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # Hyperliquid has no hedge mode: clearinghouseState always reports
         # positions as {"type": "oneWay"} and the order schema has no
         # position-side field. One position per asset, full stop.

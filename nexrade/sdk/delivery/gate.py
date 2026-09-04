@@ -38,6 +38,7 @@ class GateDeliverySdk(Base):
         self.proxies= config.get('proxies',{})
         self.scraping = config.get('scraping',requests)
         self.handle_error = config.get('handle_error',None) or self._default_handle_error
+        self.create_symbol_details = config.get('create_symbol_details', False)
         self._delays={
             'get_bid_ask' : 10,
             'get_orderbook' : 1,
@@ -61,7 +62,8 @@ class GateDeliverySdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = GateDeliveryApi("","",self.timeout,scraping=self.scraping)
         self.session_auth = GateDeliveryApi(self.api_key,self.secret,self.timeout,proxies=self.proxies)
-        self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self,json):
         # Gate.io specific success checks

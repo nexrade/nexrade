@@ -73,7 +73,7 @@ class ToobitSpotSdk(Base):
                                           save_header=self.save_header, testnet=self.testnet)
 
         if self.create_symbol_details:
-            self.symbol_details = self.get_precision()
+            self.load_symbols()
 
     # ── Core helpers ──────────────────────────────────────────────────────────
 

@@ -44,6 +44,9 @@ class BybitFutureSdk(Base):
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
+        # Opt-in: correct signed timestamps against Bybit's server clock to
+        # avoid retCode 10002 on a drifting machine. Off = original behavior.
+        self.enable_time_sync = config.get('enable_time_sync', False)
         self._delays = {
             'get_bid_ask': 1,
             'get_orderbook': 1,
@@ -67,10 +70,11 @@ class BybitFutureSdk(Base):
         self.redis_cache = resolve_cache(config)
         self.qtyPrecisions = {}
         self.session_unauth = BybitFutureApi("", "", "", self.timeout, scraping=self.scraping,
-            testnet=self.testnet)
+            testnet=self.testnet, enable_time_sync=self.enable_time_sync)
         self.session_auth = BybitFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
-            testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+            testnet=self.testnet, enable_time_sync=self.enable_time_sync)
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
@@ -128,7 +132,7 @@ class BybitFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'category': 'linear', 'settleCoin': 'USDT'}
+            params = {'category': 'linear', 'settleCoin': 'USDT' , 'limit':200}
             response = self.session_auth.get_positions(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''), response, 30)
@@ -599,7 +603,7 @@ class BybitFutureSdk(Base):
 
     def get_precision(self):
         try:
-            params = {'category': 'linear'}
+            params = {'category': 'linear', 'limit': 1000}
             response = self.session_unauth.get_instruments_info(params)
             if self.is_success(response):
                 symbol_details = {}

@@ -80,7 +80,8 @@ class BitmartFutureSdk(Base):
             testnet=self.testnet)
         self.session_auth = BitmartFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
             testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = False  # BitMart uses one-way mode by default
 
     def is_success(self, json):

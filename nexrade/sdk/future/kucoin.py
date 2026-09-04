@@ -71,7 +71,8 @@ class KuCoinFutureSdk(Base):
             testnet=self.testnet)
         self.session_auth = KuCoinFutureApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,
             testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):

@@ -83,7 +83,7 @@ class UpbitSpotSdk(Base):
         self.session_auth = UpbitSpotApi(self.api_key, self.secret, self.timeout, proxies=self.proxies, testnet=self.testnet)
 
         if self.create_symbol_details:
-            self.symbol_details = self.get_precision()
+            self.load_symbols()
 
     def reformat_symbol(self, symbol: str) -> str:
         """Convert unified ``BTCKRW`` → Upbit wire ``KRW-BTC``.

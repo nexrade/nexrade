@@ -75,8 +75,8 @@ class KuCoinSpotSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = KuCoinApi("", "", "", self.timeout, scraping=self.scraping,save_header=self.save_header, testnet=self.testnet)
         self.session_auth = KuCoinApi(self.api_key, self.secret, self.passphrase, self.timeout, proxies=self.proxies,save_header=self.save_header, testnet=self.testnet)
-        if self.create_symbol_details == True:
-            self.symbol_details = self.get_precision()
+        if self.create_symbol_details:
+            self.load_symbols()
 
     def is_success(self, response):
         """Check if the response indicates success"""

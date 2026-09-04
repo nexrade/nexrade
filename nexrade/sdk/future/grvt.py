@@ -78,7 +78,8 @@ class GrvtFutureSdk(Base):
             testnet=self.testnet)
         self.session_auth = GrvtFutureApi(self.api_key, self.secret, self.passphrase, self.timeout,
             proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # GRVT perpetuals are single-position (one-way) per sub-account per
         # instrument — there is no hedge/dual-position mode on this exchange.
         self.is_hedge_mode = False

@@ -142,7 +142,8 @@ class BitrueFutureSdk(Base):
                                               testnet=self.testnet)
         self.session_auth = BitrueFutureApi(self.api_key, self.secret, None, self.timeout,
                                             proxies=self.proxies, testnet=self.testnet)
-        self.symbol_details = self.get_precision() if self.create_symbol_details else {}
+        if self.create_symbol_details:
+            self.load_symbols()
         # Bitrue is one-way per contract: an order carries `open=OPEN/CLOSE`
         # and there is no positionSide/hedge parameter anywhere in the API,
         # nor any endpoint to switch position mode. Hardcoded like

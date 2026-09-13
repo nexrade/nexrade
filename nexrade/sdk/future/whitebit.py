@@ -697,23 +697,39 @@ class WhiteBitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        markets = symbol_details if isinstance(symbol_details, list) else symbol_details.get('result', [])
-        for info in markets:
-            if not isinstance(info, dict):
-                continue
-            if not info.get('tradesEnabled', True):
-                continue
-            name = info.get('name') or info.get('ticker_id')
-            if not name:
-                continue
-            if info.get('type') != 'futures':
-                continue
+    def get_precision(self, symbol=None, delay=999):
+        """Tradeable futures markets keyed by the canonical symbol.
+
+        Keys are derived from the native market name: strip the ``_PERP``
+        tail and separators; a plain ``USD`` tail becomes ``USDT`` so the
+        key lands on the canonical caller form (BTCUSDT), which
+        ``reformat_symbol`` maps back to the native name.
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            s = str(native or '').upper()
+            for suffix in ('_PERP', '-PERP'):
+                if s.endswith(suffix):
+                    s = s[:-len(suffix)]
+                    break
+            s = s.replace('_', '').replace('-', '')
+            if s.endswith('USD'):
+                s += 'T'
+            elif not s.endswith(('USDT', 'USDC')):
+                # Whitebit perp names carry only the base asset
+                # (BTC_PERP) — the contracts are USDT-margined, so land
+                # on the canonical caller form (BTCUSDT).
+                s += 'USDT'
+            return s
+
+        def _process_symbol_info(info):
             stock_prec = info.get('stockPrec', 0)
             money_prec = info.get('moneyPrec', 0)
             try:
@@ -733,7 +749,7 @@ class WhiteBitFutureSdk(Base):
                 max_amount = None
             min_step_qty = 10 ** -qty_precision
             min_step_price = 10 ** -price_precision
-            config[name] = {
+            return {
                 'pricePrecision': price_precision,
                 'qtyPrecision': qty_precision,
                 'minStepPrice': min_step_price,
@@ -745,7 +761,55 @@ class WhiteBitFutureSdk(Base):
                 'maxtradingQty': max_amount,
                 'minQty': min_amount,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                if not info.get('tradesEnabled', True):
+                    continue
+                native = info.get('name') or info.get('ticker_id')
+                if not native:
+                    continue
+                if info.get('type') != 'futures':
+                    continue
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not self.is_success(symbol_details):
+            return config
+        items = symbol_details if isinstance(symbol_details, list) else symbol_details.get('result', [])
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        # The canonical caller form can differ from the derived key (e.g.
+        # BTCUSDT vs the exchange-native BTC_PERP) — fall back to native
+        # equality via the SDK's own symbol reformatting.
+        reformat = self.reformat_symbol
+        wanted_native = reformat(wanted)
+        for key, native, entry in _entries():
+            if reformat(str(native).upper()) == wanted_native:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

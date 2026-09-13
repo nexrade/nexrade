@@ -637,18 +637,22 @@ self._user_key(''), response, 30,
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        for item in symbol_details.get('symbols', []):
-            if item.get('contractType') != 'PERPETUAL':
-                continue
-            if item.get('status') != 'TRADING':
-                continue
-            symbol = item['symbol']
+    def get_precision(self, symbol=None, delay=999):
+        """Precision map for trading perpetuals, keyed by the unified
+        symbol (BTCUSDT — Binance's native form already is that).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(item):
             tick_size = '0'
             step_size = '0'
             min_qty = 0.0
@@ -664,7 +668,7 @@ self._user_key(''), response, 30,
                     max_qty = float(f.get('maxQty', 0) or 0)
                 elif ftype == 'MIN_NOTIONAL':
                     min_notional = float(f.get('notional', 0) or 0)
-            config[symbol] = {
+            return {
                 'pricePrecision': int(item.get('pricePrecision', 0)),
                 'qtyPrecision': int(item.get('quantityPrecision', 0)),
                 'minStepPrice': float(tick_size),
@@ -676,7 +680,42 @@ self._user_key(''), response, 30,
                 'maxtradingQty': max_qty if max_qty > 0 else None,
                 'minQty': min_qty,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if info.get('contractType') != 'PERPETUAL':
+                    continue
+                if info.get('status') != 'TRADING':
+                    continue
+                native = info.get('symbol', '')
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        items = [s for s in symbol_details.get('symbols', []) if isinstance(s, dict)]
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

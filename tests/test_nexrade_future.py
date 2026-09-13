@@ -2598,3 +2598,137 @@ def test_poloniex_orderbook_normalize() -> None:
         pytest.skip("poloniex orderbook unavailable")
     assert len(book["bids"]) > 0 and len(book["asks"]) > 0
     assert book["bids"][0][0] < book["asks"][0][0]
+
+
+# ── MEXC futures precision ──────────────────────────────────────────────
+
+# Live-shaped payloads (contract.mexc.com, 2026-09-14). The detail endpoint
+# carries NO price field at all (no lastPrice/indexPrice on any of the ~1192
+# contracts), so mintradeUSDT has to be priced off the ticker's ``bid1`` —
+# which is a BARE FLOAT here, not the nested spot book shape.
+_MEXC_CONTRACTS = {'success': True, 'code': 0, 'data': [
+    {'symbol': 'BTC_USDT', 'contractSize': 0.0001, 'minVol': 1, 'maxVol': 400000,
+     'volUnit': 1, 'volScale': 0, 'priceUnit': 0.1, 'priceScale': 1,
+     'minLeverage': 1, 'maxLeverage': 500, 'apiAllowed': True},
+    {'symbol': 'SHIB_USDT', 'contractSize': 1000, 'minVol': 1, 'maxVol': 150000000,
+     'volUnit': 1, 'volScale': 0, 'priceUnit': 1e-09, 'priceScale': 9,
+     'minLeverage': 1, 'maxLeverage': 300, 'apiAllowed': False},
+    # No bid (book is empty) — must fall back to lastPrice.
+    {'symbol': 'NEW_USDT', 'contractSize': 1, 'minVol': 10, 'maxVol': None,
+     'volUnit': 1, 'volScale': 0, 'priceUnit': 0.001, 'priceScale': 3,
+     'minLeverage': 1, 'maxLeverage': 50, 'apiAllowed': True},
+]}
+_MEXC_TICKERS = {'success': True, 'code': 0, 'data': [
+    {'symbol': 'BTC_USDT', 'lastPrice': 77743.2, 'bid1': 77743.1, 'ask1': 77743.2},
+    {'symbol': 'SHIB_USDT', 'lastPrice': 5.238e-06, 'bid1': 5.236e-06, 'ask1': 5.237e-06},
+    {'symbol': 'NEW_USDT', 'lastPrice': 2.5, 'bid1': 0, 'ask1': 2.5},
+]}
+
+
+def _mexc_future_sdk(monkeypatch, contracts=_MEXC_CONTRACTS, tickers=_MEXC_TICKERS):
+    from nexrade.sdk.future.mexc import MexcFutureSdk
+
+    sdk = MexcFutureSdk({'enable_cache': False, 'is_show_error': False})
+    monkeypatch.setattr(sdk, 'get_symbol_details', lambda delay=-1: contracts)
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay=-1: tickers)
+    return sdk
+
+
+def test_mexc_precision_mintradeUSDT_is_quote_notional(monkeypatch) -> None:
+    """``mintradeUSDT`` is the minimum order value in USDT, not a contract count.
+
+    It used to be ``minVol x contractSize`` (a base quantity) — 0.0001 for
+    BTC_USDT — which read as a 0.0001 USDT floor and let every undersized
+    order through the notional check. The base quantity now lives in
+    ``mintradingQty`` (the same unit ``maxtradingQty`` reports) and the USDT
+    field is that quantity priced off the live bid.
+    """
+    sdk = _mexc_future_sdk(monkeypatch)
+    precision = sdk.get_precision()
+
+    btc = precision['BTCUSDT']
+    assert btc['mintradingQty'] == pytest.approx(0.0001)      # 1 contract x 0.0001
+    assert btc['mintradeUSDT'] == pytest.approx(7.77431)      # 0.0001 x 77743.1 bid
+    assert btc['maxtradingQty'] == pytest.approx(40.0)        # 400000 x 0.0001
+    assert btc['sizeMultiplier'] == pytest.approx(0.0001)
+    # maxtradingQty is already base units, so the max position notional is
+    # qty x bid. The maxtradingQty / sizeMultiplier x price reading (a
+    # contract count x a per-coin price) is 1/contractSize off — 3.1e10 here.
+    assert btc['maxPositionUSDT'] == pytest.approx(40.0 * 77743.1)
+    assert btc['maxPositionUSDT'] < 1e7
+
+    shib = precision['SHIBUSDT']
+    assert shib['mintradingQty'] == pytest.approx(1000.0)     # 1 contract x 1000
+    assert shib['mintradeUSDT'] == pytest.approx(0.005236)
+    assert shib['allowTradingAPI'] is False                   # apiAllowed=False
+    # contractSize 1000 -> the wrong reading would be 1000x too SMALL here.
+    assert shib['maxPositionUSDT'] == pytest.approx(1.5e11 * 5.236e-06)
+
+    # No bid on the book -> lastPrice, so the notional is still real.
+    new = precision['NEWUSDT']
+    assert new['mintradingQty'] == pytest.approx(10.0)
+    assert new['mintradeUSDT'] == pytest.approx(25.0)
+    assert new['maxtradingQty'] is None
+    assert new['maxPositionUSDT'] == 0.0                    # maxVol missing
+
+
+def test_mexc_precision_takes_symbol_and_delay_like_spot(monkeypatch) -> None:
+    """Signature parity with ``nexrade.sdk.spot.mexc.get_precision``.
+
+    Call sites pass the unified ``BTCUSDT`` while the contract list is keyed
+    ``BTC_USDT``, so the single-symbol path has to reformat — and the output
+    key is the unified form too (no underscore), matching the spot SDK. A
+    symbol that is
+    not listed returns an empty map (public methods never raise), and a dead
+    contract feed or ticker feed must not blow up the caller.
+    """
+    import inspect
+
+    from nexrade.sdk.future.mexc import MexcFutureSdk
+    from nexrade.sdk.spot.mexc import MexcSpotSdk
+
+    assert (list(inspect.signature(MexcFutureSdk.get_precision).parameters)
+            == list(inspect.signature(MexcSpotSdk.get_precision).parameters))
+
+    sdk = _mexc_future_sdk(monkeypatch)
+    assert list(sdk.get_precision('BTCUSDT')) == ['BTCUSDT']
+    assert list(sdk.get_precision('btc_usdt')) == ['BTCUSDT']
+    assert list(sdk.get_precision('BTC_USDT')) == ['BTCUSDT']
+    assert sdk.get_precision('BTCUSDT')['BTCUSDT'] == sdk.get_precision()['BTCUSDT']
+    assert sdk.get_precision('NOTACOINUSDT') == {}
+
+    # log_error can hand back None; is_success(None) would TypeError.
+    assert _mexc_future_sdk(monkeypatch, contracts=None).get_precision() == {}
+    assert _mexc_future_sdk(monkeypatch, contracts=sdk.error_message).get_precision() == {}
+
+    # Ticker feed down -> quantities/precision still populate, notional 0.0
+    # (permissive: a missing price must not invent a floor that blocks orders).
+    unpriced = _mexc_future_sdk(monkeypatch, tickers=sdk.error_message).get_precision()
+    assert unpriced['BTCUSDT']['mintradingQty'] == pytest.approx(0.0001)
+    assert unpriced['BTCUSDT']['mintradeUSDT'] == 0.0
+    assert unpriced['BTCUSDT']['maxPositionUSDT'] == 0.0
+    assert unpriced['BTCUSDT']['maxtradingQty'] == pytest.approx(40.0)  # qty is not priced
+
+
+@pytest.mark.integration
+def test_mexc_precision_live_min_notional_reconciles_with_bid() -> None:
+    """Live check: mintradeUSDT == mintradingQty x bid for real contracts."""
+    sdk = nexrade.future_exchange("mexc")
+    precision = sdk.get_precision()
+    assert len(precision) > 500
+    btc = precision['BTCUSDT']
+    assert btc['mintradingQty'] == pytest.approx(btc['sizeMultiplier'])  # minVol == 1
+    assert btc['mintradeUSDT'] > 1  # was 0.0001 when it held the contract qty
+
+    tickers = sdk.get_tickers(9999)
+    bid = {t['symbol']: t for t in tickers['data']}['BTC_USDT']['bid1']
+    assert btc['mintradeUSDT'] == pytest.approx(btc['mintradingQty'] * bid, rel=0.01)
+    # The same bid prices the max: 40 BTC, not 400000 "contracts as coins".
+    assert btc['maxPositionUSDT'] == pytest.approx(btc['maxtradingQty'] * bid, rel=0.01)
+    assert btc['maxPositionUSDT'] > btc['mintradeUSDT']
+
+    single = sdk.get_precision('BTCUSDT')
+    assert list(single) == ['BTCUSDT']
+    assert single['BTCUSDT']['mintradingQty'] == btc['mintradingQty']
+    assert single['BTCUSDT']['maxPositionUSDT'] == pytest.approx(
+        btc['maxPositionUSDT'], rel=0.01)

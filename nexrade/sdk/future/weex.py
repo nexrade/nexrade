@@ -583,40 +583,43 @@ class WeexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
+    def get_precision(self, symbol=None, delay=999):
         """Normalize v2 contract specs into the standard precision dict.
 
         Each WEEX contract has ``size_increment`` (qty step), ``tick_size``
         (price step), ``minOrderSize`` / ``maxOrderSize``, ``minLeverage`` /
-        ``maxLeverage`` and ``quote_currency``. We ignore perpetuals with
-        ``forwardContractFlag=true`` (different settlement) and use the
-        documented leverage range. ``tick_size`` and ``size_increment`` are
-        string floats; ``decimals_from_step`` recovers the decimal place.
+        ``maxLeverage`` and ``quote_currency``. ``forwardContractFlag`` is
+        NOT filtered — live listings set it on every contract (compliance
+        field), so skipping on it would empty the whole map. ``tick_size``
+        and ``size_increment`` are string floats; ``decimals_from_step``
+        recovers the decimal place.
+
+        Keys are unified (BTCUSDT — the native ``cmt_btcusdt`` loses its
+        prefix and case), matching what ``reformat_symbol`` accepts.
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
         """
-        config = {}
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        if not self.is_success(symbol_details):
-            return config
-        items = symbol_details if isinstance(symbol_details, list) else (
-            symbol_details.get("data", []) if isinstance(symbol_details, dict) else [])
-        for info in items:
-            if not isinstance(info, dict):
-                continue
-            if info.get("forwardContractFlag"):
-                # Forward contracts use different settlement; skip.
-                continue
-            sym = info.get("symbol")
-            if not sym:
-                continue
+        def _precision_key(native):
+            s = str(native or '').upper()
+            if s.startswith('CMT_'):
+                s = s[len('CMT_'):]
+            return s.replace('_', '').replace('-', '')
+
+        def _process_symbol_info(info):
             try:
                 tick_size = float(info.get("tick_size", 0))
                 size_inc = float(info.get("size_increment", 0))
                 price_prec = common.decimals_from_step(tick_size) if tick_size else 0
                 qty_prec = common.decimals_from_step(size_inc) if size_inc else 0
             except Exception:
-                continue
-            config[sym] = {
+                raise ValueError("bad step field")
+            return {
                 "pricePrecision": price_prec,
                 "qtyPrecision": qty_prec,
                 "minStepPrice": float(info.get("tick_size", 0) or 0),
@@ -627,7 +630,41 @@ class WeexFutureSdk(Base):
                 "maxLever": int(info.get("maxLeverage", 100) or 100),
                 "maxtradingQty": float(info.get("maxOrderSize", 0) or 0) or None,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get("symbol")
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not self.is_success(symbol_details):
+            return config
+        items = symbol_details if isinstance(symbol_details, list) else (
+            symbol_details.get("data", []) if isinstance(symbol_details, dict) else [])
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

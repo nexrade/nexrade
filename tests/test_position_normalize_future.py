@@ -585,11 +585,9 @@ def test_my_position_normalize_okx_e2e() -> None:
     out = sdk.my_position_normalize()
     assert len(out) == 1
     _validate_schema(out[0], 'OkxFutureSdk')
-    # clean_symbol strips the '-' in 'BTC-USDT-SWAP' but keeps the 'SWAP'
-    # suffix — that's the unified symbol for OKX under the existing
-    # symbol_keys=('instId',) override. (The OKX SDK doesn't strip the
-    # '-SWAP' suffix before normalize.)
-    assert out[0]['symbol'] == 'BTCUSDTSWAP'
+    # The OKX SDK strips the '-SWAP' suffix BEFORE clean_symbol (v0.2.8 fix —
+    # "BTCUSDTSWAP" was bogus), so the unified symbol is plain 'BTCUSDT'.
+    assert out[0]['symbol'] == 'BTCUSDT'
     assert out[0]['side'] == 'short'  # negative pos → short via side_from_sign
     assert out[0]['contracts'] == 0.4
     assert out[0]['marginMode'] == 'cross'

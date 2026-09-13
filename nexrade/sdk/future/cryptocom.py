@@ -634,26 +634,41 @@ class CryptocomFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
+    def get_precision(self, symbol=None, delay=999):
+        """Tradable perpetual swaps keyed by the canonical symbol.
+
+        Keys are derived from the native ``BTCUSD-PERP`` form: strip the
+        ``-PERP`` tail and separators, and a plain ``USD`` tail becomes
+        ``USDT`` (crypto.com quotes its linear perps in USD; callers pass
+        BTCUSDT, which ``reformat_symbol`` maps back to ``BTCUSD-PERP``).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        ``mintradeUSDT`` is priced off the ticker feed (bid x qty tick);
+        the ticker call always uses the long TTL — it only prices notionals.
+        """
+        def _precision_key(native):
+            s = str(native or '').upper()
+            for suffix in ('-PERP', '_PERP'):
+                if s.endswith(suffix):
+                    s = s[:-len(suffix)]
+                    break
+            s = s.replace('-', '').replace('_', '')
+            if s.endswith('USD'):
+                s += 'T'
+            return s
+
         def create_symbol_lookup(tickers):
-            return {item.get('i'): item for item in tickers.get('result', {}).get('data', [])}
+            return {item.get('i'): item for item in
+                    (tickers.get('result') or {}).get('data', [])
+                    if isinstance(item, dict)}
 
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        symbol_lookup = {}
-        tickers = self.get_tickers(9999)
-        if self.is_success(tickers):
-            symbol_lookup = create_symbol_lookup(tickers)
-
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        for info in symbol_details.get('result', {}).get('data', []):
-            if info.get('inst_type') != 'PERPETUAL_SWAP':
-                continue
-            if not info.get('tradable', False):
-                continue
-            symbol = info.get('symbol')
+        def _process_symbol_info(info, ticker):
             price_tick = info.get('price_tick_size', '0')
             qty_tick = info.get('qty_tick_size', '0')
             try:
@@ -669,13 +684,12 @@ class CryptocomFutureSdk(Base):
             except Exception:
                 max_lever = 1
             qty_tick_f = float(qty_tick) if qty_tick else 0
-            ticker = symbol_lookup.get(symbol, {})
             try:
                 bid_price = float(ticker.get('b') or 0)
             except Exception:
                 bid_price = 0
             min_trade_usdt = bid_price * qty_tick_f
-            config[symbol] = {
+            return {
                 'mintradeUSDT': min_trade_usdt if min_trade_usdt > 0 else 0,
                 'minLever': 1,
                 'maxLever': max_lever,
@@ -686,7 +700,57 @@ class CryptocomFutureSdk(Base):
                 'pricePrecision': price_precision,
                 'sizeMultiplier': qty_tick_f,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                if info.get('inst_type') != 'PERPETUAL_SWAP':
+                    continue
+                if not info.get('tradable', False):
+                    continue
+                native = info.get('symbol') or ''
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info, symbol_lookup.get(native, {}))
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        items = (symbol_details.get('result') or {}).get('data', [])
+        symbol_lookup = {}
+        tickers = self.get_tickers(9999)
+        if isinstance(tickers, dict) and self.is_success(tickers):
+            symbol_lookup = create_symbol_lookup(tickers)
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        # The canonical caller form can differ from the derived key (e.g.
+        # BTCUSDT vs the exchange-native BTCUSD-PERP) — fall back to native
+        # equality via the SDK's own symbol reformatting.
+        reformat = self.reformat_symbol
+        wanted_native = reformat(wanted)
+        for key, native, entry in _entries():
+            if reformat(str(native).upper()) == wanted_native:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

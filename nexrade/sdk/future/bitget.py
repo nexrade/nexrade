@@ -594,25 +594,31 @@ class BitgetFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
+    def get_precision(self, symbol=None, delay=999):
+        """Precision map keyed by the unified symbol (BTCUSDT — Bitget's
+        instId already is that).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        ``mintradeUSDT`` is priced off the ticker feed (bid x minTradeNum),
+        falling back to the exchange's own minTradeUSDT when that exceeds 5;
+        the ticker call always uses the long TTL — it only prices notionals.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
         def create_symbol_lookup(tickers):
-            return {item['symbol']: item for item in tickers.get('data', [])}
+            return {item['symbol']: item for item in (tickers.get('data') or [])
+                    if isinstance(item, dict) and item.get('symbol')}
 
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        symbol_lookup = {}
-        tickers = self.get_tickers(9999)
-        if self.is_success(tickers):
-            symbol_lookup = create_symbol_lookup(tickers)
-
-        config = {}
-        if not self.is_success(symbol_details) or 'data' not in symbol_details:
-            return config
-        for info in symbol_details['data']:
-            symbol = info['symbol']
-            ticker = symbol_lookup.get(symbol, {})
+        def _process_symbol_info(info, ticker):
             minTradeUSDT = float(ticker.get('bidPr') or 0) * float(info['minTradeNum'])
-            config[symbol] = {
+            return {
                 "mintradeUSDT": minTradeUSDT if minTradeUSDT > 5 else float(info['minTradeUSDT']),
                 "minLever": info['minLever'],
                 "maxLever": info['maxLever'],
@@ -623,7 +629,45 @@ class BitgetFutureSdk(Base):
                 'pricePrecision': int(info['pricePlace']),
                 'sizeMultiplier': float(info['sizeMultiplier'])
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('symbol') or ''
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info, symbol_lookup.get(native, {}))
+                except (TypeError, ValueError, KeyError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details) \
+                or not isinstance(symbol_details.get('data'), list):
+            return config
+        items = symbol_details['data']
+        symbol_lookup = {}
+        tickers = self.get_tickers(9999)
+        if isinstance(tickers, dict) and self.is_success(tickers):
+            symbol_lookup = create_symbol_lookup(tickers)
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

@@ -326,34 +326,31 @@ class BitrueFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
+    def get_precision(self, symbol=None, delay=999):
         """Return ``{canonical_symbol: precision_dict}``.
 
         ``qtyPrecision`` is 0 and ``minStepQty`` is 1: order ``volume`` is a
         whole number of contracts. ``sizeMultiplier``/``contractSize`` carry
         the coins-per-contract so callers can convert a coin amount to
         contracts. ``nativeSymbol`` is the ``E-BTC-USDT`` form to send back.
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
         """
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        rows = symbol_details if isinstance(symbol_details, list) else symbol_details.get('data') or []
-        for info in rows:
-            if not isinstance(info, dict) or not info.get('symbol'):
-                continue
-            # status 0 = not tradeable.
-            if info.get('status') is not None and int(info.get('status') or 0) != 1:
-                continue
+        def _precision_key(native):
+            return self.canonical_symbol(native) if native else ''
+
+        def _process_symbol_info(info):
             native = info['symbol']
-            try:
-                multiplier = float(info.get('multiplier') or 1)
-                price_precision = int(info.get('pricePrecision') or 0)
-            except (TypeError, ValueError):
-                continue
+            multiplier = float(info.get('multiplier') or 1)
+            price_precision = int(info.get('pricePrecision') or 0)
             self._multipliers[native] = multiplier
-            config[self.canonical_symbol(native)] = {
+            return {
                 'mintradeUSDT': float(info.get('minOrderMoney') or 0),
                 # Bitrue's contracts feed carries no leverage range; the
                 # documented bound for /fapi/v2/level_edit is 1..125. Real
@@ -372,7 +369,43 @@ class BitrueFutureSdk(Base):
                 'nativeSymbol': native,
                 'contractType': info.get('type'),
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict) or not info.get('symbol'):
+                    continue
+                # status 0 = not tradeable.
+                if info.get('status') is not None and int(info.get('status') or 0) != 1:
+                    continue
+                native = info['symbol']
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not self.is_success(symbol_details):
+            return config
+        items = symbol_details if isinstance(symbol_details, list) else symbol_details.get('data') or []
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_orderbook(self, symbol, limit=100, delay=-1):
         if delay > 0:

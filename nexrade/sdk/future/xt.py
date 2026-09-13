@@ -671,53 +671,90 @@ class XtFutureSdk(Base):
         except Exception as e:
             return self.log_error(e) or []
 
-    def get_precision(self, symbol_details=None):
+    def get_precision(self, symbol=None, delay=999):
         """``dict[symbol -> precision_dict]`` keyed by unified symbol (``BTCUSDT``).
 
         XT reports ``pricePrecision`` and ``minStepPrice`` directly, but
         ``quantityPrecision`` is deprecated and always 0 — quantities are
-        integer *contract counts*. ``contractSize`` (base coin per contract) is
-        surfaced as ``sizeMultiplier`` so callers can convert a coin amount to
-        contracts. Max leverage comes from ``curMaxLeverage`` when present,
-        else ``initLeverage``.
+        integer *contract counts*. ``contractSize`` (base coin per contract)
+        is surfaced as ``sizeMultiplier`` so callers can convert a coin
+        amount to contracts. Max leverage comes from ``curMaxLeverage`` when
+        present, else ``initLeverage``.
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
         """
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
+        def _precision_key(native):
+            return self.clean_symbol(native) if native else ''
+
+        def _process_symbol_info(info, raw_symbol):
+            contract_size = float(info.get('contractSize') or 1)
+            min_step_price = float(info.get('minStepPrice') or 0)
+            max_lever = info.get('curMaxLeverage') or info.get('initLeverage') or 100
+            return {
+                'mintradeUSDT': float(info.get('minNotional') or 0),
+                'minLever': 1,
+                'maxLever': float(max_lever),
+                'maxtradingQty': float(info['maxLimitOrderQty']) if info.get('maxLimitOrderQty') else None,
+                'minStepQty': float(info.get('minQty') or 1),
+                'minStepPrice': min_step_price,
+                'qtyPrecision': int(info.get('quantityPrecision') or 0),
+                'pricePrecision': int(info.get('pricePrecision') or 0),
+                'sizeMultiplier': contract_size,
+                'contractSize': contract_size,
+                'minQty': float(info.get('minQty') or 1),
+                'nativeSymbol': raw_symbol,
+            }
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                try:
+                    if not info.get('tradeSwitch') or not info.get('isOpenApi'):
+                        continue
+                    if str(info.get('contractType', '')).upper() != 'PERPETUAL':
+                        continue
+                    raw_symbol = info.get('symbol')
+                except AttributeError:
+                    continue
+                if not raw_symbol:
+                    continue
+                key = _precision_key(raw_symbol)
+                if not key:
+                    continue
+                try:
+                    yield key, raw_symbol, _process_symbol_info(info, raw_symbol)
+                except (KeyError, ValueError, TypeError):
+                    continue
+
         config = {}
-        if not self.is_success(symbol_details):
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
             return config
         result = symbol_details.get('result') or {}
         symbols = result.get('symbols') if isinstance(result, dict) else result
-        for info in symbols or []:
-            try:
-                if not info.get('tradeSwitch') or not info.get('isOpenApi'):
-                    continue
-                if str(info.get('contractType', '')).upper() != 'PERPETUAL':
-                    continue
-                raw_symbol = info.get('symbol')
-                if not raw_symbol:
-                    continue
-                symbol = self.clean_symbol(raw_symbol)
-                contract_size = float(info.get('contractSize') or 1)
-                min_step_price = float(info.get('minStepPrice') or 0)
-                max_lever = info.get('curMaxLeverage') or info.get('initLeverage') or 100
-                config[symbol] = {
-                    'mintradeUSDT': float(info.get('minNotional') or 0),
-                    'minLever': 1,
-                    'maxLever': float(max_lever),
-                    'maxtradingQty': float(info['maxLimitOrderQty']) if info.get('maxLimitOrderQty') else None,
-                    'minStepQty': float(info.get('minQty') or 1),
-                    'minStepPrice': min_step_price,
-                    'qtyPrecision': int(info.get('quantityPrecision') or 0),
-                    'pricePrecision': int(info.get('pricePrecision') or 0),
-                    'sizeMultiplier': contract_size,
-                    'contractSize': contract_size,
-                    'minQty': float(info.get('minQty') or 1),
-                    'nativeSymbol': raw_symbol,
-                }
-            except (KeyError, ValueError, TypeError):
-                continue
-        return config
+        items = symbols or []
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     # ── Account ───────────────────────────────────────────────────────────
 

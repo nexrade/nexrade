@@ -641,24 +641,25 @@ class HTXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details) or 'data' not in symbol_details:
-            return config
-        for info in symbol_details['data']:
-            contract_code = info.get('contract_code')
-            if not contract_code:
-                continue
-            if info.get('contract_status') != 1:
-                continue
-            if info.get('business_type') and info.get('business_type') != 'swap':
-                continue
-            symbol = contract_code.replace('-', '')
+    def get_precision(self, symbol=None, delay=999):
+        """Swap contracts from the contract-details feed, keyed by the
+        unified symbol (BTCUSDT — the native BTC-USDT loses its hyphen).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('-', '').replace('_', '')
+
+        def _process_symbol_info(info, contract_code):
             price_tick = float(info.get('price_tick', 0))
             contract_size = float(info.get('contract_size', 0))
-            config[symbol] = {
+            return {
                 'pricePrecision': common.get_precision_float(price_tick) if price_tick else 0,
                 'qtyPrecision': 0,
                 'minStepPrice': price_tick,
@@ -670,7 +671,47 @@ class HTXFutureSdk(Base):
                 'maxtradingQty': None,
                 'contractCode': contract_code,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                contract_code = info.get('contract_code')
+                if not contract_code:
+                    continue
+                if info.get('contract_status') != 1:
+                    continue
+                if info.get('business_type') and info.get('business_type') != 'swap':
+                    continue
+                key = _precision_key(contract_code)
+                if not key:
+                    continue
+                try:
+                    yield key, contract_code, _process_symbol_info(info, contract_code)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details) \
+                or not isinstance(symbol_details.get('data'), list):
+            return config
+        items = symbol_details['data']
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

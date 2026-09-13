@@ -821,20 +821,26 @@ self._user_key(''), response, 30,
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not isinstance(symbol_details, dict):
-            return config
-        instruments = symbol_details.get('instruments', [])
-        for info in instruments:
+    def get_precision(self, symbol=None, delay=999):
+        """Kraken perpetual instruments, double-keyed.
+
+        Each linear perpetual (PF_*) is indexed by BOTH its Kraken-native
+        symbol (PF_XBTUSD) and the canonical form (BTCUSDT, via
+        ``unformat_symbol``). Inverse perpetuals (PI_*) are USD-margined and
+        behave differently; mapping them onto the canonical USDT key would
+        overwrite the linear entry, so they stay native-keyed only.
+
+        Mirrors ``nexrade.sdk.future.mexc.get_precision`` for lookups:
+        ``symbol=None`` returns everything; a single symbol (either key form)
+        returns just that entry, falling back to the cached PRECISIONS record
+        when the instruments feed has no match. Unknown symbols return ``{}``.
+        ``delay`` is the freshness window for the instruments feed.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(info):
             sym = info.get('symbol', '')
-            if not sym:
-                continue
-            # Only include perpetual (PF_*) and inverse perpetual (PI_*) for now.
-            if not (sym.startswith('PF_') or sym.startswith('PI_')):
-                continue
             tick_size = info.get('tickSize')
             contract_size = info.get('contractSize') or 1
             try:
@@ -852,7 +858,7 @@ self._user_key(''), response, 30,
                 max_lever = int(1 / float(initial_margin))
             else:
                 max_lever = 50
-            entry = {
+            return {
                 'pricePrecision': int(price_precision),
                 'qtyPrecision': int(qty_precision) if qty_precision >= 0 else 0,
                 'minStepPrice': float(tick_size) if tick_size is not None else 0,
@@ -863,13 +869,46 @@ self._user_key(''), response, 30,
                 'maxLever': max_lever,
                 'maxtradingQty': info.get('maxPositionSize'),
             }
-            config[sym] = entry  # always indexed by Kraken-native symbol
-            # Only map canonical (BTCUSDT-style) key for linear perpetuals (PF_*).
-            # Inverse perpetuals (PI_*) are USD-margined and behave differently;
-            # mapping them onto the canonical USDT key would overwrite the linear entry.
-            if sym.startswith('PF_'):
-                config[self.unformat_symbol(sym)] = entry
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                sym = info.get('symbol', '')
+                if not sym:
+                    continue
+                # Only include perpetual (PF_*) and inverse perpetual (PI_*) for now.
+                if not (sym.startswith('PF_') or sym.startswith('PI_')):
+                    continue
+                try:
+                    entry = _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+                yield str(sym), sym, entry  # always indexed by Kraken-native symbol
+                if sym.startswith('PF_'):
+                    # ...plus the canonical (BTCUSDT-style) key for linears.
+                    yield self.unformat_symbol(sym), sym, entry
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        items = symbol_details.get('instruments', [])
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

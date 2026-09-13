@@ -27,8 +27,7 @@ class BybitFutureApi:
     TIME_SYNC_INTERVAL = 60  # seconds between re-syncs against /v5/market/time
 
     def _sync_time_offset(self):
-        """Measure local-clock skew against Bybit server time (same approach
-        as ccxt's loadTimeDifference / pybit's enable_time_sync).
+        """Measure local-clock skew against Bybit server time.
 
         offset = server_ms − (before + after) / 2 — the round-trip midpoint
         cancels request latency. Signed timestamps then use local + offset,

@@ -35,6 +35,8 @@ _REGISTRY = {
     'bitrue': ('nexrade.sdk.future.bitrue', 'BitrueFutureSdk'),
     'weex': ('nexrade.sdk.future.weex', 'WeexFutureSdk'),
     'poloniex': ('nexrade.sdk.future.poloniex', 'PoloniexFutureSdk'),
+    'toobit': ('nexrade.sdk.future.toobit', 'ToobitFutureSdk'),
+    'hotcoin': ('nexrade.sdk.future.hotcoin', 'HotcoinFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs

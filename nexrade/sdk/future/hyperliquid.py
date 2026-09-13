@@ -152,29 +152,32 @@ class HyperliquidFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        """Get precision details for all symbols"""
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
+    def get_precision(self, symbol=None, delay=999):
+        """Get precision details for all symbols.
 
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
+        Hyperliquid's ``universe`` entries only expose name/szDecimals/
+        maxLeverage/onlyIsolated — there is no tickSize or minSize field.
+        Price precision is derived as (MAX_DECIMALS - szDecimals), where
+        MAX_DECIMALS is 6 for perpetuals, and the size step is 10**-szDecimals.
 
-        # Hyperliquid's `universe` entries only expose name/szDecimals/
-        # maxLeverage/onlyIsolated — there is no tickSize or minSize field.
-        # Price precision is derived as (MAX_DECIMALS - szDecimals), where
-        # MAX_DECIMALS is 6 for perpetuals, and the size step is 10**-szDecimals.
+        Keys are the native asset names (BTC, ETH — Hyperliquid universe
+        symbols carry no quote; that is also the form every other method
+        accepts here). Mirrors ``nexrade.sdk.future.mexc.get_precision``:
+        ``symbol=None`` returns every contract; a single symbol returns just
+        that entry, falling back to the cached PRECISIONS record when the
+        list has no match. Unknown symbols return ``{}``. ``delay`` is the
+        freshness window for the universe feed.
+        """
         MAX_DECIMALS = 6
-        universe = symbol_details.get('universe', [])
-        for idx, item in enumerate(universe):
-            symbol = item.get('name', '')
-            sz_decimals = int(item.get('szDecimals', 0))
+
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(item, sz_decimals):
             price_decimals = max(MAX_DECIMALS - sz_decimals, 0)
             step_qty = 10 ** (-sz_decimals) if sz_decimals > 0 else 1.0
             step_price = 10 ** (-price_decimals) if price_decimals > 0 else 1.0
-
-            config[symbol] = {
+            return {
                 'pricePrecision': price_decimals,
                 'qtyPrecision': sz_decimals,
                 'minStepPrice': step_price,
@@ -184,10 +187,43 @@ class HyperliquidFutureSdk(Base):
                 'minLever': 1,
                 'maxLever': int(item.get('maxLeverage', 50)),
                 'maxtradingQty': None,
-                'asset_id': idx
             }
 
-        return config
+        def _entries():
+            for idx, info in enumerate(items):
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('name', '')
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    entry = _process_symbol_info(info, int(info.get('szDecimals', 0)))
+                except (TypeError, ValueError):
+                    continue
+                entry['asset_id'] = idx
+                yield key, native, entry
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        items = symbol_details.get('universe', [])
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_price(self, symbol, is_ask=True, delay=-1):
         """Get current price (bid or ask) for a symbol"""

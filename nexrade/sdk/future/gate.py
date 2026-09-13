@@ -644,28 +644,75 @@ class GateFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
+    def get_precision(self, symbol=None, delay=999):
+        """Precision map keyed by the unified symbol (BTCUSDT — the native
+        BTC_USDT loses its underscore).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+
+        NOTE: the entry field spellings (``minTradeUSDT``,
+        ``maxTradingQty``, ``orderSizeMin``/``orderSizeMax``) are Gate's
+        historical ones — bots read them directly, so only the map keys are
+        unified here.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(info):
+            return {
+                'minTradeUSDT': float(info.get('quanto_multiplier', 1)) * float(info.get('index_price', 1)),
+                'minLever': int(info.get('leverage_min', 1)),
+                'maxLever': int(info.get('leverage_max', 100)),
+                'maxTradingQty': float(info.get('order_size_max', 1000000)),
+                'minStepQty': float(info.get('quanto_multiplier', 0.1)),
+                'minStepPrice': float(info.get('order_price_round', 0.1)),
+                'qtyPrecision': len(common.float_to_str(info.get('quanto_multiplier', '0.1')).split('.')[-1]),
+                'pricePrecision': len(common.float_to_str(info.get('order_price_round', '0.1')).split('.')[-1]),
+                'sizeMultiplier': float(info.get('quanto_multiplier', 1)),
+                'tickSize': float(info.get('tick_size', 0.1)),
+                'orderSizeMin': float(info.get('order_size_min', 1)),
+                'orderSizeMax': float(info.get('order_size_max', 1000000))
+            }
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('name', info.get('symbol', ''))
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
         config = {}
-        if self.is_success(symbol_details):
-            for info in symbol_details:
-                symbol = info.get('name', info.get('symbol', '')).replace('_', '')
-                config[symbol] = {
-                    'minTradeUSDT': float(info.get('quanto_multiplier', 1)) * float(info.get('index_price', 1)),
-                    'minLever': int(info.get('leverage_min', 1)),
-                    'maxLever': int(info.get('leverage_max', 100)),
-                    'maxTradingQty': float(info.get('order_size_max', 1000000)),
-                    'minStepQty': float(info.get('quanto_multiplier', 0.1)),
-                    'minStepPrice': float(info.get('order_price_round', 0.1)),
-                    'qtyPrecision': len(common.float_to_str(info.get('quanto_multiplier', '0.1')).split('.')[-1]),
-                    'pricePrecision': len(common.float_to_str(info.get('order_price_round', '0.1')).split('.')[-1]),
-                    'sizeMultiplier': float(info.get('quanto_multiplier', 1)),
-                    'tickSize': float(info.get('tick_size', 0.1)),
-                    'orderSizeMin': float(info.get('order_size_min', 1)),
-                    'orderSizeMax': float(info.get('order_size_max', 1000000))
-                }
-        return config
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, list) or not self.is_success(symbol_details):
+            return config
+        items = symbol_details
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

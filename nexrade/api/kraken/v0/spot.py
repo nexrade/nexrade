@@ -48,8 +48,7 @@ class KrakenSpotApi:
         """Measure local-clock skew against Kraken server time (public, no auth).
 
         offset = server_s − (before + after) / 2 in seconds; the round-trip
-        midpoint cancels request latency (same approach as ccxt's
-        loadTimeDifference). Nonces are then derived from the corrected clock
+        midpoint cancels request latency. Nonces are then derived from the corrected clock
         so a drifting OS clock no longer emits nonces below the last value
         the server saw (EAPI:Invalid nonce).
         """

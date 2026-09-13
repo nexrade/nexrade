@@ -148,6 +148,19 @@ class KuCoinFutureSdk(Base):
         # Convert USDT / USDC → add M
         return re.sub(r"(USDT|USDC)$", r"\1M", symbol)
 
+    def unformat_symbol(self, symbol):
+        """``XBTUSDTM`` -> ``BTCUSDT`` — inverse of :meth:`reformat_symbol`.
+
+        Strips the contract-lot ``M`` suffix (USDTM/USDCM only), maps the
+        base asset ``XBT`` back to ``BTC``, and removes any separators.
+        Idempotent on already-canonical input (BTCUSDT passes through).
+        """
+        s = str(symbol or '').upper()
+        if s.endswith('USDTM') or s.endswith('USDCM'):
+            s = s[:-1]
+        s = re.sub(r"^XBT(?=USDT|USDC|USD)", "BTC", s)
+        return s.replace('_', '').replace('-', '')
+
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
@@ -704,27 +717,71 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
+    def get_precision(self, symbol=None, delay=999):
+        """Precision map keyed by the unified symbol (BTCUSDT — derived
+        from the native XBTUSDTM: trailing M stripped, XBT mapped back to
+        BTC, matching ``reformat_symbol``).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return self.unformat_symbol(native)
+
+        def _process_symbol_info(info):
+            return {
+                'mintradeUSDT': float(info.get('multiplier', 1)) * float(info.get('indexPrice', 1)),
+                'minLever': 1,
+                'maxLever': float(info.get('maxLeverage', 100)),
+                'maxtradingQty': float(info.get('maxOrderQty', 1000000)),
+                'minStepQty': float(info.get('multiplier', 1)),
+                'minStepPrice': float(info.get('tickSize', 0.1)),
+                'qtyPrecision': len(common.float_to_str(info.get('multiplier', '0.1')).split('.')[-1]),
+                'pricePrecision': len(common.float_to_str(info.get('tickSize', '0.1')).split('.')[-1]),
+                'sizeMultiplier': float(info.get('multiplier', 1)),
+                'lotSize': float(info.get('lotSize', 1)),
+                'isInverse': info.get('isInverse', False)
+            }
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('symbol') or ''
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
         config = {}
-        if self.is_success(symbol_details) and 'data' in symbol_details:
-            for info in symbol_details['data']:
-                symbol = info['symbol']
-                config[symbol] = {
-                    'mintradeUSDT': float(info.get('multiplier', 1)) * float(info.get('indexPrice', 1)),
-                    'minLever': 1,
-                    'maxLever': float(info.get('maxLeverage', 100)),
-                    'maxtradingQty': float(info.get('maxOrderQty', 1000000)),
-                    'minStepQty': float(info.get('multiplier', 1)),
-                    'minStepPrice': float(info.get('tickSize', 0.1)),
-                    'qtyPrecision': len(common.float_to_str(info.get('multiplier', '0.1')).split('.')[-1]),
-                    'pricePrecision': len(common.float_to_str(info.get('tickSize', '0.1')).split('.')[-1]),
-                    'sizeMultiplier': float(info.get('multiplier', 1)),
-                    'lotSize': float(info.get('lotSize', 1)),
-                    'isInverse': info.get('isInverse', False)
-                }
-        return config
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details) \
+                or not isinstance(symbol_details.get('data'), list):
+            return config
+        items = symbol_details['data']
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

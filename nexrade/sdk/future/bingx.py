@@ -415,7 +415,7 @@ class BingXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
+    def get_precision(self, symbol=None, delay=999):
         """Normalized precision dict keyed by the canonical (hyphen-stripped) symbol.
 
         BingX swap ``quote/contracts`` returns ``pricePrecision`` /
@@ -423,25 +423,22 @@ class BingXFutureSdk(Base):
         the step sizes are derived from those precisions (``10**-precision``).
         No contract-type filter — BingX does not expose one (matches Bitget /
         Gate / MEXC / KuCoin).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
         """
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        contracts = symbol_details.get('data', []) or []
-        if isinstance(contracts, dict):
-            contracts = contracts.get('contracts', contracts.get('list', []))
-        for info in contracts:
-            if not isinstance(info, dict):
-                continue
-            raw_symbol = info.get('symbol') or info.get('contractName') or ''
-            if not raw_symbol:
-                continue
-            symbol = self.clean_symbol(raw_symbol)
+        def _precision_key(native):
+            return self.clean_symbol(native) if native else ''
+
+        def _process_symbol_info(info):
             price_precision = int(info.get('pricePrecision', 0) or 0)
             qty_precision = int(info.get('quantityPrecision', 0) or 0)
-            config[symbol] = {
+            return {
                 'pricePrecision': price_precision,
                 'qtyPrecision': qty_precision,
                 'minStepPrice': common.format_decimal_price(price_precision) if price_precision else 0,
@@ -454,7 +451,43 @@ class BingXFutureSdk(Base):
                 'maxLever': int(info.get('maxLeverage', 100) or 100),
                 'maxtradingQty': None,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('symbol') or info.get('contractName') or ''
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        contracts = symbol_details.get('data', []) or []
+        if isinstance(contracts, dict):
+            contracts = contracts.get('contracts', contracts.get('list', []))
+        items = contracts if isinstance(contracts, list) else []
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     # ── account & positions ────────────────────────────────────────────
     def get_account_wallet(self, delay=-1):

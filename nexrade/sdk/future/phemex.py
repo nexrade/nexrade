@@ -666,33 +666,84 @@ class PhemexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if self.is_success(symbol_details) and 'data' in symbol_details:
-            products = symbol_details['data'].get('products', [])
-            if not products and 'perpProductsV2' in symbol_details['data']:
-                products = symbol_details['data']['perpProductsV2']
-            for info in products:
-                if info.get('type') != 'Perpetual':
+    def get_precision(self, symbol=None, delay=999):
+        """Perpetual products keyed by the unified symbol (Phemex's native
+        product symbols, e.g. BTCUSDT, already are that).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+
+        Also refreshes the ``self.price_scale`` / ``self.qty_scale`` lookup
+        tables the order helpers divide raw integer sizes by.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(info):
+            symbol = info['symbol']
+            # V2 contracts omit the scale fields — their steps/tickers are
+            # already plain decimals, so scale 0 keeps the division a no-op.
+            scale_default = 0 if info.get('type') == 'PerpetualV2' else 8
+            self.price_scale[symbol] = info.get('priceScale', scale_default)
+            self.qty_scale[symbol] = info.get('qtyScale', scale_default)
+            return {
+                'mintradeUSDT': float(info.get('minOrderValue') or info.get('minOrderValueRv') or 0),
+                'minLever': float(info.get('minLeverage', 1)) if 'minLeverage' in info else 1,
+                'maxLever': float(info.get('maxLeverage', 100)) if 'maxLeverage' in info else 100,
+                'maxtradingQty': None,
+                'minStepQty': float(info.get('qtyStepSize', 1)) / (10 ** self.qty_scale[symbol]) if 'qtyStepSize' in info else 1,
+                'minStepPrice': float(info.get('tickSize', 1)) / (10 ** self.price_scale[symbol]) if 'tickSize' in info else 0.5,
+                'qtyPrecision': int(info.get('qtyPrecision', 0)) if 'qtyPrecision' in info else 0,
+                'pricePrecision': int(info.get('pricePrecision', 2)) if 'pricePrecision' in info else 2,
+                'priceScale': self.price_scale[symbol],
+                'qtyScale': self.qty_scale[symbol]
+            }
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
                     continue
-                symbol = info['symbol']
-                self.price_scale[symbol] = info.get('priceScale', 8)
-                self.qty_scale[symbol] = info.get('qtyScale', 8)
-                config[symbol] = {
-                    'mintradeUSDT': float(info.get('minOrderValue', 0)) if 'minOrderValue' in info else 0,
-                    'minLever': float(info.get('minLeverage', 1)) if 'minLeverage' in info else 1,
-                    'maxLever': float(info.get('maxLeverage', 100)) if 'maxLeverage' in info else 100,
-                    'maxtradingQty': None,
-                    'minStepQty': float(info.get('qtyStepSize', 1)) / (10 ** self.qty_scale[symbol]) if 'qtyStepSize' in info else 1,
-                    'minStepPrice': float(info.get('tickSize', 1)) / (10 ** self.price_scale[symbol]) if 'tickSize' in info else 0.5,
-                    'qtyPrecision': int(info.get('qtyPrecision', 0)) if 'qtyPrecision' in info else 0,
-                    'pricePrecision': int(info.get('pricePrecision', 2)) if 'pricePrecision' in info else 2,
-                    'priceScale': self.price_scale[symbol],
-                    'qtyScale': self.qty_scale[symbol]
-                }
-        return config
+                if info.get('type') not in ('Perpetual', 'PerpetualV2'):
+                    continue
+                native = info.get('symbol') or ''
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError, KeyError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details) \
+                or not isinstance(symbol_details.get('data'), dict):
+            return config
+        products = list(symbol_details['data'].get('products', []))
+        # Linear USDT/USDC perps live in perpProductsV2 (type 'PerpetualV2');
+        # the v1 'products' list now only carries inverse/legacy contracts.
+        products += symbol_details['data'].get('perpProductsV2', [])
+        items = products
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

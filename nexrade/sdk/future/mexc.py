@@ -24,6 +24,16 @@ _TIMEFRAME_MAP = {
     '1d': 'Day1', '1w': 'Week1', '1M': 'Month1',
 }
 
+# Order state on the wire is an INT: 1 pending, 2 unfilled, 3 filled,
+# 4 canceled, 5 invalid. String comparisons against `state` never match —
+# the *_limit/*_fill loops used to spin forever on filled orders because of
+# exactly that. Map to strings once, here.
+_STATE_MAP = {1: 'pending', 2: 'unfilled', 3: 'filled',
+              4: 'canceled', 5: 'invalid'}
+
+def _state_str(val):
+    return _STATE_MAP.get(val, val)
+
 class MexcFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -42,7 +52,16 @@ class MexcFutureSdk(Base):
         self.error_waiting = config.get('error_waiting', self.error_waiting)
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
+        # MEXC contract accounts default to one-way (positionMode 2). The
+        # numeric `side` is mode-independent (1 open-long, 2 close-short,
+        # 3 open-short, 4 close-long); the mode only changes whether we send
+        # the one-way-only reduceOnly flag or hedge's positionMode=1 — see
+        # place_order.
+        self.is_hedge_mode = config.get('is_hedge_mode', False)
         self.testnet = config.get('testnet', False)
+        # Static leverage applied to every order; per-call set_leverage()
+        # (_last_leverage) fills in when this is not configured.
+        self.leverage = config.get('leverage', None)
         self._delays = {
             'get_bid_ask': 1,
             'get_orderbook': 1,
@@ -77,7 +96,9 @@ class MexcFutureSdk(Base):
             if json['success'] == True:
                 return True
         if 'code' in json:
-            if json['code'] == '0':
+            # Wire 'code' is a STRING '0' on some endpoints and an INT 0 on
+            # others (both shapes appear in MEXC responses) — accept both.
+            if json['code'] in ('0', 0):
                 return True
         if 'msg' in json:
             if json['msg'] == 'success':
@@ -85,6 +106,11 @@ class MexcFutureSdk(Base):
         return False
 
     def reformat_symbol(self, symbol):
+        symbol = symbol.upper()
+        # Already in native contract form (BTC_USDT) — pass through. Without
+        # this guard the regex below would emit BTC__USDT (code 1001).
+        if '_' in symbol:
+            return symbol
         return re.sub("(USDT|USDC|BTC|ETH|USD|TRY)$", r"_\1", symbol)
 
     def log(self, message=""):
@@ -113,6 +139,18 @@ class MexcFutureSdk(Base):
             if "no position to close" in err:
                 return self.skip_message
             if "less than the minimum amount" in err:
+                return self.skip_message
+            if "order quantity error" in err:
+                return self.skip_message
+            if "order leverage is inconsistent with the existing position leverage" in err:
+                return self.skip_message
+            if "exceeded the maximum number of contracts" in err:
+                return self.skip_message
+            if "position is nonexistent or closed" in err:
+                return self.skip_message
+            if "no position to close" in err:
+                return self.skip_message
+            if "insufficient number of positions can be closed" in err:
                 return self.skip_message
         if self.debug == False:
             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
@@ -209,7 +247,7 @@ class MexcFutureSdk(Base):
     def get_funding_rate(self, symbol):
         try:
             params = {
-                "symbol": symbol,
+                "symbol": self.reformat_symbol(symbol),  # BTCUSDT -> code 1001
                 "productType": "USDT-FUTURES",
             }
             response = self.session_unauth.funding_rate(params)
@@ -235,7 +273,9 @@ class MexcFutureSdk(Base):
             data = raw.get('data', {})
             return {
                 'funding_rate': float(data.get('fundingRate', 0)),
-                'next_funding_time': int(data.get('nextCalculateTime', 0)),
+                # Live /contract/funding_rate/{symbol} returns nextSettleTime;
+                # nextCalculateTime never matches and pinned this to 0.
+                'next_funding_time': int(data.get('nextSettleTime') or data.get('nextCalculateTime') or 0),
                 'mark_price': 0.0,
             }
         except Exception as e:
@@ -248,9 +288,8 @@ class MexcFutureSdk(Base):
                 return cacheDict['value']
         try:
             # Mexc uses underscore-style contracts (e.g. BTC_USDT).
-            mexc_symbol = symbol if '_' in symbol else symbol.replace('USDT', '_USDT')
             params = {
-                'symbol': mexc_symbol,
+                'symbol': self.reformat_symbol(symbol),
                 'limit': limit,
             }
             response = self.session_unauth.get_market_trades(params)
@@ -363,18 +402,37 @@ class MexcFutureSdk(Base):
             return self.log_error(e)
 
     '''Support hedge-mode'''
-    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None):
+    def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='crossed', clientOid=None, is_hedge=None):
         try:
+            # MEXC's contract API rejects the unified form (BTCUSDT -> code
+            # 1001 "Contract does not exist"); native symbols use BTC_USDT.
+            # Every other method in this SDK reformats; place_order missed it.
+            symbol = self.reformat_symbol(symbol)
+            hedged = self.is_hedge_mode if is_hedge is None else is_hedge
+            leg = str(side).lower()  # 'buy' = long leg, 'sell' = short leg (callers already send it this way)
             prefix = 'MARKET'
             if force == 'post_only' and reduce or force == 'gtc' and not reduce:
                 prefix = 'LIMIT'
             if clientOid is None:
-                clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
-            # MEXC contract API wire fields: vol, side (1=buy/4=sell),
-            # type (1=limit/5=market), openType (1=isolated/2=cross).
-            # Close intent rides on positionId + reduceOnly (v1 has no tradeSide).
+                # externalOid is capped at 32 chars (live: code 2030
+                # "External order ID too long"). Prefix (6) + hour (2) +
+                # 10 random digits = 18 fixed chars, so cap the symbol
+                # segment at 14 — uniqueness rides on the random part.
+                clientOid = prefix + symbol[:14] + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
+            # MEXC contract API wire fields: vol, side, type (1=limit/5=market),
+            # openType (1=isolated/2=cross). The side INT is MODE-INDEPENDENT
+            # (docs place-order + live proof: one-way side=4 opened short -> code
+            # 2009 "Position is nonexistent or closed", i.e. the engine read it
+            # as close-long):
+            #   1=open-long, 2=close-short, 3=open-short, 4=close-long.
+            # Close intent rides on the side itself; the old one-way mapping
+            # (1=buy, 4=sell) was wrong — a plain SELL open must go out as 3,
+            # never 4.
             open_type = 2 if marginMode == 'crossed' else 1
-            side_num = 1 if str(side).lower() == 'buy' else 4
+            if reduce:
+                side_num = 4 if leg == 'buy' else 2   # close long / close short
+            else:
+                side_num = 1 if leg == 'buy' else 3   # open long / open short
             order_type = 5 if orderType == 'market' else 1
             params = {
                 "symbol": symbol,
@@ -384,9 +442,16 @@ class MexcFutureSdk(Base):
                 "type": order_type,
                 "openType": open_type,
                 "externalOid": clientOid,
-                "leverage": getattr(self, '_last_leverage', None) or 20,
+                "leverage": self.leverage or getattr(self, '_last_leverage', None) or 4,
                 "reduceOnly": True if reduce else False,
             }
+            if hedged:
+                # reduceOnly is documented as one-way-only ("hedged mode does
+                # not accept this parameter"), and the wire defaults
+                # positionMode to hedge — state it explicitly (also matches
+                # the battle-tested mapping for hedge accounts).
+                params.pop('reduceOnly', None)
+                params['positionMode'] = 1
             params = {k: v for k, v in params.items() if v is not None}
             response = self.session_auth.create_order(params)
             if self.is_success(response):
@@ -412,19 +477,31 @@ class MexcFutureSdk(Base):
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), response, 300)
                 return response
+            # Never fall through with an implicit None — the position loops
+            # call is_success() on the result and a None crashes there.
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
-    def get_pending_orders(self, symbol, delay=-1):
+    def get_pending_orders(self, symbol, delay=-1, page_size=100):
+        """Open orders for one contract. MEXC's endpoint paginates
+        (page_size default 20, max 100 — docs: account-and-trading/
+        get-current-orders), so request a full page explicitly.
+        Response `data` is a flat list of order objects (older docs
+        wrapped it in data.entrustedList — cancel_side_orders handles both).
+        """
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol)
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'symbol': self.reformat_symbol(symbol)}
+            params = {'symbol': self.reformat_symbol(symbol),
+                      'page_num': 1, 'page_size': page_size}
             response = self.session_auth.open_orders(params)
             if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), symbol, response, self.delays.get('get_open_orders', 10))
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
@@ -448,11 +525,50 @@ class MexcFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def get_position_mode(self):
+        """Get User Position Mode — the ACCOUNT's live mode, not the config flag.
+
+        Returns the int 1 (hedge) or 2 (one-way); ``self.error_message`` on
+        failure (never raises). Not cached: the mode changes at most a handful
+        of times per account lifetime and callers use it as a startup assertion.
+
+        ``self.is_hedge_mode`` is only what the caller *believes*; this is what
+        MEXC will actually route orders under. When they disagree the exchange
+        wins, and an order sent with positionMode omitted inherits the
+        account's setting — which is how a one-way-configured bot ends up
+        holding a long AND a short per symbol.
+        """
+        try:
+            response = self.session_auth.position_mode({})
+            if self.is_success(response):
+               
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def set_position_mode(self, one_way=True):
+        """Modify User Position Mode — one-way (default) or hedge.
+
+        Pass ``one_way=False`` to switch to hedge. MEXC rejects the call unless
+        the account has no open positions and no active/planned orders, so
+        flatten and cancel first. Returns the raw response dict, or
+        ``self.error_message`` on failure.
+        """
+        try:
+            response = self.session_auth.change_position_mode(
+                {'positionMode': 2 if one_way else 1})
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
     def set_leverage(self, symbol, leverage):
         try:
             self._last_leverage = leverage
             params = {
-                "symbol": symbol,
+                "symbol": self.reformat_symbol(symbol),  # BTCUSDT -> code 1001
                 "leverage": leverage,
                 "openType": 2,  # crossed
             }
@@ -617,25 +733,125 @@ class MexcFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        if not self.is_success(symbol_details) or not isinstance(symbol_details.get('data'), list):
-            return {}
-        config = {}
-        for info in symbol_details['data']:
-            config[info['symbol']] = {
-                'mintradeUSDT': float(info['minVol']) * float(info.get('contractSize', 1)),
+    def get_precision(self, symbol=None, delay=999):
+        """Contract precision map, optionally narrowed to one symbol.
+
+        Same signature as the MEXC spot SDK: ``symbol=None`` returns every
+        contract; passing a symbol (``BTCUSDT`` or ``BTC_USDT``) returns just
+        that entry, falling back to the cached PRECISIONS record when the
+        contract list has no match. Keys are the UNIFIED symbol form with no
+        underscore (``BTCUSDT``) — matching the spot SDK and the rest of the
+        futures SDKs — even though the contract list is keyed native
+        (``BTC_USDT``). ``delay`` is the freshness window for the contract
+        list; the ticker call always uses the long TTL — it only prices the
+        notionals.
+        """
+        def create_symbol_lookup(tickers):
+            # Contract ticker records carry bid1/ask1 as BARE FLOATS
+            # (live-verified: 77743.1), not the nested {price, quantity}
+            # shape the spot book uses.
+            return {item['symbol']: item for item in tickers.get('data', [])
+                    if isinstance(item, dict) and item.get('symbol')}
+
+        def _bid_price(ticker):
+            # The detail payload has NO price field at all (no lastPrice /
+            # indexPrice on any of the ~1192 contracts), so the live bid is
+            # the only way to value an order in the quote coin — the same
+            # conversion the spot SDK runs in reverse (quote min / bid price
+            # -> min qty). 0.0 when unpriced: callers compare
+            # notional >= mintradeUSDT, so a missing price must stay
+            # permissive rather than invent a floor that blocks orders.
+            try:
+                return float(ticker.get('bid1') or ticker.get('lastPrice') or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _process_symbol_info(info, ticker):
+            contract_size = float(info.get('contractSize', 1))
+            # minVol is a CONTRACT count and one contract is contractSize
+            # coins, so the smallest order is minVol x contractSize BASE
+            # UNITS (1 x 0.0001 = 0.0001 BTC, 1 x 1000 = 1000 SHIB) — the
+            # unit maxtradingQty reports. mintradeUSDT is that quantity
+            # priced in the quote coin.
+            min_qty = float(info.get('minVol', 1)) * contract_size
+            price = _bid_price(ticker)
+            max_qty = (float(info['maxVol']) * contract_size) if info.get('maxVol') else None
+            return {
+                'mintradeUSDT': min_qty * price if price > 0 else 0.0,
+                'mintradingQty': min_qty,
                 "minLever": info['minLeverage'],
                 "maxLever": info['maxLeverage'],
-                "maxtradingQty": None,
+                # MEXC flags delisted/restricted contracts with apiAllowed
+                # false — orders through the REST API are rejected for those
+                # even though the symbol still trades in the app.
+                "allowTradingAPI": bool(info.get('apiAllowed', True)),
+                # maxVol is the per-order cap in CONTRACTS; convert to base
+                # units like binance's MAXQTY (400000 BTC_USDT contracts x
+                # 0.0001 = 40 BTC).
+                "maxtradingQty": max_qty,
+                # Value of that largest order in USDT. maxtradingQty is
+                # ALREADY base units, so this is qty x price — dividing by
+                # sizeMultiplier first converts it BACK to a contract count
+                # and then values one contract as one coin, which is off by
+                # contractSize in both directions (BTC_USDT 10,000x too big,
+                # PEPE_USDT 10,000,000x too small). 0.0 when unpriced.
+                'maxPositionUSDT': max_qty * price if max_qty and price > 0 else 0.0,
                 'minStepQty': float(info.get('volUnit', 1)),
-                'minStepPrice': common.format_decimal_price(float(info.get('priceUnit', 0.1))),
+                # priceUnit IS the tick size already (0.1 for BTC, 1e-09 for
+                # SHIB). format_decimal_price() expects a DECIMAL PLACES COUNT
+                # — feeding it 0.1 returned 10**-0.1 = 0.7943.
+                'minStepPrice': float(info.get('priceUnit', 0.1)),
                 'qtyPrecision': int(info.get('volScale', 0)),
-                'pricePrecision': int(info.get('amountScale', 4)),
-                'sizeMultiplier': float(info.get('contractSize', 1))
+                # priceScale is the PRICE decimals (== decimals of priceUnit,
+                # live-verified across all contracts). amountScale is the
+                # QUOTE-AMOUNT scale (constant 4) — reading it here gave every
+                # coin 4 price decimals: SHIB (step 1e-09) rounded to 0.0000
+                # and low-price orders died on accuracy errors.
+                'pricePrecision': int(info.get('priceScale', 4)),
+                'sizeMultiplier': contract_size
             }
-        return config
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        # get_symbol_details funnels failures through log_error, which can
+        # hand back None/error_message — is_success() would TypeError on it.
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details) \
+                or not isinstance(symbol_details.get('data'), list):
+            return config
+        details = symbol_details['data']
+
+        symbol_lookup = {}
+        tickers = self.get_tickers(9999)
+        if isinstance(tickers, dict) and self.is_success(tickers):
+            symbol_lookup = create_symbol_lookup(tickers)
+
+        if symbol is None:
+            # Process all symbols (original behavior). Output keys drop the
+            # native underscore: BTC_USDT -> BTCUSDT (unified form).
+            for info in details:
+                native = info.get('symbol')
+                if not native:
+                    continue
+                config[native.replace('_', '')] = _process_symbol_info(info, symbol_lookup.get(native, {}))
+            return config
+
+        # Process only the requested symbol. Callers may pass either form
+        # (BTCUSDT or BTC_USDT) — match on the underscore-stripped native
+        # symbol and return the entry under the unified key.
+        wanted = str(symbol).upper().replace('_', '')
+        for info in details:
+            native = info.get('symbol') or ''
+            if native.replace('_', '') == wanted:
+                config[wanted] = _process_symbol_info(info, symbol_lookup.get(native, {}))
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS,
+            self._cache_key(),
+            wanted
+        )
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:
@@ -656,17 +872,23 @@ class MexcFutureSdk(Base):
         while cancel_status == self.error_message:
             order = self.get_order(symbol, orderid)
             if self.is_success(order):
-                if order['data']['status'] == 'canceled':
+                # state is numeric: 4=canceled, 5=invalid are terminal.
+                if _state_str(order['data'].get('state')) in ('canceled', 'invalid'):
                     break
-            cancel_status = self.cancel_orders(symbol, orderid)
+            # cancel_orders expects LISTS; a bare id used to TypeError inside
+            # its try and silently re-loop forever.
+            cancel_status = self.cancel_orders(symbol, orderId=[orderid])
             if self.is_success(cancel_status):
-                if cancel_status['data']['orderId'] == str(orderid):
-                    break
+                break
             sleep(1)
 
     def cancel_all_orders(self, symbol=None):
         try:
-            params = {'symbol': self.reformat_symbol(symbol)} if symbol else {}
+            # 'symbol' is a REQUIRED wire key on /private/order/cancel_all —
+            # omitting it returns code 600 "Parameter error". The documented
+            # token for "every contract" is the empty string; a named
+            # contract cancels only its own orders.
+            params = {'symbol': self.reformat_symbol(symbol) if symbol else ''}
             result_cancel = self.session_auth.cancel_all_orders(params)
             if self.is_success(result_cancel):
                 return result_cancel
@@ -680,9 +902,10 @@ class MexcFutureSdk(Base):
         convention ``close_position_limit`` uses. ``cancel_side_orders``
         calls this itself when ``reduce=True``, so callers just pass the leg.
 
-        MEXC keeps the leg identity on the order and carries the close intent
-        in ``tradeSide='close'`` (see ``place_order``), so a long closes with
-        ``'BUY'`` — the opposite of the flip-style default.
+        MEXC keeps the leg identity on the order and the side itself encodes
+        the close (``reduceOnly`` in one-way mode, sides 2/4 in both modes —
+        ``place_order`` does the translation; v1 has no ``tradeSide`` field),
+        so a long closes with ``'BUY'`` — the opposite of the flip-style default.
         """
         return 'BUY' if is_long else 'SELL'
 
@@ -698,6 +921,7 @@ class MexcFutureSdk(Base):
             # there and 'BUY' here.
             side = self.get_close_order_side(str(side).upper() == 'BUY')
         skipNewOrder = False
+        re_symbol = self.reformat_symbol(symbol)
         if all_order == {}:
             all_order = self.get_pending_orders(symbol=symbol)
         if not self.is_success(all_order):
@@ -705,18 +929,44 @@ class MexcFutureSdk(Base):
             return skipNewOrder
         if ordersID == [] or ordersID is None:
             ordersID = []
-            if all_order['data']['entrustedList'] is not None:
-                for single_order in all_order['data']['entrustedList']:
-                    order_reduce = single_order['tradeSide'] != 'open'
-                    if single_order['symbol'] != symbol:
-                        continue
-                    if single_order['side'].upper() != side:
-                        continue
-                    if order_reduce != reduce:
-                        continue
-                    if float(single_order['price']) == skipPrice:
-                        continue
-                    ordersID.append(single_order['orderId'])
+            # Current docs return `data` as a FLAT list; the old shape wrapped
+            # it in data.entrustedList — accept either.
+            data = all_order.get('data')
+            if isinstance(data, dict):
+                records = data.get('entrustedList') or []
+            elif isinstance(data, list):
+                records = data
+            else:
+                records = []
+            for single_order in records:
+                # Native symbol on the wire (BTC_USDT) — compare against the
+                # reformatted one or nothing ever matches.
+                if single_order['symbol'] != re_symbol:
+                    continue
+                # Docs: side is INT and MODE-INDEPENDENT —
+                #   1 open-long(BUY leg)   2 close-short(SELL leg)
+                #   3 open-short(SELL leg) 4 close-long(BUY leg)
+                # Callers pass the position's OWN leg (see get_close_order_side),
+                # so decode by LEG, not fill direction: 1/4 belong to the long
+                # leg, 2/3 to the short leg. Close intent rides on sides 2/4
+                # (the reduceOnly field, when present, just confirms it).
+                try:
+                    raw_side = int(single_order['side'])
+                except (TypeError, ValueError):
+                    raw_side = str(single_order['side']).upper()
+                if isinstance(raw_side, int):
+                    ord_side = 'BUY' if raw_side in (1, 4, 5) else 'SELL'
+                else:
+                    ord_side = 'BUY' if raw_side in ('BUY', 'LONG') else 'SELL'
+                ord_reduce = bool(single_order.get('reduceOnly',
+                                 raw_side in (2, 4) if isinstance(raw_side, int) else False))
+                if ord_side != str(side).upper():
+                    continue
+                if ord_reduce != reduce:
+                    continue
+                if float(single_order['price']) == skipPrice:
+                    continue
+                ordersID.append(single_order['orderId'])
         if ordersID != []:
             self.cancel_orders(symbol, ordersID)
             sleep(1)
@@ -746,10 +996,10 @@ class MexcFutureSdk(Base):
             sleep(1)
             orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
             if self.is_success(orderStatus):
-                status = orderStatus['data']['state'] or orderStatus['data']['status']
-                if status in ['live', 'partially_filled', 'filled']:
+                status = _state_str(orderStatus['data'].get('state', orderStatus['data'].get('status')))
+                if status in ['pending', 'unfilled', 'live', 'partially_filled', 'filled']:
                     break
-                elif status in ['canceled', 'pending_cancel', 'rejected']:
+                elif status in ['canceled', 'invalid', 'pending_cancel', 'rejected']:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
@@ -764,10 +1014,10 @@ class MexcFutureSdk(Base):
             sleep(1)
             orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
             if self.is_success(orderStatus):
-                status = orderStatus['data']['state'] or orderStatus['data']['status']
-                if status in ['live', 'partially_filled', 'filled']:
+                status = _state_str(orderStatus['data'].get('state', orderStatus['data'].get('status')))
+                if status in ['pending', 'unfilled', 'live', 'partially_filled', 'filled']:
                     break
-                elif status in ['canceled', 'pending_cancel', 'rejected']:
+                elif status in ['canceled', 'invalid', 'pending_cancel', 'rejected']:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
@@ -784,15 +1034,27 @@ class MexcFutureSdk(Base):
             if not self.is_success(cancel_resp) and cancel_resp != self.error_message:
                 pass
             params = {
-                "symbol": symbol,
+                "symbol": self.reformat_symbol(symbol),  # create_order needs BTC_USDT
                 "vol": int(float(newSize)),
+                # `side` is copied verbatim from the old order; MEXC's numbering
+                # is mode-independent (1 open-long, 2 close-short, 3 open-short,
+                # 4 close-long), so the re-placement carries the same intent.
                 "side": side,
                 "price": float(newPrice),
                 "type": 1,
                 "openType": open_type,
                 "externalOid": newClientOid,
-                "reduceOnly": True if info.get('tradeSide', 'open') == 'close' else False,
+                # v1 records have no tradeSide; sides 2/4 ARE the close intent,
+                # so default reduceOnly from the copied side when the field is
+                # absent (reduceOnly only applies to one-way mode anyway).
+                "reduceOnly": bool(info.get('reduceOnly',
+                                  str(side) in ('2', '4'))),
             }
+            if self.is_hedge_mode:
+                # hedge-mode side already encodes open/close; reduceOnly is a
+                # one-way-only flag and can conflict with sides 2/4.
+                params.pop('reduceOnly', None)
+                params['positionMode'] = 1
             params = {k: v for k, v in params.items() if v is not None}
             response = self.session_auth.create_order(params)
             if self.is_success(response):
@@ -842,7 +1104,7 @@ class MexcFutureSdk(Base):
         return {
             "orderId": data.get("orderId"),
             "avgPrice": data.get("price"),
-            "status": data.get("state") or data.get("status"),
+            "status": _state_str(data.get("state", data.get("status"))),
         }
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
@@ -858,10 +1120,10 @@ class MexcFutureSdk(Base):
                 return self.skip_message
             orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
             if self.is_success(orderStatus):
-                status = orderStatus['data']['state']
+                status = _state_str(orderStatus['data']['state'])
                 if status == 'filled':
                     return orderStatus
-                elif status in ['canceled', 'pending_cancel', 'rejected']:
+                elif status in ['canceled', 'invalid', 'pending_cancel', 'rejected']:
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
                 tempPrice = self.get_price(symbol, is_ask)
@@ -886,10 +1148,10 @@ class MexcFutureSdk(Base):
                 break
             orderStatus = self.get_order(symbol, placeOrder['data']['orderId'])
             if self.is_success(orderStatus):
-                tempStatus = orderStatus['data']['state']
+                tempStatus = _state_str(orderStatus['data']['state'])
                 if tempStatus == 'filled':
                     break
-                elif tempStatus in ['canceled', 'pending_cancel', 'rejected']:
+                elif tempStatus in ['canceled', 'invalid', 'pending_cancel', 'rejected']:
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
                 tempPrice = self.get_price(symbol, is_ask)
@@ -909,12 +1171,13 @@ class MexcFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {
-                "productType": "USDT-FUTURES",
-                "limit": limit
-            }
+            # Docs (get-historical-positions): symbol, type, start_time,
+            # end_time, page_num (def 1), page_size (def 20, max 100).
+            # 'limit' is NOT a wire param — map it to page_size, and drop
+            # productType which this endpoint doesn't accept.
+            params = {"page_num": 1, "page_size": limit}
             if symbol:
-                params['symbol'] = symbol
+                params['symbol'] = self.reformat_symbol(symbol)  # BTCUSDT -> code 1001
             response = self.session_auth.history_positions(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)

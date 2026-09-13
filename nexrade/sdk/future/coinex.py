@@ -655,18 +655,23 @@ class CoinexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details) or 'data' not in symbol_details:
-            return config
-        for info in symbol_details['data']:
-            symbol = info.get('market')
-            if not symbol:
-                continue
-            if info.get('contract_type') and info['contract_type'] != 'linear':
-                continue
+    def get_precision(self, symbol=None, delay=999):
+        """Linear contracts from the market feed, keyed by the exchange
+        market name (CoinEx perpetual markets are the bare base, e.g. BTC —
+        that is also the form every other method accepts here).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(info):
             tick_size = str(info.get('tick_size', '0'))
             min_amount = str(info.get('min_amount', '0'))
             try:
@@ -684,7 +689,7 @@ class CoinexFutureSdk(Base):
             except Exception:
                 min_lever = 1
                 max_lever = 1
-            config[symbol] = {
+            return {
                 "mintradeUSDT": 5,
                 "minLever": min_lever,
                 "maxLever": max_lever,
@@ -695,7 +700,43 @@ class CoinexFutureSdk(Base):
                 "pricePrecision": price_precision,
                 "sizeMultiplier": float(min_amount) if min_amount else 0,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('market')
+                if not native:
+                    continue
+                if info.get('contract_type') and info['contract_type'] != 'linear':
+                    continue
+                key = _precision_key(native)
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details) \
+                or not isinstance(symbol_details.get('data'), list):
+            return config
+        items = symbol_details['data']
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

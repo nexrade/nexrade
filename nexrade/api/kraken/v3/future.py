@@ -62,8 +62,7 @@ class KrakenFutureApi:
 
         Public endpoint, no auth; every futures API envelope carries
         ``serverTime``. offset = server_s − (before + after) / 2 in seconds;
-        the round-trip midpoint cancels request latency (same approach as
-        ccxt's loadTimeDifference). Nonces are then derived from the
+        the round-trip midpoint cancels request latency. Nonces are then derived from the
         corrected clock so a drifting OS clock no longer emits nonces below
         Kraken's server-time threshold (nonceBelowThreshold / duplicate).
         """

@@ -565,22 +565,22 @@ class GrvtFutureSdk(Base):
         except Exception as e:
             return self.log_error(e) or []
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        instruments = symbol_details.get('result', []) if isinstance(symbol_details, dict) else []
-        if not isinstance(instruments, list):
-            return config
-        for info in instruments:
-            if not isinstance(info, dict):
-                continue
-            native = info.get('instrument') or info.get('name')
-            if not native:
-                continue
-            symbol = self.clean_symbol(self.unformat_symbol(native))
+    def get_precision(self, symbol=None, delay=999):
+        """Precision map keyed by the unified symbol (BTCUSDT — derived
+        from the native BTC_USDT_Perp via ``unformat_symbol``).
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return self.clean_symbol(self.unformat_symbol(native)) if native else ''
+
+        def _process_symbol_info(info, native):
             base_decimals = int(info.get('base_decimals', 6) or 6)
             quote_decimals = int(info.get('quote_decimals', 6) or 6)
             tick_size = info.get('tick_size') or (10 ** -quote_decimals)
@@ -593,7 +593,7 @@ class GrvtFutureSdk(Base):
                 qty_precision = common.get_precision_float(float(min_size)) if float(min_size) > 0 else base_decimals
             except Exception:
                 qty_precision = base_decimals
-            config[symbol] = {
+            return {
                 'instrument': native,
                 'pricePrecision': price_precision,
                 'qtyPrecision': qty_precision,
@@ -608,7 +608,45 @@ class GrvtFutureSdk(Base):
                 'base_decimals': base_decimals,
                 'quote_decimals': quote_decimals,
             }
-        return config
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                native = info.get('instrument') or info.get('name')
+                if not native:
+                    continue
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info, native)
+                except (TypeError, ValueError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        instruments = symbol_details.get('result', [])
+        if not isinstance(instruments, list):
+            return config
+        items = instruments
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

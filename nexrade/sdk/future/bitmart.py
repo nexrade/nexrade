@@ -501,44 +501,80 @@ class BitmartFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_precision(self, symbol_details=None):
-        if symbol_details is None:
-            symbol_details = self.get_symbol_details(999)
-        config = {}
-        if not self.is_success(symbol_details):
-            return config
-        symbols = ((symbol_details.get('data') or {}).get('symbols')) or []
-        for info in symbols:
-            if info.get('product_type') != 1:  # 1 = perpetual
-                continue
-            if info.get('status') and info['status'].lower() == 'delisted':
-                continue
-            symbol = info.get('symbol')
+    def get_precision(self, symbol=None, delay=999):
+        """Precision map for perpetuals, keyed by the unified symbol.
+
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(info):
             price_step = info.get('price_precision')
             vol_step = info.get('vol_precision')
-            if not symbol or price_step in (None, '') or vol_step in (None, ''):
-                continue
-            try:
-                last_price = float(info.get('last_price') or 0)
-                contract_size = float(info.get('contract_size') or 0)
-                min_volume = float(info.get('min_volume') or 0)
-                min_trade_usdt = last_price * contract_size * min_volume
-                config[symbol] = {
-                    'pricePrecision': common.decimals_from_step(price_step),
-                    'qtyPrecision': common.decimals_from_step(vol_step),
-                    'minStepPrice': float(price_step),
-                    'minStepQty': float(vol_step),
-                    'sizeMultiplier': float(vol_step),
-                    'mintradeUSDT': min_trade_usdt if min_trade_usdt > 0 else 5.0,
-                    'minLever': info.get('min_leverage'),
-                    'maxLever': info.get('max_leverage'),
-                    'maxtradingQty': float(info['max_volume']) if info.get('max_volume') else None,
-                    'contractSize': contract_size,
-                    'minVolume': min_volume,
-                }
-            except Exception:
-                continue
-        return config
+            last_price = float(info.get('last_price') or 0)
+            contract_size = float(info.get('contract_size') or 0)
+            min_volume = float(info.get('min_volume') or 0)
+            min_trade_usdt = last_price * contract_size * min_volume
+            return {
+                'pricePrecision': common.decimals_from_step(price_step),
+                'qtyPrecision': common.decimals_from_step(vol_step),
+                'minStepPrice': float(price_step),
+                'minStepQty': float(vol_step),
+                'sizeMultiplier': float(vol_step),
+                'mintradeUSDT': min_trade_usdt if min_trade_usdt > 0 else 5.0,
+                'minLever': info.get('min_leverage'),
+                'maxLever': info.get('max_leverage'),
+                'maxtradingQty': float(info['max_volume']) if info.get('max_volume') else None,
+                'contractSize': contract_size,
+                'minVolume': min_volume,
+            }
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                if info.get('product_type') != 1:  # 1 = perpetual
+                    continue
+                if info.get('status') and info['status'].lower() == 'delisted':
+                    continue
+                native = info.get('symbol') or ''
+                price_step = info.get('price_precision')
+                vol_step = info.get('vol_precision')
+                if not native or price_step in (None, '') or vol_step in (None, ''):
+                    continue
+                key = _precision_key(native)
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except Exception:
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        items = ((symbol_details.get('data') or {}).get('symbols')) or []
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     # ── Account ─────────────────────────────────────────────────────────────
     def get_account_wallet(self, delay=-1):

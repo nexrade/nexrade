@@ -601,39 +601,76 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e) or []
 
-    def get_precision(self):
-        try:
-            params = {'category': 'linear', 'limit': 1000}
-            response = self.session_unauth.get_instruments_info(params)
-            if self.is_success(response):
-                symbol_details = {}
-                for item in response['result']['list']:
-                    # Only trading perpetuals
-                    if item.get('status') and item.get('status') != 'Trading':
-                        continue
-                    if item.get('contractType') and item.get('contractType') != 'LinearPerpetual':
-                        continue
-                    tick_size = item['priceFilter']['tickSize']
-                    qty_step = item['lotSizeFilter']['qtyStep']
-                    min_order_qty = float(item['lotSizeFilter']['minOrderQty'])
+    def get_precision(self, symbol=None, delay=999):
+        """Trading linear perpetuals from the instruments feed, keyed by
+        the unified symbol (BTCUSDT — Bybit's native form already is that).
 
-                    min_trade_usdt = float(item['lotSizeFilter']['minNotionalValue']) 
-                    symbol_details[item['symbol']] = {
-                        'pricePrecision': common.decimals_from_step(tick_size),
-                        'qtyPrecision': common.decimals_from_step(qty_step),
-                        'tickSize': float(tick_size),
-                        'qtyStep': float(qty_step),
-                        'minQty': min_order_qty,
-                        'maxQty': float(item['lotSizeFilter']['maxOrderQty']),
-                        'minPrice': float(item['priceFilter']['minPrice']),
-                        'maxPrice': float(item['priceFilter']['maxPrice']),
-                        'minTradeUSDT': min_trade_usdt,
-                        'sizeMultiplier': 1.0  # Bybit linear contracts use 1:1 multiplier
-                    }
-                return symbol_details
-            raise Exception(response)
-        except Exception as e:
-            return self.log_error(e)
+        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
+        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
+        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
+        native form) returns just that entry, falling back to the cached
+        PRECISIONS record when the contract list has no match. Unknown
+        symbols return ``{}``. ``delay`` is the freshness window for the
+        contract list.
+        """
+        def _precision_key(native):
+            return str(native or '').upper().replace('_', '').replace('-', '')
+
+        def _process_symbol_info(item):
+            tick_size = item['priceFilter']['tickSize']
+            qty_step = item['lotSizeFilter']['qtyStep']
+            return {
+                'pricePrecision': common.decimals_from_step(tick_size),
+                'qtyPrecision': common.decimals_from_step(qty_step),
+                'tickSize': float(tick_size),
+                'qtyStep': float(qty_step),
+                'minQty': float(item['lotSizeFilter']['minOrderQty']),
+                'maxQty': float(item['lotSizeFilter']['maxOrderQty']),
+                'minPrice': float(item['priceFilter']['minPrice']),
+                'maxPrice': float(item['priceFilter']['maxPrice']),
+                'minTradeUSDT': float(item['lotSizeFilter']['minNotionalValue']),
+                'sizeMultiplier': 1.0  # Bybit linear contracts use 1:1 multiplier
+            }
+
+        def _entries():
+            for info in items:
+                if not isinstance(info, dict):
+                    continue
+                # Only trading perpetuals
+                if info.get('status') and info.get('status') != 'Trading':
+                    continue
+                if info.get('contractType') and info.get('contractType') != 'LinearPerpetual':
+                    continue
+                native = info.get('symbol') or ''
+                key = _precision_key(native)
+                if not key:
+                    continue
+                try:
+                    yield key, native, _process_symbol_info(info)
+                except (TypeError, ValueError, KeyError):
+                    continue
+
+        config = {}
+        symbol_details = self.get_symbol_details(delay)
+        if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
+            return config
+        result = symbol_details.get('result')
+        items = result.get('list', []) if isinstance(result, dict) else []
+        if symbol is None:
+            for key, _native, entry in _entries():
+                config[key] = entry
+            return config
+        wanted = _precision_key(symbol)
+        for key, _native, entry in _entries():
+            if key == wanted or str(symbol).upper() == key:
+                config[wanted] = entry
+                return config
+        cache_dict = self.redis_cache.get_data(
+            self.redis_cache.PRECISIONS, self._cache_key(), wanted)
+        if cache_dict:
+            config[wanted] = cache_dict['value']
+        return config  # Return empty dict if symbol not found
+
 
     def get_account_wallet(self, delay=-1):
         if delay > 0:

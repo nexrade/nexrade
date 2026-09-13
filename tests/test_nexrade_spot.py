@@ -226,8 +226,7 @@ def test_spot_all_prices_returns_most_exchanges(spot_all: nexrade.Spot) -> None:
 #
 # Two regressions from the WEEX audit:
 #   - reformat_symbol must drop `-`/`_` so the SDK's calls (which use the
-#     canonical BTCUSDT) hit the spot host. The CCXT loader uses the same
-#     canonical form.
+#     canonical BTCUSDT) hit the spot host.
 #   - the spot depth endpoint only accepts limit=15; the SDK clamps any
 #     other value so callers asking for 20/50/100 don't silently get a -1142.
 #

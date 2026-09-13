@@ -1,3 +1,3 @@
-from .v1 import ToobitSpotApi
+from .v1 import ToobitSpotApi, ToobitFutureApi
 
-__all__ = ['ToobitSpotApi']
+__all__ = ['ToobitSpotApi', 'ToobitFutureApi']

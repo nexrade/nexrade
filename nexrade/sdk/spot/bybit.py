@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import requests
+import uuid
 from pathlib import Path
 root_dir = Path(__file__).resolve().parents[3]  # Project root
 if str(root_dir) not in sys.path:
@@ -991,6 +992,33 @@ self._user_key(''),
                     sleep(1)
             else:
                 self.cancel_order(symbol, orders_id[0])
+
+    def transfer_currency(self, currency, fromType, toType, amount):
+        """Transfer assets between Bybit account wallets (SPOT, CONTRACT,
+        UNIFIED, etc.). Uses the v5 inter-transfer endpoint with JSON-body
+        signing. fromType/toType are Bybit account-type strings — callers
+        may pass 'CONTRACT'/'SPOT'/'UNIFIED' directly; the SDK does not
+        remap them since Bybit's accepted values differ from other exchanges.
+        A unique transferId is generated per call to satisfy the idempotency
+        requirement.
+
+        Note: is_success() checks the legacy ``ret_code`` key, but v5 asset
+        endpoints return ``retCode`` (camelCase). Check both so a successful
+        transfer is never misidentified as a failure."""
+        try:
+            params = {
+                'transferId': str(uuid.uuid4()),
+                'coin': currency,
+                'fromAccountType': fromType,
+                'toAccountType': toType,
+                'amount': common.float_to_str(amount),
+            }
+            response = self.session_auth.inter_transfer(params)
+            if self.is_success(response) or response.get('retCode') == 0:
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
 
     def get_currencies(self,delay=-1):
         """Get ticker information for all symbols"""

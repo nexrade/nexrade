@@ -5,9 +5,9 @@ import os
 import random
 import decimal
 import re
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_CEILING
 import numpy as np
-
+import base64
 def calculate_quantities_balance(current_qty, min_per_qty, max_qty):
     """
     Calculates quantities array based on current quantity, minimum increment and maximum multiplier.
@@ -156,6 +156,19 @@ def caculator_quantily(amount, price, precision_qty):
     quantity = update_precision(quantity, precision_qty)
     return quantity
 
+
+
+def convert_to_base64_short(text: str) -> str:
+    result = []
+    for char in text:
+        if (char.isalnum() and ord(char) < 128) or char in ['-', '_']:
+            result.append(char)
+        else:
+            b64_str = base64.urlsafe_b64encode(char.encode('utf-8')).decode('utf-8')
+            result.append(b64_str.rstrip('='))
+            
+    return "".join(result)
+
 def add_percentage(number,percentage):
     return (number*(1+percentage/100))
 
@@ -296,6 +309,38 @@ def calculate_close_position_quantity(current_qty, size_multiplier, qty_step):
         quantity = (quantity / qty_step).to_integral_value(rounding=ROUND_DOWN) * qty_step
 
     return float(quantity)
+
+
+def calculate_contract_quantity(amount, price, contract_size, round_down=True):
+    """Convert a quote budget to a whole contract count (the inverse of
+    ``calculate_close_position_quantity``).
+
+    Rounds in CONTRACT space, never in coin space. A contract-denominated
+    venue takes whole contracts but its ``qtyPrecision`` counts contract
+    decimals, so feeding that precision to a coin-space helper truncates the
+    budget first: 10 USDT at 307.17 is 0.0325 BCH, which ``round(..., 0)``
+    flattens to 0 even though it covers 3 contracts of 0.01 BCH.
+
+    Decimal arithmetic avoids the float artifact where ``int(0.7 / 0.1)``
+    lands on 6 instead of 7 (SOL/AVAX/BNB/LINK all have a 0.1 contract
+    size, so that is a real one-contract miss).
+
+    Args:
+        amount: Budget in quote currency.
+        price: Last price.
+        contract_size: Base coin per contract (``sizeMultiplier``).
+        round_down: Floor by default so the order never exceeds ``amount``.
+            Pass False to ceil, which is what a full close needs.
+
+    Returns:
+        int: Whole contracts. 0 when the budget cannot afford a single one.
+    """
+    contract_size = Decimal(str(contract_size))
+    if contract_size <= 0 or not price:
+        return 0
+    contracts = Decimal(str(amount)) / Decimal(str(price)) / contract_size
+    rounding = ROUND_DOWN if round_down else ROUND_CEILING
+    return max(0, int(contracts.to_integral_value(rounding=rounding)))
 
 
 def adjust_quantity(quantity, size_multiplier, qty_precision):

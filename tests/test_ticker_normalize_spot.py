@@ -82,6 +82,7 @@ _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.spot.whitebit",  "WhiteBitSpotSdk"),
     ("nexrade.sdk.spot.xt",        "XtSpotSdk"),
     ("nexrade.sdk.spot.weex",      "WeexSpotSdk"),
+    ("nexrade.sdk.spot.coinw",    "CoinwSpotSdk"),
 ]
 
 

@@ -696,7 +696,7 @@ class WeexFutureSdk(Base):
 
     def place_order(self, symbol, size, price, side, reduce,
                     force="post_only", orderType="limit", marginMode="cross",
-                    clientOid=None, **kwargs):
+                    clientOid=None, is_hedge=None, **kwargs):
         """Place an order on the WEEX futures market.
 
         WEEX has no hedge mode: ``type`` carries the open/close intent
@@ -705,6 +705,14 @@ class WeexFutureSdk(Base):
         GTC / 1 IOC / 2 FOK / 3 GTX); the default GTC is fine for our
         callers. Close-position orders (``type=2``) close whatever position
         exists and ignore ``side``.
+
+        ``is_hedge`` is accepted purely so exchange-agnostic callers keep the
+        same signature as the hedging SDKs (KuCoin, MEXC, …) — WEEX has no
+        ``positionSide`` or equivalent to drive, so it is ignored. It must
+        stay a NAMED parameter rather than falling into ``**kwargs``: the
+        ``params.update(kwargs)`` below forwards anything left in kwargs
+        straight into the signed request body, which would ship a
+        nexrade-local flag on the wire.
         """
         try:
             if clientOid is None:

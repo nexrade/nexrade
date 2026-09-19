@@ -117,8 +117,25 @@ class BingXFutureApi:
         return self.public_request("GET", "/openApi/swap/v2/quote/trades", params)
 
     def get_funding_rate(self, params):
-        """Current funding rate. params: symbol."""
+        """Funding-rate history. params: symbol (required).
+
+        Returns settled funding events (``data`` is a list of
+        ``{symbol, fundingRate, fundingTime, markPrice}`` rows, newest first)
+        — NOT the current rate. For the live rate/mark/index use
+        ``get_premium_index``.
+        """
         return self.public_request("GET", "/openApi/swap/v2/quote/fundingRate", params)
+
+    def get_premium_index(self, params):
+        """Mark price, index price and current funding rate.
+
+        params: symbol (optional — omit for every contract). Live-verified
+        (2026-09): with a symbol, ``data`` is ONE dict
+        ``{symbol, markPrice, indexPrice, lastFundingRate, nextFundingTime,
+        fundingIntervalHours, minFundingRate, maxFundingRate, updateTime}``;
+        without, ``data`` is a list of those dicts (all contracts).
+        """
+        return self.public_request("GET", "/openApi/swap/v2/quote/premiumIndex", params)
 
     # ── Trade (authenticated) — all (self, params) ──────────────────────
     def place_order(self, params):

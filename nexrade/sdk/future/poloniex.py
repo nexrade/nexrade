@@ -84,6 +84,37 @@ class PoloniexFutureSdk(Base):
             return f"{m.group(1)}_{m.group(2)}_PERP"
         return symbol
 
+    def _unified_key(self, symbol):
+        """BTC_USDT_PERP / btc_usdt / BTCUSDT -> BTCUSDT.
+
+        ``get_precision`` keys its map by the unified form, so every lookup
+        into ``symbol_details`` has to normalize the same way.
+        """
+        s = str(symbol or '').upper()
+        for suffix in ('_PERP', '-PERP'):
+            if s.endswith(suffix):
+                s = s[:-len(suffix)]
+                break
+        return self.clean_symbol(s)
+
+    def _ct_val(self, symbol):
+        """Base-coin amount per contract for ``symbol`` (1.0 when unknown).
+
+        Every quantity Poloniex reports — order-book levels, trade ``qty``,
+        candle volume, ticker ``qty`` — is a contract count, so normalizers
+        multiply by this to reach coin units. Returns 1.0 when the contract is
+        unknown or ``create_symbol_details`` was never set, which leaves the
+        reported count unscaled rather than failing the call.
+        """
+        details = self.symbol_details or {}
+        entry = details.get(self._unified_key(symbol))
+        if isinstance(entry, dict) and entry.get('ctVal'):
+            try:
+                return float(entry['ctVal']) or 1.0
+            except (TypeError, ValueError):
+                return 1.0
+        return 1.0
+
     def is_success(self, json):
         if not isinstance(json, dict):
             return False
@@ -163,6 +194,12 @@ class PoloniexFutureSdk(Base):
             return self.log_error(e)
 
     def get_orderbook_normalize(self, symbol, limit=20):
+        """Return the book with base-coin sizes.
+
+        Level size is a contract count on every perp (live: 322 contracts at
+        BCH top-of-book, 0.01 BCH each), so it is scaled by ctVal — otherwise
+        depth reads 100x deep on LTC/BCH/ETH and 100x thin on XRP/DOGE/TRX.
+        """
         try:
             re_symbol = self.reformat_symbol(symbol)
             valid_limits = [5, 10, 20, 100, 150]
@@ -176,9 +213,10 @@ class PoloniexFutureSdk(Base):
             data = response.get('data', {})
             raw_bids = data.get('bids', [])
             raw_asks = data.get('asks', [])
+            ct_val = self._ct_val(symbol)
 
-            bids = sorted([[float(e[0]), float(e[1])] for e in raw_bids], key=lambda x: x[0], reverse=True)
-            asks = sorted([[float(e[0]), float(e[1])] for e in raw_asks], key=lambda x: x[0])
+            bids = sorted([[float(e[0]), float(e[1]) * ct_val] for e in raw_bids], key=lambda x: x[0], reverse=True)
+            asks = sorted([[float(e[0]), float(e[1]) * ct_val] for e in raw_asks], key=lambda x: x[0])
 
             return {"bids": bids[:limit], "asks": asks[:limit]}
         except Exception as e:
@@ -256,7 +294,11 @@ class PoloniexFutureSdk(Base):
             return self.log_error(e)
 
     def get_market_trades_normalize(self, symbol, limit=500):
-        """Normalize market trades to [{'price','quantity','timestamp','is_buyer_maker'}, ...]."""
+        """Normalize market trades to [{'price','quantity','timestamp','is_buyer_maker'}, ...].
+
+        ``qty`` is a contract count, so it is scaled by ctVal to give a coin
+        quantity. ``amt`` reconciles as qty x px x ctVal.
+        """
         try:
             response = self.get_market_trades(symbol, limit)
             if not self.is_success(response):
@@ -264,6 +306,7 @@ class PoloniexFutureSdk(Base):
             trades = self.unwrap_trades_response(response, candidate_paths=[('data',)])
             if not isinstance(trades, list):
                 return []
+            ct_val = self._ct_val(symbol)
             normalized = []
             for trade in trades:
                 try:
@@ -273,7 +316,7 @@ class PoloniexFutureSdk(Base):
                     is_buyer_maker = side == 'sell' if side else self.parse_buyer_maker(trade)
                     normalized.append({
                         'price': float(trade.get('px', 0)),
-                        'quantity': float(trade.get('qty', 0)),
+                        'quantity': float(trade.get('qty', 0)) * ct_val,
                         'timestamp': int(trade.get('cT', 0)),
                         'is_buyer_maker': bool(is_buyer_maker),
                     })
@@ -328,9 +371,9 @@ class PoloniexFutureSdk(Base):
                 return self.error_message
             candles = response.get('data', [])
             # Live-verified layout: [l, h, o, c, amt(quote), qty(cont), tC, sT(ms), cT(ms)]
-            # qty is contract count — scale by ctVal when symbol_details loaded.
-            re_symbol = self.reformat_symbol(symbol)
-            ct_val = (self.symbol_details.get(re_symbol, {}) or {}).get('ctVal')
+            # qty is a contract count, so scale by ctVal to report base-coin
+            # volume like every other futures normalizer.
+            ct_val = self._ct_val(symbol)
             normalized = []
             for c in candles:
                 try:
@@ -375,8 +418,10 @@ class PoloniexFutureSdk(Base):
         """Return all 24h tickers in the unified nexrade ticker schema.
 
         /v3/market/tickers records use short keys: s (symbol), o/l/h/c,
-        qty (base vol), amt (quote vol), dC (24h change decimal),
+        qty (contract count), amt (quote vol), dC (24h change decimal),
         bPx/aPx (best bid/ask), tC (trade count), cT (close ts).
+        ``qty`` is scaled by ctVal so ``volume`` is base coin; ``amt`` is
+        already quote-denominated and passes through.
         """
         try:
             raw = self.get_tickers(delay)
@@ -397,7 +442,7 @@ class PoloniexFutureSdk(Base):
                     'openPrice': open_p,
                     'highPrice': float(r.get('h', 0) or 0),
                     'lowPrice': float(r.get('l', 0) or 0),
-                    'volume': float(r.get('qty', 0) or 0),
+                    'volume': float(r.get('qty', 0) or 0) * self._ct_val(symbol),
                     'quoteVolume': float(r.get('amt', 0) or 0),
                     # dC is a fraction, not a price delta — derive the absolute
                     # change from open. priceChangePercent is dC rescaled to %.
@@ -437,29 +482,50 @@ class PoloniexFutureSdk(Base):
         PRECISIONS record when the contract list has no match. Unknown
         symbols return ``{}``. ``delay`` is the freshness window for the
         contract list.
+
+        Sizes are CONTRACTS: ``place_order`` sends ``sz`` straight through and
+        Poloniex documents it as "Order size, specifically in Cont", so
+        ``qtyPrecision`` (decimals of ``lotSz``) and ``minStepQty``/``minQty``
+        are contract counts. ``sizeMultiplier`` is the one coin-denominated
+        field — base coin per contract — for callers that size in coins and
+        divide by it to reach ``sz``. ``ctVal`` is the raw per-contract face
+        value, repeated here so the normalizers can scale order-book, trade,
+        candle and ticker quantities by it.
         """
-        def _precision_key(native):
-            s = str(native or '').upper()
-            for suffix in ('_PERP', '-PERP'):
-                if s.endswith(suffix):
-                    s = s[:-len(suffix)]
-                    break
-            return s.replace('_', '').replace('-', '')
+        _precision_key = self._unified_key
 
         def _process_symbol_info(info):
             px_scale = float((info.get('pxScale', '0.01') or '0.01').split(',')[0])
             lot_sz = float(info.get('lotSz', 1) or 1)
             min_sz = float(info.get('minSz', info.get('lotSz', 1)) or 1)
+            ct_val = float(info.get('ctVal', 1) or 1)
+            # `maxQty` is marked (Abandoned) in the v3 docs and mirrors
+            # limitMaxQty on every live contract; the two live caps are
+            # marketMaxQty (market orders) and limitMaxQty (everything else),
+            # which diverge by up to 250x (APT 4,000 vs 1,000,000). So
+            # maxtradingQty carries the limit cap and maxMarketQty the market
+            # one — market orders must be sized against the latter.
+            limit_max_qty = float(info.get('limitMaxQty', 0) or info.get('maxQty', 1000000) or 1000000)
+            market_max_qty = float(info.get('marketMaxQty', 0) or 0)
             return {
                 'pricePrecision': len(common.float_to_str(px_scale).split('.')[-1]),
                 'qtyPrecision': len(common.float_to_str(lot_sz).split('.')[-1]) if '.' in common.float_to_str(lot_sz) else 0,
                 'minStepPrice': px_scale,
                 'minStepQty': lot_sz,
-                'sizeMultiplier': lot_sz,
-                'ctVal': float(info.get('ctVal', 1) or 1),
+                # Base coin per contract — the same meaning every other futures
+                # SDK gives this field (Gate's quanto_multiplier, Bybit's
+                # contract size). NOT the lot size: `lotSz` is the order-size
+                # step in contracts, so using it claims 1 contract == 1 coin,
+                # which holds only where ctVal == 1 (UNI/APT/FIL/SUI). On
+                # LTC/BCH/ETH (ctVal 0.01) it under-sizes a coin quantity by
+                # 100x when callers divide by it to reach `sz`, and on
+                # XRP/DOGE/TRX (ctVal 10-100) it over-sizes by the same factor.
+                'sizeMultiplier': ct_val,
+                'ctVal': ct_val,
                 'minQty': min_sz,
-                'maxQty': float(info.get('maxQty', 1000000) or 1000000),
-                'maxtradingQty': float(info.get('limitMaxQty', 1000000) or 1000000),
+                'maxQty': limit_max_qty,
+                'maxtradingQty': limit_max_qty,
+                'maxMarketQty': market_max_qty or limit_max_qty,
                 'minLever': 1,
                 'maxLever': int(float(info.get('maxLever', 20) or 20)),
                 'lever': int(float(info.get('lever', 20) or 20)),
@@ -495,7 +561,7 @@ class PoloniexFutureSdk(Base):
             return config
         wanted = _precision_key(symbol)
         for key, _native, entry in _entries():
-            if key == wanted or str(symbol).upper() == key:
+            if key == wanted:
                 config[wanted] = entry
                 return config
         cache_dict = self.redis_cache.get_data(

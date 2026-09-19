@@ -129,11 +129,23 @@ class CryptocomFutureSdk(Base):
     # ── Symbol formatting ────────────────────────────────────────────────────
     def reformat_symbol(self, symbol):
         """Map canonical 'BTCUSDT' → crypto.com 'BTCUSD-PERP'.
-        Pass through symbols that are already in native format (contain '-PERP')."""
+
+        Also accepts the bare unified form that get_ticker_normalize()
+        hands back — that helper runs symbols through clean_symbol, which
+        strips the '-' and leaves 'BTCUSD-PERP' as 'BTCUSDPERP'. Without
+        the PERP tail branch below that fell through to the generic
+        'symbol + -PERP' and produced 'BTCUSDPERP-PERP', so every symbol
+        coming out of a ticker list was unusable for klines/orders.
+        """
         if not symbol:
             return symbol
-        if '-PERP' in symbol.upper():
+        upper = symbol.upper()
+        if '-PERP' in upper:
             return symbol
+        if '_PERP' in upper:
+            return symbol.replace('_PERP', '-PERP')
+        if upper.endswith('PERP') and len(upper) > 4:
+            return symbol[:-4] + '-PERP'
         if symbol.endswith('USDT'):
             return symbol[:-1] + '-PERP'
         if symbol.endswith('USDC') or symbol.endswith('USD'):
@@ -684,10 +696,27 @@ class CryptocomFutureSdk(Base):
             except Exception:
                 max_lever = 1
             qty_tick_f = float(qty_tick) if qty_tick else 0
+            # contract_size is base coin per contract; qty_tick_size is only the
+            # order-size step. They coincide on every live perp (contract_size
+            # is "1"), but callers divide a coin quantity by sizeMultiplier to
+            # reach a contract count, so
+            # reading the lot step there is right only by coincidence.
+            try:
+                contract_size = float(info.get('contract_size', 0) or 0)
+            except (TypeError, ValueError):
+                contract_size = 0
+            if contract_size <= 0:
+                contract_size = qty_tick_f
             try:
                 bid_price = float(ticker.get('b') or 0)
             except Exception:
                 bid_price = 0
+            # qty_tick_size is a LOT SIZE, not a minimum order — this prices
+            # one tick, not the venue's real value floor, which crypto.com
+            # publishes per tier and get-instruments does not carry. Left as
+            # the one-tick estimate deliberately: too low a floor is
+            # permissive (the exchange rejects), while inventing a constant
+            # would block orders a floor of 0 would let through.
             min_trade_usdt = bid_price * qty_tick_f
             return {
                 'mintradeUSDT': min_trade_usdt if min_trade_usdt > 0 else 0,
@@ -698,7 +727,7 @@ class CryptocomFutureSdk(Base):
                 'minStepPrice': float(price_tick) if price_tick else 0,
                 'qtyPrecision': qty_precision,
                 'pricePrecision': price_precision,
-                'sizeMultiplier': qty_tick_f,
+                'sizeMultiplier': contract_size,
             }
 
         def _entries():
@@ -767,14 +796,25 @@ class CryptocomFutureSdk(Base):
             return self.log_error(e)
 
     # ── Loops & helpers ──────────────────────────────────────────────────────
+
+    def _extract_order_id(self, place_order_response):
+        result = place_order_response.get('result') if isinstance(place_order_response, dict) else None
+        if isinstance(result, dict):
+            return result.get('order_id')
+        return None
+
     def loop_cancel(self, symbol, orderid):
         cancel_status = self.error_message
         while cancel_status == self.error_message:
             order = self.get_order(symbol, orderid)
             if self.is_success(order):
-                status = order.get('result', {}).get('status', '')
-                if status in ['CANCELED', 'FILLED', 'REJECTED', 'EXPIRED']:
-                    break
+                result = order.get('result', {})
+                # result is a dict on the single-order envelope; guard anyway so
+                # a batched list cannot raise out of this public method.
+                if isinstance(result, dict):
+                    status = result.get('status', '')
+                    if status in ['CANCELED', 'FILLED', 'REJECTED', 'EXPIRED']:
+                        break
             cancel_status = self.cancel_order(symbol, orderid)
             if self.is_success(cancel_status):
                 break
@@ -835,7 +875,7 @@ class CryptocomFutureSdk(Base):
             if placeOrder == self.skip_message:
                 break
             sleep(1)
-            orderStatus = self.get_order(symbol, placeOrder.get('result', {}).get('order_id'))
+            orderStatus = self.get_order(symbol, self._extract_order_id(placeOrder))
             if self.is_success(orderStatus):
                 status = orderStatus.get('result', {}).get('status', '')
                 if status in ['ACTIVE', 'NEW', 'PENDING', 'FILLED']:
@@ -853,7 +893,7 @@ class CryptocomFutureSdk(Base):
             if placeOrder == self.skip_message:
                 break
             sleep(1)
-            orderStatus = self.get_order(symbol, placeOrder.get('result', {}).get('order_id'))
+            orderStatus = self.get_order(symbol, self._extract_order_id(placeOrder))
             if self.is_success(orderStatus):
                 status = orderStatus.get('result', {}).get('status', '')
                 if status in ['ACTIVE', 'NEW', 'PENDING', 'FILLED']:
@@ -917,9 +957,21 @@ class CryptocomFutureSdk(Base):
         result = raw.get("result")
         if not isinstance(result, dict) or "order_id" not in result:
             return None
+        # The field is avg_price, not average_price — the old spelling never
+        # matched, so every order reported its limit price as the average.
+        # crypto.com sends avg_price as the STRING "0" until the order fills,
+        # which is truthy, so a plain `or` fallback would return "0" rather
+        # than the limit price. Treat every zero spelling as absent.
+        avg_price = result.get("avg_price")
+        try:
+            avg_price = float(avg_price) if avg_price is not None else 0.0
+        except (TypeError, ValueError):
+            avg_price = 0.0
+        if avg_price <= 0:
+            avg_price = result.get("limit_price")
         return {
             "orderId": result.get("order_id"),
-            "avgPrice": result.get("average_price") or result.get("limit_price"),
+            "avgPrice": avg_price,
             "status": result.get("status"),
         }
 
@@ -934,7 +986,8 @@ class CryptocomFutureSdk(Base):
             sleep(0.09)
             if placeOrder == self.skip_message:
                 return self.skip_message
-            orderStatus = self.get_order(symbol, placeOrder.get('result', {}).get('order_id'))
+            order_id = self._extract_order_id(placeOrder)
+            orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = orderStatus.get('result', {}).get('status', '')
                 if status == 'FILLED':
@@ -952,7 +1005,7 @@ class CryptocomFutureSdk(Base):
                 except Exception:
                     cur_price_f = 0
                 if float(tempPrice) != cur_price_f:
-                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), placeOrder.get('result', {}).get('order_id'), None)
+                    replaceOrder = self.modify_order(symbol, common.float_to_str(tempPrice), common.float_to_str(qty), order_id, None)
                     if replaceOrder == self.skip_message:
                         return orderStatus
 
@@ -967,7 +1020,8 @@ class CryptocomFutureSdk(Base):
             sleep(0.05)
             if placeOrder == self.skip_message:
                 break
-            orderStatus = self.get_order(symbol, placeOrder.get('result', {}).get('order_id'))
+            order_id = self._extract_order_id(placeOrder)
+            orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = orderStatus.get('result', {}).get('status', '')
                 if status == 'FILLED':
@@ -985,7 +1039,7 @@ class CryptocomFutureSdk(Base):
                 except Exception:
                     cur_price_f = 0
                 if float(tempPrice) != cur_price_f:
-                    replaceOrder = self.modify_order(symbol, tempPrice, qty, placeOrder.get('result', {}).get('order_id'), None)
+                    replaceOrder = self.modify_order(symbol, tempPrice, qty, order_id, None)
                     if replaceOrder == self.skip_message:
                         return orderStatus
         return orderStatus

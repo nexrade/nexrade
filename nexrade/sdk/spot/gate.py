@@ -16,6 +16,7 @@ import re
 import random
 from nexrade.api.gate import GateSpotApi
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
+from nexrade.sdk.queue.gate import GateSpotQueueMixin, Q_OP_PLACE, Q_OP_CANCEL
 EXCHANGE=os.path.splitext(os.path.basename(__file__))[0]
 
 _TIMEFRAME_MAP = {
@@ -24,7 +25,7 @@ _TIMEFRAME_MAP = {
     '1d': '1d', '7d': '7d', '1w': '7d', '1M': '30d',
 }
 
-class GateSpotSdk(Base):
+class GateSpotSdk(GateSpotQueueMixin, Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
         self.api_key = config.get('api_key')
@@ -43,10 +44,21 @@ class GateSpotSdk(Base):
         self.handle_error = config.get('handle_error',None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
-        # Transport for order mutations only: 'rest' (default, API-key signed)
-        # or 'agent' (Gate agent interface — see nexrade/api/gate/v4/agent.py).
+        # Transport for order mutations only:
+        #   'queue'  — place / batch / cancel push to a Redis list;
+        #                       call process_queue() to batch-execute them.
+        #   'rest'(default)— send directly via the API-key-signed client.
+        #   'agent'           — Gate agent interface (nexrade/api/gate/v4/agent.py).
         # Market-data reads always stay on the REST client.
-        self.order_transport = config.get('order_transport', 'rest')
+        self.order_transport = (config.get('order_transport', 'rest') or 'rest').strip().lower()
+        # Queue-transport tuning (only used when order_transport='queue'):
+        #   queue_expire       — TTL (seconds) on the Redis order-queue key
+        #                        refreshed on every enqueue.  Default 60.
+        #   enable_deduplication — collapse duplicate place/cancel items
+        #                        when draining.  Default True.
+        self.queue_expire = int(config.get('queue_expire', 60))
+        self.enable_deduplication = bool(config.get('enable_deduplication', True))
+        self.queue_max_buy_per_symbol = int(config.get('queue_max_buy_per_symbol', 6))
         self.agent_token = config.get('agent_token')
         self._delays = {
             'get_bid_ask' : 10,
@@ -372,6 +384,9 @@ class GateSpotSdk(Base):
                 "text": client_oid,
                 "account": account
             }
+
+            if self._queue_available():
+                return self._enqueue_item(Q_OP_PLACE, params)
 
             response = self._order_session().create_order(params)
 
@@ -765,26 +780,39 @@ class GateSpotSdk(Base):
             re_symbol=self.reformat_symbol(symbol)
             params = {
                 "currency_pair": re_symbol,
-                "order_id": orderId 
+                "order_id": orderId
             }
             if clientOid!=None:
                 print ("clientOid not support cancel")
+            if self._queue_available():
+                # Gate's single-cancel API takes the order id on the URL path,
+                # so the batch cancel payload only needs id + currency_pair.
+                batch_params = {
+                    "id": str(orderId),
+                    "currency_pair": re_symbol,
+                }
+                return self._enqueue_item(Q_OP_CANCEL, batch_params)
             placeOrder=self._order_session().cancel_order(params)
 
             if not self.is_success(placeOrder):
                 raise Exception(placeOrder)
             return placeOrder
-            
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)
-    
+
     def cancel_orders(self,symbol,orderId=[]):
         try:
             if len(orderId)>0:
                 orderIdList = [{"id": str(id),"currency_pair":self.reformat_symbol(symbol)} for id in orderId]
             else:
                 raise Exception("Null Id and Oid")
+            if self._queue_available():
+                results = [
+                    self._enqueue_item(Q_OP_CANCEL, item) for item in orderIdList
+                ]
+                return {"queued": True, "results": results}
             response=self._order_session().cancel_orders(orderIdList)
             if self.is_success(response):
                 return response
@@ -885,6 +913,11 @@ class GateSpotSdk(Base):
     
     def batch_place_orders(self,symbol,orderList):
         try:
+            if self._queue_available():
+                results = [
+                    self._enqueue_item(Q_OP_PLACE, order) for order in orderList
+                ]
+                return {"queued": True, "results": results}
             response=self._order_session().batch_order(orderList)
             if not self.is_success(response):
                 raise Exception(response)
@@ -897,9 +930,12 @@ class GateSpotSdk(Base):
         '''IMPORTANT classify strategy by name_strategy'''
         '''w == true => oid = lock'''
         '''w == false => oid = symbol'''
+        random_suffix = str(common.random_digits(10))
         if is_custom:
             return "t-"+name_strategy+str(common.random_digits(10))
-        return "t-"+symbol.replace("$","")+str(common.random_digits(10))
+        cleaned_symbol =common.convert_to_base64_short(symbol.replace("$",""))
+        # return "t-"+clean_symbol+str(common.random_digits(10))
+        return "t-"+f"{cleaned_symbol}{random_suffix}"[:28]  # Max 32 chars
 
     def open_buy(self,symbol,qty,pricePrecision,bid_price=0):
         placeOrder = self.error_message

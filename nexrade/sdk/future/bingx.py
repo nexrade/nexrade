@@ -28,11 +28,14 @@ _TIMEFRAME_MAP = {
     '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
 }
 
-# BingX swap order `status` is a string; the numeric-string entries are a
-# defensive fallback in case the field is ever returned as an int code.
-_FILLED_STATUS = {'FILLED', '3', 'CLOSE', 'DEAL'}
-_CANCEL_STATUS = {'CANCELED', 'CANCELLED', '4', '5', 'REJECTED', 'EXPIRED'}
-_OPEN_STATUS = {'NEW', '1', 'PARTIALLY_FILLED', '2', 'LIVE', 'PENDING', 'ACCEPTED'}
+# BingX swap order `status` is a string (live-verified via  swap samples:
+# 'NEW', 'PENDING', 'PARTIALLY_FILLED', 'FILLED', 'CANCELED'/'CANCELLED').
+# 'RUNNING' covers collect/order-algo payloads; 'FAILED' is  canceled
+# bucket. The old numeric-code fallbacks ('1'..'5') were Binance spot legacy
+# and matched nothing BingX emits.
+_FILLED_STATUS = {'FILLED'}
+_CANCEL_STATUS = {'CANCELED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'FAILED'}
+_OPEN_STATUS = {'NEW', 'PENDING', 'PARTIALLY_FILLED', 'LIVE', 'PENDING_NEW', 'ACCEPTED', 'RUNNING'}
 
 
 class BingXFutureSdk(Base):
@@ -401,6 +404,49 @@ class BingXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e) or []
 
+    def get_funding_rate(self, symbol):
+        """Fetch current funding rate / mark price for one USDT perpetual.
+
+        Reads ``quote/premiumIndex`` (live-verified 2026-09): the current
+        rate is ``lastFundingRate`` plus the NEXT settle ``nextFundingTime`` —
+        the older ``quote/fundingRate`` endpoint returns settled history
+        (``fundingTime`` already past) and has no next-settle field.
+        Returns the raw API response; ``error_message`` on failure.
+        """
+        try:
+            re_symbol = self.reformat_symbol(symbol)
+            response = self.session_unauth.get_premium_index({'symbol': re_symbol})
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 82950.1}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw.get('data', {})
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            return {
+                'funding_rate': float(data.get('lastFundingRate', 0)),
+                'next_funding_time': int(data.get('nextFundingTime', 0)),
+                'mark_price': float(data.get('markPrice', 0)),
+            }
+        except Exception as e:
+            return self.log_error(e)
+
     def get_symbol_details(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "")
@@ -421,13 +467,21 @@ class BingXFutureSdk(Base):
         BingX swap ``quote/contracts`` returns ``pricePrecision`` /
         ``quantityPrecision`` as integers directly, so they are used as-is;
         the step sizes are derived from those precisions (``10**-precision``).
-        No contract-type filter — BingX does not expose one (matches Bitget /
-        Gate / MEXC / KuCoin).
 
-        Keys are the UNIFIED symbol form with no separators (BTCUSDT).
-        Mirrors ``nexrade.sdk.future.mexc.get_precision``: ``symbol=None``
-        returns every contract; a single symbol (BTCUSDT, btc_usdt or the
-        native form) returns just that entry, falling back to the cached
+        Live-verified field mapping (2026-09):
+          - ``tradeMinUSDT`` (not ``minTradeAmount``) — min notional in USDT
+          - ``tradeMinQuantity`` (not ``minTradeNum``) — min base qty
+          - ``size`` — contract size (multiplier per lot)
+          - ``status`` — integer: 1 = active, 25 = delisted/paused
+          - ``apiStateOpen`` — string ``"true"``/``"false"``: whether new
+            orders are accepted via API (146 of 1253 contracts are ``"false"``)
+          - ``apiStateClose`` — string ``"true"``/``"false"``: whether
+            close-only is allowed via API
+
+        Contracts with ``status != 1`` are excluded (delisted). Keys are the
+        UNIFIED symbol form with no separators (BTCUSDT). ``symbol=None``
+        returns every active contract; a single symbol (BTCUSDT, btc_usdt or
+        the native form) returns just that entry, falling back to the cached
         PRECISIONS record when the contract list has no match. Unknown
         symbols return ``{}``. ``delay`` is the freshness window for the
         contract list.
@@ -438,6 +492,9 @@ class BingXFutureSdk(Base):
         def _process_symbol_info(info):
             price_precision = int(info.get('pricePrecision', 0) or 0)
             qty_precision = int(info.get('quantityPrecision', 0) or 0)
+            # apiStateOpen is a STRING "true"/"false", not a bool
+            api_open = str(info.get('apiStateOpen', '')).lower() == 'true'
+            status = info.get('status')
             return {
                 'pricePrecision': price_precision,
                 'qtyPrecision': qty_precision,
@@ -445,11 +502,10 @@ class BingXFutureSdk(Base):
                 'minStepQty': common.format_decimal_price(qty_precision) if qty_precision else 0,
                 'sizeMultiplier': common.format_decimal_price(qty_precision) if qty_precision else 0,
                 'tickSize': common.format_decimal_price(price_precision) if price_precision else 0,
-                'mintradeUSDT': float(info.get('minTradeAmount', 5) or 5),
-                'mintradingQty': float(info.get('minTradeNum', 1) or 1),
-                'minLever': int(info.get('minLeverage', 1) or 1),
-                'maxLever': int(info.get('maxLeverage', 100) or 100),
+                'mintradeUSDT': float(info.get('tradeMinUSDT', 0) or 0),
+                'mintradingQty': float(info.get('tradeMinQuantity', 0) or 0),
                 'maxtradingQty': None,
+                'allowTradingAPI': api_open and status == 1,
             }
 
         def _entries():

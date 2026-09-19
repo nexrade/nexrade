@@ -72,7 +72,7 @@ flowchart TD
     USER --> SE["Single Exchange<br/>nexrade.Binance  nexrade.Mexc  nexrade.Gate ..."]
     USER --> SP["Spot - Multi-exchange spot<br/>spot aggregator"]
     USER --> FU["Futures - Multi-exchange futures<br/>futures aggregator"]
-    USER --> DP["Data Providers<br/>Coingecko  CoinMarketCap"]
+    USER --> DP["Data Providers<br/>Coingecko  CoinMarketCap  DexScreener  CoinPaprika  DIA"]
 
     SE  --> IFACE["Consistent interface<br/>same methods on every exchange<br/>swap exchange by changing one string"]
     SP  --> AUTO["Auto credential loading<br/>BOT_ACCOUNT env  account_map  prefix"]

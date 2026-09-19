@@ -80,6 +80,9 @@ spot = nexrade.Spot({
 | `sdk/delivery/*.py`          | Per-exchange delivery (coin-margined) SDKs. Gate.io only.                                                                                          |
 | `sdk/spot/_coingecko.py`     | CoinGecko data provider.                                                                                                                         |
 | `sdk/spot/_coinmarketcap.py` | CoinMarketCap data provider (same interface as CoinGecko).                                                                                      |
+| `sdk/spot/_dexscreener.py`   | DexScreener data provider — on-chain/DEX pairs by chain + address, no auth.                                                                   |
+| `sdk/spot/_coinpaprika.py`   | CoinPaprika data provider — CEX market data (12,000+ coins), OHLCV, exchanges, tags; no auth on the free host.                                 |
+| `sdk/spot/_dia.py`           | DIA data provider — oracle prices from exchange trade data; case-sensitive symbols, no bulk/history endpoints.                                 |
 | `api/`*                      | Raw HTTP API wrappers (no caching, minimal logic) used internally by the SDKs.                                                                   |
 | `utils/redis_cache.py`       | Redis-backed caching with `RedisCacheManager`.                                                                                                   |
 | `utils/req.py`               | Thin wrapper: `nexrade.http()` → `req.client()` → `nexrade_req.Client()`.                                                                        |

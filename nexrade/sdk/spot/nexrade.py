@@ -16,6 +16,7 @@ _REGISTRY = {
     'binance':      ('nexrade.sdk.spot.binance',    'BinanceSpotSdk'),
     'bybit':        ('nexrade.sdk.spot.bybit',      'BybitSpotSdk'),
     'mexc':         ('nexrade.sdk.spot.mexc',       'MexcSpotSdk'),
+    'aster':        ('nexrade.sdk.spot.aster',      'AsterSpotSdk'),
     'gate':         ('nexrade.sdk.spot.gate',       'GateSpotSdk'),
     'kucoin':       ('nexrade.sdk.spot.kucoin',     'KuCoinSpotSdk'),
     'okx':          ('nexrade.sdk.spot.okx',        'OkxSpotSdk'),
@@ -43,6 +44,9 @@ _REGISTRY = {
     'toobit':       ('nexrade.sdk.spot.toobit',     'ToobitSpotSdk'),
     'weex':         ('nexrade.sdk.spot.weex',       'WeexSpotSdk'),
     'hotcoin':      ('nexrade.sdk.spot.hotcoin',    'HotcoinSpotSdk'),
+    'blofin':       ('nexrade.sdk.spot.blofin',     'BlofinSpotSdk'),
+    'orangex':      ('nexrade.sdk.spot.orangex',    'OrangexSpotSdk'),
+    'coinw':        ('nexrade.sdk.spot.coinw',      'CoinwSpotSdk'),
     # 'probit':       ('nexrade.sdk.spot.probit',     'ProbitSpotSdk'),
 }
 
@@ -50,6 +54,9 @@ _REGISTRY = {
 _PROVIDERS = {
     'coinmarketcap': ('nexrade.sdk.spot._coinmarketcap', 'CoinmarketCapSDK'),
     'coingecko':     ('nexrade.sdk.spot._coingecko',     'CoingeckoSDK'),
+    'dexscreener':   ('nexrade.sdk.spot._dexscreener',   'DexscreenerSDK'),
+    'coinpaprika':   ('nexrade.sdk.spot._coinpaprika',   'CoinpaprikaSDK'),
+    'dia':           ('nexrade.sdk.spot._dia',           'DiaSDK'),
 }
 
 # Keys consumed by Spot itself — NOT forwarded to exchange configs
@@ -123,6 +130,8 @@ class Spot(Base):
     ----------------------------------------------------------------
     mixed.coinmarketcap        mixed.coinmarketcap_spot
     mixed.coingecko            mixed.coingecko_spot
+    mixed.dexscreener          mixed.dexscreener_spot   (on-chain / DEX pairs)
+    mixed.coinpaprika          mixed.coinpaprika_spot   (CEX market data, rank-ordered)
     mixed['coinmarketcap_spot']
     """
 

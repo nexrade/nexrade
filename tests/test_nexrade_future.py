@@ -1170,6 +1170,24 @@ def test_weex_is_always_one_way() -> None:
     import inspect
     assert "is_hedge" in inspect.signature(sdk.place_order).parameters
 
+    # ...and it must be a NAMED sink, not a **kwargs catch-all: place_order
+    # forwards leftover kwargs into the signed request body, so an
+    # exchange-agnostic caller passing is_hedge=True would otherwise ship a
+    # nexrade-local flag on the wire to WEEX.
+    sent = {}
+
+    def fake_place_order(params):
+        sent["params"] = params
+        return {"code": 0, "msg": "ok", "data": {"order_id": "1"}}
+
+    sdk.session_auth.place_order = fake_place_order
+    result = sdk.place_order("BTCUSDT", 1, 64000, "buy", False, is_hedge=True)
+    assert sdk.is_success(result), result
+    assert "is_hedge" not in sent["params"], sent["params"]
+    # Legit extras still ride along, so the kwargs passthrough is intact.
+    sdk.place_order("BTCUSDT", 1, 64000, "buy", False, take_profit_price="1")
+    assert sent["params"].get("take_profit_price") == "1", sent["params"]
+
 
 def test_weex_reformat_symbol_to_v2_cmt_prefix() -> None:
     """``BTCUSDT`` -> ``cmt_btcusdt`` for v2 single-symbol endpoints.
@@ -1213,7 +1231,13 @@ def test_weex_orderbook_limit_clamps_to_15() -> None:
                 "data": {"asks": [["64700.0", "1.0"]], "bids": [["64690.0", "1.0"]]},
             }
 
-    def fake_get(url, params=None, **kw):
+    def fake_get(params=None, **kw):
+        # Patched onto WeexFutureApi.get_orderbook(self, params), which the
+        # SDK always calls with params as the SINGLE positional arg — so the
+        # dict lands here, not on a `url` first arg. (The previous signature,
+        # `fake_get(url, params=None)`, matched a raw requests.get() call
+        # instead and therefore captured None for every limit value, making
+        # the assertions below unpassable regardless of the SDK's clamping.)
         captured["limit"] = (params or {}).get("limit")
         return FakeResp()
     sdk.session_unauth.get_orderbook = fake_get
@@ -1620,21 +1644,21 @@ def test_whitebit_kline_field_order_is_ohcl() -> None:
 # ── 16. Kraken cross-audit regressions ──────────────────────────────────
 
 
-def test_kraken_signing_strips_derivatives_prefix() -> None:
-    """The signed ``endpointPath`` must NOT include the ``/derivatives`` prefix.
+def test_kraken_signing_matches_reference_no_nonce() -> None:
+    """Kraken **Futures** auth is ``sha256(postData + signedPath)`` → HMAC-SHA512
+    with the base64-decoded secret, base64-encoded, sent as ``Authent``.
 
-    Found by cross-audit and confirmed against Kraken's own reference client,
-    which does exactly this before hashing::
+    Crucially it uses **no nonce** — that is Kraken *spot* auth. The old client
+    embedded a nonce in the hash AND sent a ``Nonce`` header, which made every
+    authenticated call fail with a generic ``authenticationError`` that is
+    byte-identical to a bad-key response, so it looked like a credentials
+    problem. Confirmed against  ``krakenfutures.sign()``: it builds
+    ``auth = postData + '/api/' + endpoint`` (``/derivatives`` stripped, no
+    nonce) and sets only ``APIKey`` / ``Authent`` / ``Content-Type``.
 
-        if endpoint.startswith('/derivatives'):
-            endpoint = endpoint[len('/derivatives'):]
-
-    The docs' worked example path is likewise ``/api/v3/orderbook``. The
-    request URL still carries ``/derivatives`` - only the signature payload
-    drops it. Signing the full path yields a well-formed but non-verifying
-    Authent, and Kraken answers with a generic ``authenticationError`` that is
-    byte-identical to a bad-key response, so this failed 100% of authenticated
-    calls while looking like a credentials problem.
+    This test pins the algorithm by comparing against an in-test re-implementation
+    of  exact formula, and asserts the signed path for derivatives
+    endpoints drops ``/derivatives`` while history endpoints pass through.
     """
     import base64
     import hashlib
@@ -1644,35 +1668,115 @@ def test_kraken_signing_strips_derivatives_prefix() -> None:
     secret = base64.b64encode(b'x' * 64).decode()
     api = KrakenFutureApi('KEY', secret)
 
-    def reference(post_data, nonce, endpoint):
-        # Kraken's published algorithm, verbatim.
+    def reference(post_data, endpoint):
+        #  krakenfutures.sign() verbatim: no nonce.
         if endpoint.startswith('/derivatives'):
             endpoint = endpoint[len('/derivatives'):]
-        digest = hashlib.sha256((post_data + nonce + endpoint).encode()).digest()
+        digest = hashlib.sha256((post_data + endpoint).encode()).digest()
         return base64.b64encode(
             hmac.new(base64.b64decode(secret), digest, hashlib.sha512).digest()).decode()
 
-    nonce = '1415957147987'
     cases = [
         ('/derivatives/api/v3/accounts', ''),
         ('/derivatives/api/v3/sendorder', 'symbol=PF_XBTUSD&side=buy&size=1'),
         ('/derivatives/api/v3/openpositions', ''),
         ('/derivatives/api/v3/leveragepreferences', 'symbol=PF_XBTUSD&maxLeverage=5'),
+        ('/derivatives/api/v3/orders/status', 'orderIds=abc&orderIds=def'),
     ]
     for path, post_data in cases:
-        assert api._sign(post_data, nonce, path) == reference(post_data, nonce, path), path
+        assert api._sign(post_data, path) == reference(post_data, path), path
 
     # History endpoints have no /derivatives prefix - they must pass through.
-    assert api._sign('', nonce, '/api/history/v3/orders') == \
-        reference('', nonce, '/api/history/v3/orders')
+    assert api._sign('', '/api/history/v3/orders') == \
+        reference('', '/api/history/v3/orders')
 
     # And the stripping must actually change the result, else the test is vacuous.
-    stripped = api._sign('', nonce, '/derivatives/api/v3/accounts')
+    stripped = api._sign('', '/derivatives/api/v3/accounts')
     unstripped = base64.b64encode(hmac.new(
         base64.b64decode(secret),
-        hashlib.sha256(('' + nonce + '/derivatives/api/v3/accounts').encode()).digest(),
+        hashlib.sha256(('' + '/derivatives/api/v3/accounts').encode()).digest(),
         hashlib.sha512).digest()).decode()
     assert stripped != unstripped
+
+
+def test_kraken_request_sends_no_nonce_and_sets_content_type() -> None:
+    """Every signed request must carry ``APIKey`` + ``Authent`` +
+    ``Content-Type`` and must NOT carry a ``Nonce`` header (futures has no
+    nonce; sending one is harmless-but-wrong and a symptom of the old broken
+    signing path).
+    """
+    import base64
+    from nexrade.api.kraken import KrakenFutureApi
+
+    secret = base64.b64encode(b'x' * 64).decode()
+
+    class FakeResp:
+        def json(self):
+            return {'result': 'success'}
+
+        @property
+        def text(self):
+            return '{"result": "success"}'
+
+    class Capture:
+        def __init__(self):
+            self.headers = None
+
+        def get(self, url, params=None, headers=None, **kw):
+            self.headers = headers
+            return FakeResp()
+
+        def post(self, url, params=None, headers=None, **kw):
+            self.headers = headers
+            return FakeResp()
+
+        def put(self, url, params=None, headers=None, **kw):
+            self.headers = headers
+            return FakeResp()
+
+    cap = Capture()
+    api = KrakenFutureApi('KEY', secret, scraping=cap)
+    api.get_wallet_balance({})
+    assert cap.headers is not None
+    assert cap.headers.get('APIKey') == 'KEY'
+    assert cap.headers.get('Authent')
+    assert cap.headers.get('Content-Type') == 'application/x-www-form-urlencoded'
+    assert 'Nonce' not in cap.headers
+
+
+def test_kraken_orderids_encoded_as_repeated_keys() -> None:
+    """``orders/status`` takes a REPEATED-KEY ``orderIds`` list
+    (``orderIds=a&orderIds=b``), matching  ``urlencode_with_array_repeat``.
+    A comma-joined single value is NOT the wire format.
+    """
+    import base64
+    from urllib.parse import urlencode
+    from nexrade.api.kraken import KrakenFutureApi
+
+    secret = base64.b64encode(b'x' * 64).decode()
+    api = KrakenFutureApi('KEY', secret)
+
+    class FakeResp:
+        def json(self):
+            return {'result': 'success'}
+
+    class Capture:
+        def __init__(self):
+            self.url = None
+
+        def post(self, url, params=None, headers=None, **kw):
+            self.url = url
+            return FakeResp()
+
+    cap = Capture()
+    api2 = KrakenFutureApi('KEY', secret, scraping=cap)
+    api2.get_order_status({'orderIds': ['aaa', 'bbb'], 'cliOrdIds': ['c1', 'c2']})
+    q = cap.url.split('?', 1)[1]
+    # Each id repeats its key; order preserved.
+    assert 'orderIds=aaa&orderIds=bbb' in q
+    assert 'cliOrdIds=c1&cliOrdIds=c2' in q
+    # Sanity: a single scalar still encodes normally.
+    assert urlencode({'orderIds': 'solo'}, doseq=True) == 'orderIds=solo'
 
 
 def test_kraken_position_parses_iso_timestamp_and_symbol() -> None:
@@ -2732,3 +2836,25 @@ def test_mexc_precision_live_min_notional_reconciles_with_bid() -> None:
     assert single['BTCUSDT']['mintradingQty'] == btc['mintradingQty']
     assert single['BTCUSDT']['maxPositionUSDT'] == pytest.approx(
         btc['maxPositionUSDT'], rel=0.01)
+
+
+# ── Bitunix Futures ────────────────────────────────────────────────────────
+
+def test_bitunix_registry_entry() -> None:
+    module_path, class_name = _REGISTRY["bitunix"]
+    assert module_path == "nexrade.sdk.future.bitunix"
+    assert class_name == "BitunixFutureSdk"
+
+
+def test_bitunix_aggregator_has() -> None:
+    futures = nexrade.Futures({"exchanges": ["bitunix"], "strict_credentials": False})
+    assert futures.has("bitunix") is True
+
+
+def test_bitunix_is_success_envelope() -> None:
+    sdk = nexrade.future_exchange("bitunix")
+    assert sdk.is_success({"code": 0, "msg": "Success", "data": {}}) is True
+    assert sdk.is_success({"code": 10008, "msg": "Parameter error"}) is False
+    assert sdk.is_success({"code": 404, "msg": "Not Found"}) is False
+    for bad in (None, [], "x", {}, {"code": None}):
+        assert sdk.is_success(bad) is False

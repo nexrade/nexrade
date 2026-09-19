@@ -220,3 +220,9 @@ class BybitSpotApi:
     
     def withdraw(self, params):
         return self.sign_request('POST', '/v5/asset/withdraw/create', params)
+
+    def inter_transfer(self, params):
+        # V5 JSON-body signed (X-BAPI-SIGN header), not the legacy query-style
+        # sign_request. category is NOT required here — inter-transfer only
+        # needs transferId/fromAccountType/toAccountType/coin/amount.
+        return self.sign_request_post_json('POST', '/v5/asset/transfer/inter-transfer', params)

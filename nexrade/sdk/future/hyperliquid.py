@@ -324,39 +324,93 @@ class HyperliquidFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers(self, delay=-1):
-        """Get all tickers"""
+        """Get all perp tickers keyed by human-readable coin name.
+
+        Backed by ``metaAndAssetCtxs`` rather than ``allMids``. The raw
+        allMids feed mixes three key types — main-dex perp names
+        (``BTC``), spot market ids (``@1``), and binary-option ids
+        (``#12090``) — which are unusable as symbols downstream.
+        ``metaAndAssetCtxs`` returns the perpetual universe only, already
+        keyed by native coin name, with a full context record per asset
+        (``midPx``, ``markPx``, ``prevDayPx``, ``funding``,
+        ``openInterest``, ``dayNtlVlm``, ``dayBaseVlm``, ``impactPxs``).
+        HIP-3 builder-dex perps are not included; those need per-dex
+        requests and are addressed as ``'dex:NAME'`` there.
+
+        Returns:
+            dict ``{coin_name: ctx_dict}``, or ``self.error_message`` on
+            failure. Cache sub-key is ``"ctx"`` to avoid colliding with
+            legacy cached allMids payloads written before this change.
+        """
         if delay > 0:
-            cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "")
+            cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "ctx")
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
             params = {}
-            response = self.session_unauth.get_tickers(params)
+            response = self.session_unauth.get_meta_and_asset_ctxs(params)
             if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "", response, 9999)
-                return response
+                # response is [meta, ctxs] — two parallel arrays; zip the
+                # universe coin names onto their context records.
+                tickers = {}
+                if isinstance(response, list) and len(response) >= 2:
+                    meta, ctxs = response[0], response[1]
+                    universe = meta.get('universe', []) if isinstance(meta, dict) else []
+                    for asset, ctx in zip(universe, ctxs):
+                        name = asset.get('name', '') if isinstance(asset, dict) else ''
+                        if name and isinstance(ctx, dict):
+                            tickers[name] = ctx
+
+                self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "ctx", tickers, 9999)
+                return tickers
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
     def get_ticker_normalize(self, delay=-1):
-        """Get normalized tickers for all symbols"""
+        """Get normalized tickers for all perp symbols.
+
+        Maps the name-keyed context dicts from ``get_tickers()`` onto the
+        unified 13-key ticker schema. Hyperliquid publishes no intraday
+        high/low in the asset context, so ``highPrice``/``lowPrice`` stay
+        0; ``bidPrice``/``askPrice`` are taken from ``impactPxs`` (the
+        depth-weighted touch prices) and ``openPrice`` from ``prevDayPx``
+        (the price 24h ago, which is what ``priceChange`` is relative to).
+        """
         try:
             raw = self.get_tickers(delay)
-            if not self.is_success(raw):
+            if not isinstance(raw, dict) or not self.is_success(raw):
                 return []
-            
-            # Hyperliquid returns {'BTC': '71234.5', ...}
+
             normalized = []
-            for symbol, price_str in raw.items():
-                normalized.append({
-                    'symbol': self.clean_symbol(symbol),
-                    'lastPrice': float(price_str),
-                    'bidPrice': 0, 'askPrice': 0, 'openPrice': 0,
-                    'highPrice': 0, 'lowPrice': 0, 'volume': 0,
-                    'quoteVolume': 0, 'priceChange': 0, 'priceChangePercent': 0,
-                    'timestamp': int(time.time() * 1000), 'count': 0
-                })
+            for symbol, ctx in raw.items():
+                # Legacy allMids cache rows (value = price string) are
+                # tolerated so a stale cache can never poison the schema.
+                if isinstance(ctx, str):
+                    ctx = {'midPx': ctx}
+                if not isinstance(ctx, dict):
+                    continue
+                try:
+                    mid = float(ctx.get('midPx') or 0)
+                    prev = float(ctx.get('prevDayPx') or 0)
+                    change = mid - prev
+                    impact = ctx.get('impactPxs') or []
+                    normalized.append({
+                        'symbol': self.clean_symbol(symbol),
+                        'lastPrice': mid,
+                        'bidPrice': float(impact[0]) if impact else 0,
+                        'askPrice': float(impact[1]) if len(impact) > 1 else 0,
+                        'openPrice': prev,
+                        'highPrice': 0,
+                        'lowPrice': 0,
+                        'volume': float(ctx.get('dayBaseVlm') or 0),
+                        'quoteVolume': float(ctx.get('dayNtlVlm') or 0),
+                        'priceChange': change,
+                        'priceChangePercent': (change / prev * 100) if prev else 0,
+                        'timestamp': int(time.time() * 1000), 'count': 0
+                    })
+                except (AttributeError, TypeError, ValueError):
+                    continue
             return normalized
         except Exception as e:
             return self.log_error(e) or []

@@ -118,8 +118,14 @@ class BybitFutureSdk(Base):
             if "No new positions during delisting" in str(error):
                 return self.skip_message
             if "Qty invalid" in str(error):
+                return self.skip_message 
+            if "current position is zero" in str(error):
                 return self.skip_message
             if "The number of contracts exceeds minimum limit allowed" in str(error):
+                return self.skip_message
+            if "Price invalid" in str(error):
+                return self.skip_message
+            if "orderQty will be truncated to zero" in str(error):
                 return self.skip_message
         # if 'Order does not meet minimum order value 5USDT':
         if self.debug == False:

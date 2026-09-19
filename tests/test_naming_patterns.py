@@ -42,10 +42,12 @@ def test_spot_explicit_and_shorthand_are_same_class() -> None:
 
 def test_future_explicit_pascal() -> None:
     assert callable(nexrade.GateFuture)
+    assert callable(nexrade.BitunixFuture)
 
 
 def test_future_explicit_snake() -> None:
     assert callable(nexrade.gate_future)
+    assert callable(nexrade.bitunix_future)
 
 
 # ── Multiple exchanges resolve symmetrically ──────────────────────────────
@@ -75,6 +77,18 @@ def test_coingecko_provider() -> None:
 
 def test_coinmarketcap_provider() -> None:
     assert nexrade.CoinMarketCap is not None
+
+
+def test_dexscreener_provider() -> None:
+    assert nexrade.DexScreener is not None
+
+
+def test_coinpaprika_provider() -> None:
+    assert nexrade.CoinPaprika is not None
+
+
+def test_dia_provider() -> None:
+    assert nexrade.DIA is not None
 
 
 # ── Factory functions ───────────────────────────────────────────────────

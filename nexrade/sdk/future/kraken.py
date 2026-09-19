@@ -50,7 +50,6 @@ class KrakenFutureSdk(Base):
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
-        self.enable_time_sync = config.get('enable_time_sync', False)
         self._delays = {
             'get_bid_ask': 1,
             'get_orderbook': 1,
@@ -75,11 +74,11 @@ class KrakenFutureSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = KrakenFutureApi(
             "", "", timeout=self.timeout, scraping=self.scraping,
-            testnet=self.testnet, enable_time_sync=self.enable_time_sync
+            testnet=self.testnet
         )
         self.session_auth = KrakenFutureApi(
             self.api_key, self.secret, timeout=self.timeout, proxies=self.proxies,
-            testnet=self.testnet, enable_time_sync=self.enable_time_sync
+            testnet=self.testnet
         )
         if self.create_symbol_details:
             self.load_symbols()
@@ -343,9 +342,20 @@ self._user_key(''), response, 30,
             rates = raw.get('rates', [])
             if not rates:
                 return self.error_message
-            item = rates[0]
+            # The /v4 endpoint returns the WHOLE history in ascending
+            # (oldest-first) order — thousands of rows. Take the most recent
+            # by timestamp rather than assuming list position.
+            item = max(
+                rates,
+                key=lambda r: str(r.get('timestamp') or ''),
+            )
+            # `relativeFundingRate` is the per-funding-interval rate;
+            # `fundingRate` is the annualised figure and would not compare
+            # against other exchanges' per-interval rates.  uses
+            # relativeFundingRate.
             return {
-                'funding_rate': float(item.get('fundingRate', 0)),
+                'funding_rate': float(
+                    item.get('relativeFundingRate', item.get('fundingRate', 0))),
                 'next_funding_time': 0,
                 'mark_price': 0.0,
             }
@@ -459,8 +469,13 @@ self._user_key(''), response, 30,
                 asks = ob.get('asks') or []
                 if not bids or not asks:
                     return 0
-                bid = float(bids[0][0])
-                ask = float(asks[0][0])
+                # Kraken returns bids ASCENDING (worst bid first) and asks
+                # descending — index [0] on bids is the WEAKEST bid, not the
+                # best. max/min are order-independent and correct for either
+                # arrangement (live-verified: PF_RAREUSD bids[0]=0.003974
+                # while the best bid was 0.019717 at the end of the list).
+                bid = max(float(b[0]) for b in bids)
+                ask = min(float(a[0]) for a in asks)
                 if bid >= ask:
                     return 0
                 self.redis_cache.save_data(
@@ -494,8 +509,10 @@ self._user_key(''), response, 30,
                 asks = ob.get('asks') or []
                 if not bids or not asks:
                     return 0, 0
-                bid = float(bids[0][0])
-                ask = float(asks[0][0])
+                # Same ordering trap as get_price: bids come back ascending
+                # (worst first), so bids[0][0] is NOT the best bid.
+                bid = max(float(b[0]) for b in bids)
+                ask = min(float(a[0]) for a in asks)
                 if bid >= ask:
                     return 0, 0
                 self.redis_cache.save_data(
@@ -543,14 +560,14 @@ self._user_key(''), response, 30,
 
             response = self.session_auth.place_order(params)
             if self.is_success(response):
-                status = response.get('sendStatus', {}).get('status', '')
-                if status in ('placed', 'partiallyFilled', 'filled', 'edited'):
-                    return response
-                if status in ('insufficientAvailableFunds', 'wouldNotReducePosition',
-                              'postWouldExecute', 'iocWouldNotExecute',
-                              'marketSuspended', 'invalidPrice', 'invalidSize'):
-                    return self.skip_message
-                raise Exception(response)
+                return response
+                # status = response.get('sendStatus', {}).get('status', '')
+                # if status in ('placed', 'partiallyFilled', 'filled', 'edited'):
+                #     return response
+                # if status in ('insufficientAvailableFunds', 'wouldNotReducePosition',
+                #               'postWouldExecute', 'iocWouldNotExecute',
+                #               'marketSuspended', 'invalidPrice', 'invalidSize'):
+                #     return self.skip_message
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
@@ -566,11 +583,16 @@ self._user_key(''), response, 30,
         try:
             params = {}
             if orderId:
-                # Kraken Futures orderStatus expects comma-separated ids, not a
-                # JSON array — urlencode would emit a literal "['abc']".
-                params['orderIds'] = ','.join(str(orderId).split(','))
+                # Kraken's orders/status takes a REPEATED-KEY list
+                # (``orderIds=a&orderIds=b``), like 
+                # urlencode_with_array_repeat. A comma-joined single value is
+                # NOT accepted; the API client urlencodes with doseq=True so
+                # the list expands correctly at send time.
+                ids = [x.strip() for x in str(orderId).split(',') if x.strip()]
+                params['orderIds'] = ids if len(ids) > 1 else ids[0]
             elif clientOid:
-                params['cliOrdIds'] = ','.join(str(clientOid).split(','))
+                ids = [x.strip() for x in str(clientOid).split(',') if x.strip()]
+                params['cliOrdIds'] = ids if len(ids) > 1 else ids[0]
             else:
                 raise Exception("Null Id and Oid")
             response = self.session_auth.get_order_status(params)
@@ -835,9 +857,38 @@ self._user_key(''), response, 30,
         returns just that entry, falling back to the cached PRECISIONS record
         when the instruments feed has no match. Unknown symbols return ``{}``.
         ``delay`` is the freshness window for the instruments feed.
+
+        Key semantics (matching MEXC's unified schema):
+
+        * ``mintradingQty`` — smallest order in base units (10^-cvtp).
+        * ``mintradeUSDT`` — that minimum priced in USDT via live tickers.
+          ``impactMidSize`` is a base-coin impact threshold, NOT a USDT
+          floor; storing it raw made PF_XBTUSD look like $0.08 min and
+          PF_DOGEUSD look like $45k min.
+        * ``maxtradingQty`` / ``maxPositionUSDT`` — Kraken publishes no
+          per-order max (only ``maxPositionSize``, the total position cap).
+          Both left unset rather than masquerading as order limits.
         """
         def _precision_key(native):
             return str(native or '').upper().replace('_', '').replace('-', '')
+
+        # Build a ticker lookup so we can price base-coin quantities in USDT,
+        # matching MEXC's approach.  Tickers use uppercase native keys.
+        ticker_prices = {}
+        try:
+            tickers = self.get_tickers(delay)
+            if isinstance(tickers, dict) and self.is_success(tickers):
+                for t in tickers.get('tickers', []):
+                    if isinstance(t, dict):
+                        tsym = t.get('symbol', '')
+                        bid = t.get('bid') or t.get('last') or 0
+                        if tsym:
+                            try:
+                                ticker_prices[str(tsym).upper()] = float(bid)
+                            except (TypeError, ValueError):
+                                pass
+        except Exception:
+            pass
 
         def _process_symbol_info(info):
             sym = info.get('symbol', '')
@@ -852,6 +903,13 @@ self._user_key(''), response, 30,
                 if tick_size is not None else 2
             )
             qty_precision = int(info.get('contractValueTradePrecision') or 0)
+            # Smallest order in base units: 10^-cvtp
+            # cvtp=4 → 0.0001 XBT, cvtp=0 → 1 DOGE, cvtp=1 → 0.1 LINK
+            min_qty = 10 ** -qty_precision if qty_precision > 0 else 1.0
+            # Price the minimum in USDT using the live bid, not impactMidSize
+            # (which is a base-coin impact-calculation threshold).
+            bid_price = ticker_prices.get(str(sym).upper(), 0)
+            min_trade_usdt = min_qty * bid_price if bid_price > 0 else 0.0
             margin_levels = info.get('marginLevels') or [{}]
             initial_margin = margin_levels[0].get('initialMargin') if margin_levels else None
             if initial_margin and float(initial_margin) > 0:
@@ -864,10 +922,10 @@ self._user_key(''), response, 30,
                 'minStepPrice': float(tick_size) if tick_size is not None else 0,
                 'minStepQty': float(step_qty),
                 'sizeMultiplier': float(step_qty),
-                'mintradeUSDT': float(info.get('impactMidSize') or 0),
+                'mintradingQty': min_qty,
+                'mintradeUSDT': min_trade_usdt,
                 'minLever': 1,
                 'maxLever': max_lever,
-                'maxtradingQty': info.get('maxPositionSize'),
             }
 
         def _entries():
@@ -934,13 +992,10 @@ self._user_key(''), response, 9999,
         while cancel_status == self.error_message:
             order = self.get_order(symbol, orderid)
             if self.is_success(order):
-                orders = (order.get('orders')
-                          or order.get('result', {}).get('orders')
-                          or [])
-                if orders:
-                    status = orders[0].get('status', '')
-                    if status in ('cancelled', 'canceled', 'filled', 'rejected', 'untriggered'):
-                        break
+                status = self._extract_status(order)
+                if status in ('CANCELLED', 'CANCELED', 'FILLED', 'REJECTED',
+                              'UNTRIGGERED'):
+                    break
             cancel_status = self.cancel_order(symbol, orderid)
             if self.is_success(cancel_status):
                 break
@@ -994,26 +1049,60 @@ self._user_key(''), response, 9999,
         if not isinstance(place_order_response, dict):
             return None
         ss = place_order_response.get('sendStatus') or {}
-        return ss.get('order_id') or ss.get('orderId')
+        order_id = ss.get('order_id') or ss.get('orderId')
+        if order_id:
+            return order_id
+        record = self._order_item(place_order_response)
+        return record.get('orderId') or record.get('order_id') if record else None
 
-    def _extract_status(self, order_status_response):
+    @staticmethod
+    def _order_item(order_status_response):
+        """First order record from an orders/status response, flattened.
+
+        Kraken's ``orders/status`` nests the order fields one level deeper
+        than the status (live-verified)::
+
+            {'orders': [{'order': {'orderId', 'side', 'quantity', 'filled',
+                                   'limitPrice', ...},
+                         'status': 'ENTERED_BOOK',
+                         'updateReason': None, 'error': None}]}
+
+        Older feeds returned flat records. Merging the nested ``order`` dict
+        over the record gives callers one dict with BOTH ``status`` and
+        ``limitPrice`` regardless of shape — reading ``limitPrice`` straight
+        off the record always yielded 0 on the nested shape, silently
+        disabling the amend-to-follow loops.
+        """
         if not isinstance(order_status_response, dict):
-            return ''
+            return None
         orders = (order_status_response.get('orders')
                   or order_status_response.get('result', {}).get('orders')
                   or [])
-        if orders:
-            return orders[0].get('status', '')
+        if not orders or not isinstance(orders[0], dict):
+            return None
+        record = orders[0]
+        inner = record.get('order')
+        if isinstance(inner, dict):
+            record = {**record, **inner}
+        return record
+
+    def _extract_status(self, order_status_response):
+        """Upper-cased order status.
+
+        The live feed uses UPPER_SNAKE statuses (``ENTERED_BOOK``, ``FILLED``,
+        ``CANCELLED``) while the older endpoints used lowercase camelCase
+        (``open``, ``partiallyFilled``); callers compare against the
+        upper-cased spellings of both.
+        """
+        record = self._order_item(order_status_response)
+        if record:
+            return str(record.get('status') or '').upper()
         return ''
 
     def _extract_price(self, order_status_response):
-        if not isinstance(order_status_response, dict):
-            return 0
-        orders = (order_status_response.get('orders')
-                  or order_status_response.get('result', {}).get('orders')
-                  or [])
-        if orders:
-            return orders[0].get('limitPrice') or orders[0].get('price') or 0
+        record = self._order_item(order_status_response)
+        if record:
+            return record.get('limitPrice') or record.get('price') or 0
         return 0
 
     def open_position_limit(self, symbol, qty, price_precision, ask_price, is_long):
@@ -1031,9 +1120,12 @@ self._user_key(''), response, 9999,
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = self._extract_status(orderStatus)
-                if status in ('open', 'untriggered', 'filled', 'partiallyFilled'):
+                # _extract_status upper-cases; ENTERED_BOOK is the live
+                # resting state, 'open' the legacy spelling.
+                if status in ('OPEN', 'UNTRIGGERED', 'FILLED',
+                              'PARTIALLYFILLED', 'ENTERED_BOOK'):
                     break
-                elif status in ('cancelled', 'canceled', 'rejected'):
+                elif status in ('CANCELLED', 'CANCELED', 'REJECTED'):
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
@@ -1052,9 +1144,12 @@ self._user_key(''), response, 9999,
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = self._extract_status(orderStatus)
-                if status in ('open', 'untriggered', 'filled', 'partiallyFilled'):
+                # _extract_status upper-cases; ENTERED_BOOK is the live
+                # resting state, 'open' the legacy spelling.
+                if status in ('OPEN', 'UNTRIGGERED', 'FILLED',
+                              'PARTIALLYFILLED', 'ENTERED_BOOK'):
                     break
-                elif status in ('cancelled', 'canceled', 'rejected'):
+                elif status in ('CANCELLED', 'CANCELED', 'REJECTED'):
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
@@ -1108,7 +1203,10 @@ self._user_key(''), response, 9999,
     def order_normalize(raw):
         """Normalize Kraken order response to unified dict.
 
-        Input:  nested dict {result, orders: [{order_id, limitPrice, status}]}
+        Input:  {result, orders: [{order: {orderId, limitPrice, ...}},
+                 status]}  — the live ``orders/status`` shape nests the order
+                 fields one level deeper and uses camelCase ``orderId``;
+                 older flat records with ``order_id`` are still accepted.
         Output: {orderId, avgPrice, status} or None if not a valid order dict.
         """
         if not isinstance(raw, dict):
@@ -1117,10 +1215,16 @@ self._user_key(''), response, 9999,
         if not isinstance(orders, list) or len(orders) == 0:
             return None
         item = orders[0]
-        if not isinstance(item, dict) or "order_id" not in item:
+        if not isinstance(item, dict):
+            return None
+        inner = item.get("order")
+        if isinstance(inner, dict):
+            item = {**item, **inner}
+        order_id = item.get("orderId") or item.get("order_id")
+        if not order_id:
             return None
         return {
-            "orderId": item.get("order_id"),
+            "orderId": order_id,
             "avgPrice": item.get("limitPrice") or item.get("price"),
             "status": item.get("status"),
         }
@@ -1142,9 +1246,9 @@ self._user_key(''), response, 9999,
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = self._extract_status(orderStatus)
-                if status == 'filled':
+                if status == 'FILLED':
                     return orderStatus
-                elif status in ('cancelled', 'canceled', 'rejected'):
+                elif status in ('CANCELLED', 'CANCELED', 'REJECTED'):
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
                 tempPrice = self.get_price(symbol, is_ask)
@@ -1177,9 +1281,9 @@ self._user_key(''), response, 9999,
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = self._extract_status(orderStatus)
-                if status == 'filled':
+                if status == 'FILLED':
                     break
-                elif status in ('cancelled', 'canceled', 'rejected'):
+                elif status in ('CANCELLED', 'CANCELED', 'REJECTED'):
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
                 tempPrice = self.get_price(symbol, is_ask)

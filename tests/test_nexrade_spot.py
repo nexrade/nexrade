@@ -205,6 +205,219 @@ def test_spot_coingecko_get_price(spot: nexrade.Spot) -> None:
     assert price is not None
 
 
+def test_dexscreener_registered(spot: nexrade.Spot) -> None:
+    assert "dexscreener" in spot.list_providers()
+    # Every documented access style resolves to the same instance
+    assert spot.dexscreener is spot["dexscreener"] is spot["dexscreener_spot"]
+    assert spot.get("dexscreener") is spot.dexscreener
+
+
+@pytest.mark.integration
+def test_dexscreener_get_price() -> None:
+    dex = nexrade.DexScreener({})
+    price = dex.get_price("WETH")
+    assert price is not None
+
+
+@pytest.mark.integration
+def test_dexscreener_get_market_data() -> None:
+    dex = nexrade.DexScreener({})
+    data = dex.get_market_data("PEPE") or {}
+    assert isinstance(data, dict)
+    if data:
+        assert data["symbol"] == "PEPE"
+        assert data["chain"] and data["pair_address"]
+
+
+@pytest.mark.integration
+def test_dexscreener_search() -> None:
+    dex = nexrade.DexScreener({})
+    results = dex.search("pepe") or []
+    assert isinstance(results, list)
+
+
+@pytest.mark.integration
+def test_dexscreener_get_pair() -> None:
+    # Long-running PEPE/SOL pool on Raydium — stable pair address
+    dex = nexrade.DexScreener({})
+    pool = dex.get_pair("solana", "FCEnSxyJfRSKsz6tASUENCsfGwKgkH6YuRn1AMmyHhZn")
+    assert isinstance(pool, dict)
+    if pool:
+        assert pool["chain"] == "solana"
+        assert pool["price"] > 0
+
+
+@pytest.mark.integration
+def test_dexscreener_get_markets() -> None:
+    dex = nexrade.DexScreener({})
+    markets = dex.get_markets(limit=5) or []
+    assert isinstance(markets, list)
+    if markets:
+        # Synthesized from the boosted-token feed: DEX-scoped, never ranked
+        assert markets[0]["volume_24h"] >= markets[-1]["volume_24h"]
+
+
+@pytest.mark.integration
+def test_dexscreener_get_boosts() -> None:
+    dex = nexrade.DexScreener({})
+    boosts = dex.get_boosts() or []
+    assert isinstance(boosts, list)
+    if boosts:
+        assert boosts[0]["chain"] and boosts[0]["token_address"]
+
+
+@pytest.mark.integration
+def test_dexscreener_price_never_raises() -> None:
+    dex = nexrade.DexScreener({"is_show_error": False})
+    assert dex.get_price("NOT_A_REAL_TOKEN_ZZZQKX") == 0
+    assert dex.get_market_data("") == {}
+    assert dex.get_pair("solana", "") == dex.error_message
+    assert dex.get_tokens("solana", []) == []
+
+
+def test_coinpaprika_registered(spot: nexrade.Spot) -> None:
+    assert "coinpaprika" in spot.list_providers()
+    # Every documented access style resolves to the same instance
+    assert spot.coinpaprika is spot["coinpaprika"] is spot["coinpaprika_spot"]
+    assert spot.get("coinpaprika") is spot.coinpaprika
+
+
+@pytest.mark.integration
+def test_coinpaprika_get_price() -> None:
+    cp = nexrade.CoinPaprika({})
+    price = cp.get_price("BTC")
+    assert price and price > 0
+
+
+@pytest.mark.integration
+def test_coinpaprika_get_market_data() -> None:
+    cp = nexrade.CoinPaprika({})
+    data = cp.get_market_data("ETH") or {}
+    assert isinstance(data, dict)
+    if data:
+        assert data["symbol"] == "ETH"
+        assert data["id"] == "eth-ethereum"
+        assert data["rank"] > 0
+
+
+@pytest.mark.integration
+def test_coinpaprika_get_markets_ranked() -> None:
+    cp = nexrade.CoinPaprika({})
+    markets = cp.get_markets(limit=10) or []
+    assert isinstance(markets, list)
+    if markets:
+        # /tickers is genuinely market-cap ranked (unlike the DEX/oracle providers)
+        ranks = [m["rank"] for m in markets]
+        assert ranks == sorted(ranks)
+
+
+@pytest.mark.integration
+def test_coinpaprika_global_market() -> None:
+    cp = nexrade.CoinPaprika({})
+    g = cp.get_global_market() or {}
+    assert isinstance(g, dict)
+    if g:
+        assert g["total_market_cap"] > 0
+        assert g["btc_dominance"] > 0
+
+
+@pytest.mark.integration
+def test_coinpaprika_search() -> None:
+    cp = nexrade.CoinPaprika({})
+    results = cp.search("eth") or []
+    assert isinstance(results, list)
+
+
+@pytest.mark.integration
+def test_coinpaprika_klines() -> None:
+    cp = nexrade.CoinPaprika({})
+    candles = cp.get_klines("BTC", interval="24h") or []
+    assert isinstance(candles, list)
+    if candles:
+        # Repo kline row: [ts_ms, o, h, l, c, volume, quote_vol, n_trades]
+        row = candles[0]
+        assert len(row) == 8
+        assert row[0] > 10 ** 12          # ms epoch
+        o, h, l, c = row[1:5]
+        assert l <= o <= h and l <= c <= h
+
+
+@pytest.mark.integration
+def test_coinpaprika_price_never_raises() -> None:
+    cp = nexrade.CoinPaprika({"is_show_error": False})
+    assert cp.get_price("NOT_A_REAL_TOKEN_ZZZQKX") == 0
+    assert cp.get_market_data("") == {}
+    assert cp.get_ticker("zzz-no-such-coin") == cp.error_message
+    assert cp.get_historical_ticks("BTC", start="") == []
+    assert cp.get_key_info() == {}          # no key → empty, no raise
+
+
+@pytest.mark.integration
+def test_coinpaprika_quote_override() -> None:
+    # The ticker window is cached per-quote; a quote= override must actually
+    # change the numbers (regression: an early build scanned only the USD
+    # window and silently returned USD prices for quote='EUR').
+    cp = nexrade.CoinPaprika({"enable_cache": False})
+    usd = cp.get_market_data("BTC", quote="USD")
+    eur = cp.get_market_data("BTC", quote="EUR")
+    assert usd and eur
+    assert usd["quote"] == "USD" and eur["quote"] == "EUR"
+    assert usd["price"] != eur["price"]
+    # EUR/USD is a sane FX ratio, not the same figure relabelled
+    assert 0.5 < eur["price"] / usd["price"] < 1.3
+
+
+# ── 7b. DIA provider ────────────────────────────────────────────────────
+
+def test_dia_registered(spot: nexrade.Spot) -> None:
+    assert "dia" in spot.list_providers()
+    assert spot.dia is spot["dia"] is spot["dia_spot"]
+    assert spot.get("dia") is spot.dia
+
+
+@pytest.mark.integration
+def test_dia_get_price() -> None:
+    dia = nexrade.DIA({"enable_cache": False})
+    # Symbols are case-sensitive on DIA; the SDK uppercases before lookup.
+    price = dia.get_price("btc")
+    assert price and price > 0
+
+
+@pytest.mark.integration
+def test_dia_get_market_data() -> None:
+    dia = nexrade.DIA({"enable_cache": False})
+    data = dia.get_market_data("BTC") or {}
+    assert isinstance(data, dict)
+    if data:
+        assert data["symbol"] == "BTC"
+        assert data["price"] > 0
+
+
+@pytest.mark.integration
+def test_dia_market_cap_and_supply() -> None:
+    dia = nexrade.DIA({"enable_cache": False})
+    supply = dia.get_supply("BTC") or {}
+    if supply:
+        assert supply["circulating_supply"] > 0
+        assert dia.get_market_cap("BTC") > 0
+
+
+@pytest.mark.integration
+def test_dia_blockchains_and_symbols() -> None:
+    dia = nexrade.DIA({"enable_cache": False})
+    assert isinstance(dia.blockchains(), list)
+    assert isinstance(dia.symbols(), list)
+
+
+@pytest.mark.integration
+def test_dia_price_never_raises() -> None:
+    dia = nexrade.DIA({"enable_cache": False, "is_show_error": False})
+    assert dia.get_price("NOT_A_REAL_TOKEN_ZZZQKX") == 0
+    assert dia.get_market_data("") == {}
+    assert dia.get_price_by_address("", "") == 0
+    assert dia.get_supply("") == {}
+
+
 # ── 8. Spot(all) — stress test ──────────────────────────────────────────
 
 def test_spot_all_loads_every_exchange(spot_all: nexrade.Spot) -> None:

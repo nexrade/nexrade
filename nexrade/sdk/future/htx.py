@@ -28,6 +28,27 @@ _TIMEFRAME_MAP = {
     '1d': '1day', '1w': '1week', '1M': '1mon',
 }
 
+# HTX linear-swap order `status` codes, from the REST order endpoints and the
+# WS match_orders payload:
+#   1 open | 2 submitted | 3/4/9 partially filled | 8 unfilled | 11 canceling
+#   5 partially canceled | 6 filled | 7 canceled
+# Only 2-7 were handled before. 1, 8, 9 and 11 matched neither branch in
+# `*_limit`, which left the poll loop with nothing to do and spun it on
+# get_order once a second forever. Those loops now re-place only on
+# _ORDER_DEAD and break on everything else, so the resting set does not need
+# to be enumerated. 1 and 11 read as live/pending ( maps 1 -> open); the
+# docs disagree on 1 across HTX's coin- and linear-margin routes, and treating
+# an ambiguous code as live is the safe side — re-placing over a still-
+# resting order would double the position.
+# Dead before it could fill: cancel/reject, so the order has to go back up.
+_ORDER_DEAD = {5, 7}
+_ORDER_FILLED = 6
+# Terminal in the sense that nothing further will happen to it. 1 is
+# deliberately absent: if it is live, loop_cancel must still cancel it, and if
+# it is already canceled HTX answers "order does not exist", which
+# _default_handle_error maps to skip_message and exits the loop anyway.
+_ORDER_TERMINAL = {5, 6, 7, 8}
+
 
 class HTXFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -526,6 +547,7 @@ class HTXFutureSdk(Base):
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "", response, 9999)
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
@@ -539,6 +561,7 @@ class HTXFutureSdk(Base):
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "", response, 9999)
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
@@ -651,21 +674,68 @@ class HTXFutureSdk(Base):
         native form) returns just that entry, falling back to the cached
         PRECISIONS record when the contract list has no match. Unknown
         symbols return ``{}``. ``delay`` is the freshness window for the
-        contract list.
+        contract list; the ticker call that prices ``mintradeUSDT`` always
+        uses the long TTL.
+
+        ``mintradeUSDT`` is the price of one contract, so it is priced from
+        ``get_tickers`` rather than assumed — HTX publishes no minimum-order
+        field. An unpriced contract reports 0.0 (permissive) instead of a
+        guessed floor.
         """
         def _precision_key(native):
             return str(native or '').upper().replace('-', '').replace('_', '')
 
+        # Populated after the contract list validates; empty means "no price
+        # available", which leaves every notional floor at 0 rather than a
+        # guessed one.
+        ticks = []
+
+        # batch_merged records carry contract_code + close. Used only to price
+        # the notional floor below; a miss there must stay permissive rather
+        # than invent a floor that blocks orders, so this is best-effort.
+        def _last_price(contract_code):
+            for tick in ticks:
+                if not isinstance(tick, dict):
+                    continue
+                if _precision_key(tick.get('contract_code')) != _precision_key(contract_code):
+                    continue
+                try:
+                    return float(tick.get('close') or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+            return 0.0
+
         def _process_symbol_info(info, contract_code):
             price_tick = float(info.get('price_tick', 0))
             contract_size = float(info.get('contract_size', 0))
+            # HTX's real floor is ONE CONTRACT (swap_contract_info carries no
+            # min-order field), so the minimum order is contract_size in base
+            # units and that many coins in the quote coin. The old flat 5.0
+            # was ~20x under the true BTC-USDT floor (0.001 x $100k) and over
+            # the floor on small caps, so it both waved through orders HTX
+            # rejects and blocked ones HTX accepts.
+            price = _last_price(contract_code)
             return {
                 'pricePrecision': common.get_precision_float(price_tick) if price_tick else 0,
+                # volume is a whole contract count: qtyPrecision counts
+                # contract decimals, and HTX rejects a fractional volume.
                 'qtyPrecision': 0,
                 'minStepPrice': price_tick,
                 'minStepQty': 1.0,
+                # Base coin per contract — the unit place_order's `volume`
+                # (contracts) has to be divided by, and what
+                # common.calculate_contract_quantity() takes.
                 'sizeMultiplier': contract_size,
-                'mintradeUSDT': 5.0,
+                'mintradeUSDT': contract_size * price if price > 0 else 0.0,
+                # 1 contract in base units, so callers sizing in coins have a
+                # floor to check against alongside the contract-space
+                # minStepQty above.
+                'mintradingQty': contract_size,
+                # Not in swap_contract_info — HTX publishes leverage tiers
+                # per contract in the UI only, and 125x is the majors top
+                # tier (smaller contracts cap at 75/50/25x). Kept as the
+                # venue-level ceiling rather than dropped; set_leverage does
+                # not validate against this.
                 'minLever': 1,
                 'maxLever': 125,
                 'maxtradingQty': None,
@@ -697,13 +767,22 @@ class HTXFutureSdk(Base):
                 or not isinstance(symbol_details.get('data'), list):
             return config
         items = symbol_details['data']
+        # Long TTL: this only prices mintradeUSDT, and a failure here costs
+        # nothing but an unpriced (0.0) floor.
+        tickers = self.get_tickers(9999)
+        if isinstance(tickers, dict) and self.is_success(tickers):
+            records = tickers.get('ticks')
+            if not isinstance(records, list):
+                records = tickers.get('data')
+            if isinstance(records, list):
+                ticks = records
         if symbol is None:
             for key, _native, entry in _entries():
                 config[key] = entry
             return config
         wanted = _precision_key(symbol)
         for key, _native, entry in _entries():
-            if key == wanted or str(symbol).upper() == key:
+            if key == wanted:
                 config[wanted] = entry
                 return config
         cache_dict = self.redis_cache.get_data(
@@ -731,17 +810,16 @@ class HTXFutureSdk(Base):
 
     def loop_cancel(self, symbol, orderid):
         cancel_status = self.error_message
-        # HTX order status: 4 = partial-filled (STILL OPEN), 5 = partial-filled
-        # then canceled, 6 = fully filled, 7 = canceled. Only 5/6/7 are terminal;
-        # status 4 still needs cancelling.
-        terminal_states = {5, 6, 7}
+        # 3/4/9 partial-fill and 2 submitted are STILL OPEN, so they keep the
+        # cancel coming; 5/6/7/8 are terminal. 1 is left out on purpose — see
+        # _ORDER_TERMINAL.
         while cancel_status == self.error_message:
             order = self.get_order(symbol, orderid)
             if self.is_success(order):
                 data = order.get('data') or []
                 if isinstance(data, list) and data:
                     state = data[0].get('status')
-                    if state in terminal_states:
+                    if state in _ORDER_TERMINAL:
                         break
             cancel_status = self.cancel_order(symbol, orderid)
             if self.is_success(cancel_status):
@@ -824,10 +902,14 @@ class HTXFutureSdk(Base):
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status, _ = self._extract_order_status(orderStatus)
-                if status in [2, 3, 4, 6]:
-                    break
-                elif status in [5, 7]:
+                # Only a dead order gets re-placed; anything else means it is
+                # resting or filled, and falls out of the loop. Listing the
+                # resting codes was never necessary — matching neither branch
+                # is what used to hang this loop.
+                if status in _ORDER_DEAD:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
+                    continue
+                break
         return orderStatus
 
     def close_position_limit(self, symbol, qty, price_precision, price, is_long):
@@ -843,10 +925,10 @@ class HTXFutureSdk(Base):
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status, _ = self._extract_order_status(orderStatus)
-                if status in [2, 3, 4, 6]:
-                    break
-                elif status in [5, 7]:
+                if status in _ORDER_DEAD:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
+                    continue
+                break
         return orderStatus
 
     def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
@@ -903,15 +985,19 @@ class HTXFutureSdk(Base):
             return None
         if not isinstance(item, dict) or "order_id" not in item:
             return None
-        # Map numeric status to string
+        # Map numeric status to string. Covers 1/8/9/11 too — the old 2-7 map
+        # handed a caller a bare "8" wherever those codes appeared.
         status = item.get("status")
-        _STATUS_MAP = {2: "submitted", 3: "open", 4: "partially_filled",
-                       5: "partially_canceled", 6: "filled", 7: "canceled"}
-        if isinstance(status, int):
-            status = _STATUS_MAP.get(status, str(status))
+        _STATUS_MAP = {1: "open", 2: "submitted", 3: "open", 4: "partially_filled",
+                       5: "partially_canceled", 6: "filled", 7: "canceled",
+                       8: "open", 9: "partially_filled", 11: "canceling"}
+        status = _STATUS_MAP.get(status, str(status)) if isinstance(status, int) else status
         return {
             "orderId": item.get("order_id"),
-            "avgPrice": item.get("price"),
+            # `price` is the LIMIT price, not the fill — a limit order that
+            # fills across levels averages somewhere else entirely. HTX reports
+            # the realized average as trade_avg_price (null/0 until it fills).
+            "avgPrice": item.get("trade_avg_price") or item.get("price"),
             "status": status,
         }
 
@@ -930,9 +1016,9 @@ class HTXFutureSdk(Base):
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status, current_order_price = self._extract_order_status(orderStatus)
-                if status == 6:  # filled
+                if status == _ORDER_FILLED:
                     return orderStatus
-                elif status in [5, 7]:
+                elif status in _ORDER_DEAD:
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
                 tempPrice = self.get_price(symbol, is_ask)
@@ -959,9 +1045,9 @@ class HTXFutureSdk(Base):
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status, current_order_price = self._extract_order_status(orderStatus)
-                if status == 6:
+                if status == _ORDER_FILLED:
                     break
-                elif status in [5, 7]:
+                elif status in _ORDER_DEAD:
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
                 tempPrice = self.get_price(symbol, is_ask)

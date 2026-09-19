@@ -1,19 +1,20 @@
-import time
 import hmac
 import hashlib
 import base64
-import threading
 import requests
-from datetime import datetime
 from urllib.parse import urlencode
 
 
 class KrakenFutureApi:
     """Kraken Futures REST API v3 client.
 
-    Auth scheme (per https://docs.kraken.com/api/docs/guides/futures-rest):
-    sha256(postData + nonce + endpointPath), then hmac-sha512 with
-    base64-decoded api_secret, then base64-encode → Authent header.
+    Auth scheme (per  krakenfutures.sign() and Kraken docs):
+    ``sha256(postData + "/api/" + [namespace + "/"] + endpoint)``,
+    then ``hmac-sha512`` with base64-decoded api_secret, then
+    base64-encode → ``Authent`` header.
+
+    **No nonce is used.** Kraken Futures treats nonce as optional;
+     omits it entirely, which avoids all nonce-ordering issues.
     """
 
     MAINNET_URL = "https://futures.kraken.com"
@@ -22,15 +23,8 @@ class KrakenFutureApi:
     HISTORY_PATH = "/api/history/v3"
     CHARTS_PATH = "/api/charts/v1"
 
-    # Class-level nonce state shared across all instances with the same API key.
-    _shared_nonce_locks = {}
-    _shared_last_nonces = {}
-    _registry_lock = threading.Lock()
-    TIME_SYNC_INTERVAL = 60    # seconds between re-syncs against serverTime
-
     def __init__(self, api_key, secret, passphrase=None, timeout=20,
-                 scraping=requests, proxies=None, save_header=False, testnet=False,
-                 enable_time_sync=False):
+                 scraping=requests, proxies=None, save_header=False, testnet=False):
         self.api_key = api_key or ""
         self.secret = secret or ""
         self.passphrase = passphrase
@@ -40,90 +34,42 @@ class KrakenFutureApi:
         self.save_header = save_header
         self.header = {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
-        self.enable_time_sync = enable_time_sync
-        self._time_offset = 0.0        # Kraken server time − local time (seconds)
-        self._last_time_sync = 0.0     # 0 forces a sync before the first nonce when enabled
         # Decode the secret once; signing runs on every authenticated request.
         try:
             self._secret_decoded = base64.b64decode(self.secret) if self.secret else b""
         except Exception:
             self._secret_decoded = b""
-        # Resolve shared nonce state for this api_key
-        key = self.api_key
-        with KrakenFutureApi._registry_lock:
-            if key not in KrakenFutureApi._shared_nonce_locks:
-                KrakenFutureApi._shared_nonce_locks[key] = threading.Lock()
-                KrakenFutureApi._shared_last_nonces[key] = 0
-        self._shared_lock = KrakenFutureApi._shared_nonce_locks[key]
-        self._shared_nonce_key = key
 
-    def _sync_time_offset(self):
-        """Measure local-clock skew against Kraken futures server time.
+    def _sign(self, post_data: str, endpoint_path: str) -> str:
+        """Compute the ``Authent`` header value.
 
-        Public endpoint, no auth; every futures API envelope carries
-        ``serverTime``. offset = server_s − (before + after) / 2 in seconds;
-        the round-trip midpoint cancels request latency. Nonces are then derived from the
-        corrected clock so a drifting OS clock no longer emits nonces below
-        Kraken's server-time threshold (nonceBelowThreshold / duplicate).
-        """
-        try:
-            before = time.time()
-            response = self.scraping.get(
-                self.base_url + self.DERIV_PATH + "/tickers",
-                params={'symbol': 'PF_XBTUSD'},
-                timeout=self.timeout, proxies=self.proxies,
-            )
-            after = time.time()
-            server_time = (response.json() or {}).get('serverTime')
-            if server_time:
-                server_s = datetime.fromisoformat(str(server_time).replace('Z', '+00:00')).timestamp()
-                self._time_offset = server_s - (before + after) / 2
-        except Exception:
-            pass  # keep the previous offset (or 0 if never synced)
-        self._last_time_sync = time.time()
-        return self._time_offset
+        Matches  ``krakenfutures.sign()`` exactly::
 
-    def _current_time_seconds(self):
-        """Server-corrected clock when `enable_time_sync` is set, else the
-        original raw local clock (default — no extra HTTP call, no behavior change).
-        """
-        if not self.enable_time_sync:
-            return time.time()
-        if time.time() - self._last_time_sync >= self.TIME_SYNC_INTERVAL:
-            self._sync_time_offset()
-        return time.time() + self._time_offset
+            auth = postData + '/api/' + [namespace + '/'] + versionedEndpoint
 
-    def _nonce(self) -> str:
-        # Kraken requires a strictly monotonic nonce; microsecond resolution
-        # avoids the ms collisions that happen when two signed requests fire
-        # in the same ms. Uses class-level shared state so multiple instances
-        # with the same api_key never produce duplicate/out-of-order nonces.
-        # The time base is read outside the lock (a sync HTTP call must not
-        # serialize all signed traffic); the bump below still guarantees
-        # strict monotonicity regardless of compute order.
-        n = int(self._current_time_seconds() * 1_000_000)
-        with self._shared_lock:
-            last = KrakenFutureApi._shared_last_nonces[self._shared_nonce_key]
-            if n <= last:
-                n = last + 1
-            KrakenFutureApi._shared_last_nonces[self._shared_nonce_key] = n
-            return str(n)
+        The namespace segment is inserted ONLY for the sub-APIs whose 
+        section name is not ``private`` (i.e. ``history``).  For the main
+        derivatives endpoints — which  keeps under the ``private``
+        section — NO namespace is inserted: the signed path is simply the
+        request path with ``/derivatives`` stripped.
 
-    def _sign(self, post_data: str, nonce: str, endpoint_path: str) -> str:
-        """Compute the ``Authent`` header.
+        Path mapping examples::
 
-        The signed ``endpointPath`` must NOT include the ``/derivatives``
-        prefix even though the request URL does — Kraken's own reference
-        client strips it before hashing, and the docs' example path is
-        ``/api/v3/orderbook``. Signing the full ``/derivatives/api/v3/...``
-        produces a valid-looking but non-verifying signature, which the API
-        rejects with a generic ``authenticationError`` indistinguishable from
-        a bad key, so the failure is easy to misdiagnose as a credentials
-        problem.
+            /derivatives/api/v3/sendorder  →  /api/v3/sendorder
+            /api/history/v2/orders         →  /api/history/v2/orders
+
+        Note this is *different* from Kraken **spot** auth, which prefixes
+        the path with ``/0/api/`` and always HMAC-signs a nonce.
         """
         if endpoint_path.startswith("/derivatives"):
-            endpoint_path = endpoint_path[len("/derivatives"):]
-        sha256_digest = hashlib.sha256((post_data + nonce + endpoint_path).encode("utf-8")).digest()
+            signed_path = endpoint_path[len("/derivatives"):]
+        elif endpoint_path.startswith("/api/"):
+            signed_path = endpoint_path
+        else:
+            signed_path = "/" + endpoint_path.lstrip("/")
+
+        auth = post_data + signed_path
+        sha256_digest = hashlib.sha256(auth.encode("utf-8")).digest()
         mac = hmac.new(self._secret_decoded, sha256_digest, hashlib.sha512).digest()
         return base64.b64encode(mac).decode("utf-8")
 
@@ -132,13 +78,15 @@ class KrakenFutureApi:
         url = self.base_url + full_path
         headers = {"Accept": "application/json"}
 
-        post_data = urlencode(params)
+        # doseq=True repeats a key per list item (``orderIds=a&orderIds=b``),
+        # matching  urlencode_with_array_repeat for the array-valued
+        # orderIds / cliOrdIds params. A plain string is unaffected.
+        post_data = urlencode(params, doseq=True)
         if signed:
-            nonce = self._nonce()
-            authent = self._sign(post_data, nonce, full_path)
+            authent = self._sign(post_data, full_path)
             headers["APIKey"] = self.api_key
             headers["Authent"] = authent
-            headers["Nonce"] = nonce
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
 
         try:
             if method == "GET":
@@ -190,7 +138,11 @@ class KrakenFutureApi:
         return self.public_request("GET", path, params)
 
     def get_funding_rate(self, params):
-        return self.public_request("GET", f"{self.DERIV_PATH}/historicalfundingrates", params)
+        # /v3/historicalfundingrates is retired (404s);  pins this
+        # endpoint to /v4. Everything else on the derivatives namespace stays
+        # on /v3.
+        return self.public_request(
+            "GET", "/derivatives/api/v4/historicalfundingrates", params)
 
     def get_trades(self, params):
         return self.public_request("GET", f"{self.DERIV_PATH}/history", params)

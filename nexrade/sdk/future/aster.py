@@ -1,7 +1,6 @@
 import os
 import sys
 import requests
-import time
 from pathlib import Path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 root_dir = Path(__file__).resolve().parents[3]
@@ -9,22 +8,29 @@ if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 from time import sleep
 from typing import Any, Dict
-from datetime import datetime, timedelta
+from datetime import datetime
 from nexrade.sdk.base import Base
 from nexrade.sdk.base_future import BaseFuture
-import re
 import random
 from nexrade.api.aster import AsterFutureApi
 from nexrade.utils import common
-from nexrade.utils.redis_cache import RedisCache, RedisCacheManager
+from nexrade.utils.redis_cache import resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
 
 _TIMEFRAME_MAP = {
     '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m',
-    '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '12h': '12h',
-    '1d': '1d', '1w': '1w', '1M': '1M',
+    '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '8h': '8h', '12h': '12h',
+    '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
 }
+
+# Order-state sets, matching nexrade/sdk/future/binance.py (Aster is a
+# Binance-Futures-API clone, so the enum is identical). Kept as module
+# constants rather than inline literals so every call site sees the same
+# list — an inline list that omits a status turns the polling loops into
+# infinite spin loops.
+_ACTIVE_STATUSES = ('NEW', 'PARTIALLY_FILLED', 'FILLED')
+_TERMINAL_STATUSES = ('REJECTED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH')
 
 
 class AsterFutureSdk(Base):
@@ -58,7 +64,7 @@ class AsterFutureSdk(Base):
         self.delays = config.get('delays', None) or self._delays
         self.market_type = 'FUTURE'
         self.exchange = EXCHANGE
-        self.redis_cache: RedisCache = config.get('redis_cache', RedisCacheManager.get_instance(self.redis_index))
+        self.redis_cache = resolve_cache(config)
 
         self.session_unauth = AsterFutureApi("", "", "", self.timeout,
                                              scraping=self.scraping, testnet=self.testnet)
@@ -73,9 +79,19 @@ class AsterFutureSdk(Base):
         self.is_hedge_mode = config.get('is_hedge_mode', False)
 
     def is_success(self, json):
-        """Check if API response is successful"""
+        """Check if API response is successful.
+
+        ``error_message`` / ``skip_message`` are dicts, so a bare
+        ``'error' in json / 'code' in json`` test waves a failed call
+        through as a success. Callers rely on ``is_success`` before
+        re-placing an order (``modify_order``) and before chasing a price
+        (the fill loops), so a sentinel slipping through there duplicates
+        live orders.
+        """
         if not isinstance(json, dict):
             return True if isinstance(json, list) else False
+        if json is self.error_message or json is self.skip_message:
+            return False
         # Aster returns {"code": 200} for success
         if 'error' in json:
             return False
@@ -99,6 +115,7 @@ class AsterFutureSdk(Base):
                 mess += f" | params={params}"
             self.log(mess)
 
+        err = str(error).lower()
         if func == 'get_price':
             return 0
         elif func == 'get_bid_ask':
@@ -106,12 +123,42 @@ class AsterFutureSdk(Base):
         elif func == 'get_balance':
             return 0, 0
         elif func == 'place_order':
-            if "insufficient" in str(error).lower():
+            # Match on the numeric error CODE, not the message text: Aster
+            # rewords messages across API versions the same way Binance does,
+            # and a permanent rejection misclassified as retryable makes
+            # `loop_order_limit` / `loop_order_fill` spin forever.
+            #   -1013 filter failure (PRICE_FILTER / MIN_NOTIONAL / LOT_SIZE)
+            #   -1106 unexpected parameter (timeInForce on a MARKET order)
+            #   -1111 precision over the maximum for this asset
+            #   -2018 balance insufficient      -2019 margin insufficient
+            #   -2022 ReduceOnly order rejected
+            #   -4061 position side doesn't match user's setting
+            #   -4062 invalid or improper reduceOnly value
+            #   -4131 counterparty best price does not meet PERCENT_PRICE
+            #   -4164 order's notional below the minimum
+            for code in ('-1013', '-1106', '-1111', '-2018', '-2019',
+                         '-2022', '-4061', '-4062', '-4131', '-4164'):
+                if code in err:
+                    return self.skip_message
+            # Message fallbacks for wording that has no stable code.
+            if 'insufficient' in err:
                 return self.skip_message
-            if "position size" in str(error).lower():
+            if 'position size' in err:
                 return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if "not found" in str(error).lower():
+            if 'reduceonly' in err or 'reduce only' in err:
+                return self.skip_message
+            if 'position is zero' in err or 'no position' in err:
+                return self.skip_message
+            if 'less than the minimum' in err or 'min_notional' in err:
+                return self.skip_message
+            if 'precision is over' in err:
+                return self.skip_message
+        elif func in ('cancel_order', 'cancel_orders', 'cancel_all_orders'):
+            #   -2011 unknown order sent    -2013 order does not exist
+            for code in ('-2011', '-2013'):
+                if code in err:
+                    return self.skip_message
+            if 'not found' in err or 'unknown order' in err or 'does not exist' in err:
                 return self.skip_message
 
         if self.debug == False:
@@ -153,9 +200,15 @@ class AsterFutureSdk(Base):
             price_precision = int(item.get('pricePrecision', 8))
             qty_precision = int(item.get('quantityPrecision', 8))
 
-            # Get tick size from filters
+            # Filters: LOT_SIZE carries BOTH minQty and stepSize. They are
+            # different numbers — stepSize is the increment an order's
+            # quantity must land on, minQty is the floor below which the
+            # order is rejected. Reading minQty for both made every
+            # sizeMultiplier/step wrong, so quantities rounded off-grid.
             tick_size = 0.01
+            step_size = 0.001
             min_qty = 0.001
+            max_qty = 0.0
             min_notional = 10.0
 
             filters = item.get('filters', [])
@@ -163,7 +216,9 @@ class AsterFutureSdk(Base):
                 if f.get('filterType') == 'PRICE_FILTER':
                     tick_size = float(f.get('tickSize', 0.01))
                 elif f.get('filterType') == 'LOT_SIZE':
-                    min_qty = float(f.get('minQty', 0.001))
+                    step_size = float(f.get('stepSize', 0.001) or 0.001)
+                    min_qty = float(f.get('minQty', 0.001) or 0.001)
+                    max_qty = float(f.get('maxQty', 0) or 0)
                 elif f.get('filterType') in ('MIN_NOTIONAL', 'NOTIONAL'):
                     # Binance-futures (and Aster, its clone) name the field
                     # `notional`; spot uses `minNotional`. Read both.
@@ -173,16 +228,25 @@ class AsterFutureSdk(Base):
                 'pricePrecision': price_precision,
                 'qtyPrecision': qty_precision,
                 'minStepPrice': tick_size,
-                'minStepQty': min_qty,
-                'sizeMultiplier': min_qty,
+                'minStepQty': step_size,
+                'sizeMultiplier': step_size,
+                'minQty': min_qty,
+                'mintradingQty': min_qty,
                 'mintradeUSDT': min_notional,
                 'minLever': 1,
                 'maxLever': 100,
-                'maxtradingQty': None,
+                'maxtradingQty': max_qty if max_qty > 0 else None,
             }
 
         def _entries():
             for info in items:
+                # Aster is a Binance clone, so exchangeInfo carries the same
+                # discriminators. Only filter when the field is actually
+                # present, so a trimmed payload still yields every contract.
+                if info.get('contractType', 'PERPETUAL') != 'PERPETUAL':
+                    continue
+                if info.get('status', 'TRADING') != 'TRADING':
+                    continue
                 native = info.get('symbol', '')
                 key = _precision_key(native)
                 if not key:
@@ -229,7 +293,7 @@ class AsterFutureSdk(Base):
                 bid = float(bids[0][0]) if bids else 0
                 ask = float(asks[0][0]) if asks else 0
 
-                if bid == 0 or ask == 0 or bid > ask:
+                if bid == 0 or ask == 0 or bid >= ask:
                     return 0
 
                 self.redis_cache.save_data(self.redis_cache.BEST_PRICE, self._cache_key(), symbol,
@@ -326,8 +390,8 @@ class AsterFutureSdk(Base):
             raw = self.get_tickers(delay)
             if not self.is_success(raw):
                 return []
-            
-            records = raw if isinstance(raw, list) else []
+
+            records = self.unwrap_tickers_response(raw)
             normalized = []
             for r in records:
                 try:
@@ -378,26 +442,26 @@ class AsterFutureSdk(Base):
         except Exception as e:
             return self.log_error(e) or []
 
-    def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
+    def get_klines(self, symbol, timeframe='1m', start_time=None, end_time=None, limit=200):
         """Get klines/candlestick data"""
         try:
             if timeframe not in _TIMEFRAME_MAP:
                 return self.error_message
-            
+
             native_tf = _TIMEFRAME_MAP[timeframe]
             start_ms = self._to_ms(start_time) if start_time else None
             end_ms = self._to_ms(end_time) if end_time else None
-            
+
             params = {
                 'symbol': symbol,
                 'interval': native_tf,
-                'limit': limit
+                'limit': min(int(limit), 1500)
             }
             if start_ms:
                 params['startTime'] = start_ms
             if end_ms:
                 params['endTime'] = end_ms
-            
+
             response = self.session_unauth.get_kline(params)
             if self.is_success(response):
                 return response
@@ -410,25 +474,13 @@ class AsterFutureSdk(Base):
         try:
             if timeframe not in _TIMEFRAME_MAP:
                 return self.error_message
-            
-            native_tf = _TIMEFRAME_MAP[timeframe]
-            start_ms = self._to_ms(start_time) if start_time else None
-            end_ms = self._to_ms(end_time) if end_time else None
-            
-            params = {
-                'symbol': symbol,
-                'interval': native_tf,
-                'limit': limit
-            }
-            if start_ms:
-                params['startTime'] = start_ms
-            if end_ms:
-                params['endTime'] = end_ms
-            
-            response = self.session_unauth.get_kline(params)
+
+            # Delegate to get_klines so the timeframe map, the limit clamp
+            # and the start/end conversion have exactly one implementation.
+            response = self.get_klines(symbol, timeframe, start_time, end_time, limit)
             if not self.is_success(response):
                 return self.error_message
-            
+
             candles = response if isinstance(response, list) else []
             normalized = []
             for c in candles:
@@ -446,6 +498,46 @@ class AsterFutureSdk(Base):
                     int(c[8]) if len(c) > 8 else 0  # trades count
                 ])
             return sorted(normalized, key=lambda x: x[0])
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate(self, symbol):
+        """Fetch current funding rate / mark price info for a USDT perpetual.
+
+        Returns the raw API response::
+
+            {"symbol": "BTCUSDT", "markPrice": "...", "indexPrice": "...",
+             "lastFundingRate": "0.00010000", "nextFundingTime": ...}
+
+        or ``error_message`` on failure.
+        """
+        try:
+            response = self.session_unauth.get_funding_rate({'symbol': symbol})
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
+    def get_funding_rate_normalize(self, symbol):
+        """Return normalized funding rate dict.
+
+        Returns::
+
+            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
+             "mark_price": 43250.5}
+
+        or ``self.error_message`` on failure.
+        """
+        try:
+            raw = self.get_funding_rate(symbol)
+            if raw == self.error_message or not isinstance(raw, dict):
+                return self.error_message
+            return {
+                'funding_rate': float(raw.get('lastFundingRate', 0)),
+                'next_funding_time': int(raw.get('nextFundingTime', 0)),
+                'mark_price': float(raw.get('markPrice', 0)),
+            }
         except Exception as e:
             return self.log_error(e)
 
@@ -516,14 +608,16 @@ class AsterFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'limit': limit}
+            # incomeType is mandatory to get PnL: unfiltered, /fapi/v3/income
+            # mixes funding fees, commissions and transfers into the rows.
+            params = {'incomeType': 'REALIZED_PNL', 'limit': min(int(limit), 1000)}
             if symbol:
                 params['symbol'] = symbol
             if startTime:
                 params['startTime'] = self._to_ms(startTime)
             if endTime:
                 params['endTime'] = self._to_ms(endTime)
-                
+
             response = self.session_auth.get_income(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)
@@ -564,12 +658,15 @@ class AsterFutureSdk(Base):
                 'side': side,
                 'type': orderType.upper(),
                 'quantity': common.float_to_str(size),
-                'timeInForce': tif,
                 'newClientOrderId': clientOid
             }
 
             if orderType.lower() == 'limit':
                 params['price'] = common.float_to_str(price)
+                # `timeInForce` is only valid on a LIMIT order — the
+                # Binance-lineage engines reject the whole request with
+                # -1106 when it rides along on a MARKET.
+                params['timeInForce'] = tif
 
             if hedged:
                 # Aster is a Binance-Futures-API clone: positionSide (LONG/SHORT)
@@ -585,10 +682,10 @@ class AsterFutureSdk(Base):
                 return response
             raise Exception(response)
         except Exception as e:
-            if "insufficient" in str(e).lower():
-                return self.skip_message
-            if "position size" in str(e).lower():
-                return self.skip_message
+            # Route through log_error so _default_handle_error can map the
+            # exchange's error codes to skip_message. Handling it inline here
+            # bypassed the code table, so a permanent rejection came back as
+            # error_message and the loop_order_* callers retried forever.
             return self.log_error(e)
 
     def get_pending_orders(self, symbol, delay=-1):
@@ -622,9 +719,10 @@ class AsterFutureSdk(Base):
                 params['origClientOrderId'] = clientOid
             else:
                 raise Exception("Need orderId or clientOid")
-            
+
             response = self.session_auth.get_order(params)
             if self.is_success(response):
+                self.redis_cache.save_data(self.redis_cache.ORDER_DETAIL, self._cache_key(), self._user_key(orderId or clientOid), response, 300)
                 return response
             raise Exception(response)
         except Exception as e:
@@ -662,47 +760,71 @@ class AsterFutureSdk(Base):
             return self.log_error(e)
 
     def cancel_all_orders(self):
-        """Cancel all orders across all symbols"""
+        """Cancel all orders across all symbols.
+
+        Aster's DELETE /fapi/v3/allOpenOrders requires a `symbol` (omitting
+        it raises ArgumentsRequired), so fan out across every symbol that
+        actually has an open order. The symbol list comes from open orders,
+        NOT from positions — sourcing it from positions leaves resting entry
+        orders on flat symbols uncancelled, which is the common case.
+        """
         try:
-            # Aster requires symbol, so get all open orders first
-            all_symbols = set()
-            positions = self.my_position(-1)
-            if self.is_success(positions):
-                for pos in (positions if isinstance(positions, list) else []):
-                    symbol = pos.get('symbol')
-                    if symbol:
-                        all_symbols.add(symbol)
-            
-            # Cancel for each symbol
+            open_orders = self.session_auth.get_open_orders({})
+            if not self.is_success(open_orders):
+                raise Exception(open_orders)
+            symbols = sorted({o.get('symbol') for o in open_orders
+                              if isinstance(o, dict) and o.get('symbol')})
             results = []
-            for symbol in all_symbols:
+            for symbol in symbols:
                 result = self.cancel_orders(symbol)
                 results.append(result)
-            
-            return {'status': 'ok', 'results': results}
+            return results
         except Exception as e:
             return self.log_error(e)
 
     def modify_order(self, symbol, newPrice, newSize, orderId=None, clientOid=None, newClientOid=None):
-        """Modify an existing order (cancel and recreate)"""
+        """Modify an existing order (cancel and recreate).
+
+        The original order is fetched BEFORE the cancel so the recreate keeps
+        the side and reduce intent the cancel is about to destroy. In hedge
+        mode `reduceOnly` is absent (the leg lives in `positionSide`), so
+        reading it off the response would silently turn a reduce into an
+        increase.
+        """
         try:
-            # Aster doesn't have native modify, so cancel and recreate
+            order = self.get_order(symbol, orderId, clientOid, -1)
+            if not self.is_success(order) or 'orderId' not in order:
+                return order
+
+            side = order.get('side', 'BUY')
+            reduce = self._order_reduces(order)
+
             cancel_result = self.cancel_order(symbol, orderId, clientOid)
+            # A failed cancel must NOT fall through to place_order, or the
+            # original order stays live AND a second one is created.
             if not self.is_success(cancel_result):
                 return cancel_result
-            
-            # Get original order details
-            order = self.get_order(symbol, orderId, clientOid, -1)
-            if not self.is_success(order):
-                return order
-            
-            side = order.get('side', 'BUY')
-            reduce = order.get('reduceOnly', False)
-            
-            # Place new order
+            if cancel_result == self.skip_message:
+                return cancel_result
+
             return self.place_order(symbol, newSize, newPrice, side, reduce, clientOid=newClientOid)
         except Exception as e:
             return self.log_error(e)
+
+    @staticmethod
+    def _order_reduces(order):
+        """Whether a resting order reduces, in either position mode.
+
+        Mirrors what ``place_order`` sends: one-way orders carry
+        ``reduceOnly``; in hedge mode the engine rejects ``reduceOnly``
+        outright, so the leg lives in ``positionSide`` and an order reduces
+        when its side opposes its leg.
+        """
+        pos_side = str(order.get('positionSide') or 'BOTH').upper()
+        if pos_side in ('LONG', 'SHORT'):
+            is_buy = str(order.get('side', '')).upper() == 'BUY'
+            return (pos_side == 'LONG' and not is_buy) or (pos_side == 'SHORT' and is_buy)
+        return bool(order.get('reduceOnly', False))
 
     def loop_order_limit(self, symbol: str, qty: float, side: str, reduce: bool, price_precision: int, is_long: bool, temp_price=None):
         """Place limit order with retry loop"""
@@ -751,44 +873,49 @@ class AsterFutureSdk(Base):
         while cancel_status == self.error_message:
             order = self.get_order(symbol, orderid)
             if self.is_success(order):
-                status = order.get('status', '')
-                if status in ['FILLED', 'CANCELED', 'REJECTED', 'EXPIRED']:
+                if order.get('status') in _TERMINAL_STATUSES + ('FILLED',):
                     break
             cancel_status = self.cancel_order(symbol, orderid)
             if self.is_success(cancel_status):
                 break
             sleep(1)
 
-    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
-        """Cancel orders on one side"""
+    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=None, skip_price=0, all_order=None):
+        """Cancel open orders on one side.
+
+        ``side`` is matched literally (the flip convention): closing a long
+        means passing ``'SELL'``.
+
+        Reduce intent is read per position mode via ``_order_reduces``,
+        mirroring what ``place_order`` sends — in hedge mode no resting order
+        carries ``reduceOnly``, so reading that flag alone matched every
+        hedge-mode reduce order as an increase and left them live.
+        """
         skipNewOrder = False
-        if all_order == {}:
+        if orders_id is None:
+            orders_id = []
+        if not all_order:
             all_order = self.get_pending_orders(symbol=symbol)
         if not self.is_success(all_order):
             sleep(0.5)
             return skipNewOrder
-        
-        orders_list = all_order if isinstance(all_order, list) else []
-        
-        if orders_id == [] or orders_id is None:
+
+        if not orders_id:
             orders_id = []
+            orders_list = all_order if isinstance(all_order, list) else []
             for single_order in orders_list:
-                order_symbol = single_order.get('symbol', '')
-                order_side = single_order.get('side', '').upper()
-                order_reduce = single_order.get('reduceOnly', False)
-                order_price = float(single_order.get('price', 0))
-                order_id = single_order.get('orderId')
-                
-                if order_symbol != symbol:
+                if not isinstance(single_order, dict):
                     continue
-                if order_side != side.upper():
+                if single_order.get('symbol') != symbol:
                     continue
-                if order_reduce != reduce:
+                if single_order.get('side', '').upper() != side.upper():
                     continue
-                if order_price == skip_price:
+                if self._order_reduces(single_order) != reduce:
                     continue
-                orders_id.append(order_id)
-        
+                if float(single_order.get('price', 0) or 0) == skip_price:
+                    continue
+                orders_id.append(single_order.get('orderId'))
+
         if orders_id != []:
             for orderId in orders_id:
                 self.cancel_order(symbol, orderId)
@@ -800,7 +927,7 @@ class AsterFutureSdk(Base):
         reduce = False
         placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, ask_price)
         orderStatus = self.error_message
-        
+
         while True:
             if placeOrder == self.skip_message:
                 break
@@ -811,19 +938,19 @@ class AsterFutureSdk(Base):
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = orderStatus.get('status', '')
-                if status in ['FILLED', 'NEW', 'PARTIALLY_FILLED']:
+                if status in _ACTIVE_STATUSES:
                     break
-                elif status in ['CANCELED', 'REJECTED', 'EXPIRED']:
+                elif status in _TERMINAL_STATUSES:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
-    def close_position_limit(self, symbol, qty, price_precision, price, is_long):
+    def close_position_limit(self, symbol, qty, price_precision, ask_price, is_long):
         """Close position with limit order"""
         side = "SELL" if is_long else "BUY"
         reduce = True
-        placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, price)
+        placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, ask_price)
         orderStatus = self.error_message
-        
+
         while True:
             if placeOrder == self.skip_message:
                 break
@@ -834,9 +961,9 @@ class AsterFutureSdk(Base):
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = orderStatus.get('status', '')
-                if status in ['FILLED', 'NEW', 'PARTIALLY_FILLED']:
+                if status in _ACTIVE_STATUSES:
                     break
-                elif status in ['CANCELED', 'REJECTED', 'EXPIRED']:
+                elif status in _TERMINAL_STATUSES:
                     placeOrder = self.loop_order_limit(symbol, qty, side, reduce, price_precision, is_long, None)
         return orderStatus
 
@@ -865,25 +992,25 @@ class AsterFutureSdk(Base):
         orderStatus = self.error_message
         is_ask = reduce if is_long else not reduce
         is_ask = not is_ask if is_market else is_ask
-        
+
         while True:
             sleep(0.09)
             if placeOrder == self.skip_message:
                 return self.skip_message
-            
+
             order_id = placeOrder.get('orderId') if self.is_success(placeOrder) else None
             if not order_id:
                 return orderStatus
-            
+
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = orderStatus.get('status', '')
                 if status == 'FILLED':
                     return orderStatus
-                elif status in ['CANCELED', 'REJECTED', 'EXPIRED']:
+                elif status in _TERMINAL_STATUSES:
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
-                
+
                 tempPrice = self.get_price(symbol, is_ask)
                 if tempPrice == 0:
                     sleep(0.05)
@@ -901,25 +1028,25 @@ class AsterFutureSdk(Base):
         orderStatus = self.error_message
         is_ask = reduce if is_long else not reduce
         is_ask = not is_ask if is_market else is_ask
-        
+
         while True:
             sleep(0.09)
             if placeOrder == self.skip_message:
                 return self.skip_message
-            
+
             order_id = placeOrder.get('orderId') if self.is_success(placeOrder) else None
             if not order_id:
                 return orderStatus
-            
+
             orderStatus = self.get_order(symbol, order_id)
             if self.is_success(orderStatus):
                 status = orderStatus.get('status', '')
                 if status == 'FILLED':
                     return orderStatus
-                elif status in ['CANCELED', 'REJECTED', 'EXPIRED']:
+                elif status in _TERMINAL_STATUSES:
                     placeOrder = self.loop_order_fill(symbol, qty, side, reduce, price_precision, is_long, is_market)
                     continue
-                
+
                 tempPrice = self.get_price(symbol, is_ask)
                 if tempPrice == 0:
                     sleep(0.05)

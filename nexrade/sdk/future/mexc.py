@@ -152,6 +152,16 @@ class MexcFutureSdk(Base):
                 return self.skip_message
             if "insufficient number of positions can be closed" in err:
                 return self.skip_message
+            if "order price error" in err:
+                return self.skip_message
+            if "price or quantity precision error, please enter again" in err:
+                return self.skip_message
+            if "this futures pair will be delisted" in err:
+                return self.skip_message
+            if "due to risk control measures, your account has reached the maximum position limit and cannot open additional positions" in err:
+                return self.skip_message
+            if "cannot be less than the minimum order amount 5 usdt" in err:
+                return self.skip_message
         if self.debug == False:
             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
         return self.error_message
@@ -943,23 +953,47 @@ class MexcFutureSdk(Base):
                 # reformatted one or nothing ever matches.
                 if single_order['symbol'] != re_symbol:
                     continue
-                # Docs: side is INT and MODE-INDEPENDENT —
+                # Docs say side is INT and MODE-INDEPENDENT for the REQUEST:
                 #   1 open-long(BUY leg)   2 close-short(SELL leg)
                 #   3 open-short(SELL leg) 4 close-long(BUY leg)
-                # Callers pass the position's OWN leg (see get_close_order_side),
-                # so decode by LEG, not fill direction: 1/4 belong to the long
-                # leg, 2/3 to the short leg. Close intent rides on sides 2/4
-                # (the reduceOnly field, when present, just confirms it).
+                # Callers pass the position's OWN leg (see get_close_order_side).
+                # The RESPONSE side is not symmetric though: open orders echo
+                # the enum above, but a resting reduce-only order reports its
+                # FILL direction instead, so the leg has to be decoded
+                # differently per intent -- see the ord_reduce branch below.
                 try:
                     raw_side = int(single_order['side'])
                 except (TypeError, ValueError):
                     raw_side = str(single_order['side']).upper()
-                if isinstance(raw_side, int):
-                    ord_side = 'BUY' if raw_side in (1, 4, 5) else 'SELL'
-                else:
-                    ord_side = 'BUY' if raw_side in ('BUY', 'LONG') else 'SELL'
+                # Reduce intent is decoded FIRST -- the leg mapping below
+                # depends on it, because MEXC reports the two kinds of order
+                # with different side conventions.
                 ord_reduce = bool(single_order.get('reduceOnly',
                                  raw_side in (2, 4) if isinstance(raw_side, int) else False))
+                if isinstance(raw_side, int):
+                    if ord_reduce:
+                        # A resting reduce-only order reports the FILL
+                        # direction, NOT the close enum place_order sent:
+                        # close-long goes out as side=4 but comes back from
+                        # /private/order/list/open_orders as side=3 with
+                        # reduceOnly=True (live-verified, one-way account).
+                        # The leg that OWNS the position is the OPPOSITE of
+                        # the fill -- a sell-fill (3/4) closes a long, a
+                        # buy-fill (1/2) closes a short. Decoding the leg
+                        # straight off the number read every long-close as
+                        # the short leg, so cancel_side_orders(reduce=True,
+                        # 'BUY') silently matched nothing and left the order
+                        # live to re-open the position just flattened.
+                        ord_side = 'BUY' if raw_side in (3, 4) else 'SELL'
+                    else:
+                        # Open orders keep the leg on the side number itself:
+                        # 1 open-long -> BUY leg, 3 open-short -> SELL leg
+                        # (4 close-long / 2 close-short only appear with
+                        # reduce intent, or in hedge mode where reduceOnly is
+                        # dropped from the wire -- both still decode right).
+                        ord_side = 'BUY' if raw_side in (1, 4, 5) else 'SELL'
+                else:
+                    ord_side = 'BUY' if raw_side in ('BUY', 'LONG') else 'SELL'
                 if ord_side != str(side).upper():
                     continue
                 if ord_reduce != reduce:

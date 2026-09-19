@@ -510,7 +510,7 @@ self._user_key(''),
         try:
             params = {'status': 'active'}
             if symbol:
-                params['symbol'] = symbol
+                params['symbol'] = self.reformat_symbol(symbol)
             response = self.session_auth.get_orders(params)
             if self.is_success(response):
                 return response
@@ -1023,7 +1023,7 @@ self._user_key(''),
                 params['from'] = int(startTime)
                 params['to'] = int(endTime)
             if symbol:
-                params['symbol'] = symbol
+                params['symbol'] = self.reformat_symbol(symbol)
             response = self.session_auth.get_position_history(params)
             if self.is_success(response):
                 cache_key = self._user_key(symbol)

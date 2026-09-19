@@ -240,8 +240,13 @@ class HyperliquidFutureApi:
         return self.public_request("/info", {"type": "l2Book", "coin": params.get("symbol")})
 
     def get_tickers(self, params):
-        """Get all tickers (24h stats)"""
-        return self.public_request("/info", {"type": "allMids"})
+        """Get all mid prices (``allMids``) — flat ``{coin: mid}`` dict.
+
+        Keys are mixed: main-dex perp names (``BTC``), spot ids (``@1``),
+        and binary-option ids (``#12090``). Prefer ``get_meta_and_asset_ctxs``
+        for a clean, name-keyed perp view with real 24h stats.
+        """
+        return self.public_request("/info", {"type": "allMids", **(params or {})})
 
     def get_kline(self, params):
         """Get candlestick data"""
@@ -275,6 +280,17 @@ class HyperliquidFutureApi:
             "coin": params.get("symbol"),
             "startTime": params.get("startTime", 0)
         })
+
+    def get_meta_and_asset_ctxs(self, params=None):
+        """Get perp metadata paired with live asset context in one call.
+
+        Returns ``[meta, ctxs]`` — two parallel arrays where
+        ``meta['universe'][i]['name']`` is the coin name and ``ctxs[i]``
+        carries ``midPx``/``markPx``/``oraclePx``/``funding``/
+        ``openInterest``/``dayNtlVlm``/``dayBaseVlm``/``prevDayPx``.
+        Covers the main-dex perps only (no spot ``@N`` or binary ``#N``).
+        """
+        return self.public_request("/info", {"type": "metaAndAssetCtxs", **(params or {})})
 
     # ── Trading (authenticated) ──
 

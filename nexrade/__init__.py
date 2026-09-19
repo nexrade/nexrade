@@ -60,8 +60,17 @@ Quick start
     # ── Standalone data providers ──────────────────────────────────────────
     cg  = nexrade.Coingecko({})
     cmc = nexrade.CoinMarketCap({'api_key': 'YOUR_KEY'})
+    dex = nexrade.DexScreener({})               # on-chain / DEX pairs, no auth
+    cp  = nexrade.CoinPaprika({})               # CEX market data, no auth
+    dia = nexrade.DIA({})                       # oracle-grade prices, no auth
     print(cg.get_price('BTC'))
     print(cmc.get_global_market())
+    print(dex.get_price('PEPE'))
+    print(dex.get_pair('solana', 'FCEnSxyJfRSKsz6tASUENCsfGwKgkH6YuRn1AMmyHhZn'))
+    print(cp.get_price('BTC'))
+    print(cp.get_klines('BTC', interval='24h'))
+    print(dia.get_price('BTC'))
+    print(dia.get_market_cap('ETH'))
 """
 
 import sys
@@ -77,6 +86,9 @@ from nexrade.utils.req import http, client as http_client
 from nexrade_req import Client
 from nexrade.sdk.spot._coingecko     import CoingeckoSDK
 from nexrade.sdk.spot._coinmarketcap import CoinmarketCapSDK
+from nexrade.sdk.spot._dexscreener   import DexscreenerSDK
+from nexrade.sdk.spot._coinpaprika   import CoinpaprikaSDK
+from nexrade.sdk.spot._dia           import DiaSDK
 
 if TYPE_CHECKING:
     # Type-checker-only imports — keep public API discoverable for IDEs
@@ -86,8 +98,11 @@ if TYPE_CHECKING:
 # ── Clean public aliases ────────────────────────────────────────────────────
 Coingecko     = CoingeckoSDK      # nexrade.Coingecko({...})
 CoinMarketCap = CoinmarketCapSDK  # nexrade.CoinMarketCap({...})
+DexScreener   = DexscreenerSDK    # nexrade.DexScreener({...})
+CoinPaprika   = CoinpaprikaSDK    # nexrade.CoinPaprika({...})
+DIA           = DiaSDK            # nexrade.DIA({...})
 
-__version__ = '0.2.9'
+__version__ = '0.3.0'
 
 # ── exchange() — single spot exchange factory ────────────────────────────────
 def exchange(name: str, config: dict | None = None) -> '_BaseSdk':
@@ -246,8 +261,14 @@ __all__ = [
     # Data providers
     'Coingecko',
     'CoinMarketCap',
+    'DexScreener',
+    'CoinPaprika',
+    'DIA',
     'CoingeckoSDK',
     'CoinmarketCapSDK',
+    'DexscreenerSDK',
+    'CoinpaprikaSDK',
+    'DiaSDK',
     # Meta
     '__version__',
 ]

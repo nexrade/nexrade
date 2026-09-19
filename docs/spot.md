@@ -67,7 +67,7 @@ spot = nexrade.Spot({
 print(spot.list())              # {"mexc": "auth", "bybit": "auth", "gate": "public"}
 print(spot.list_auth())         # ["mexc", "bybit"]
 print(spot.list_public())       # ["gate"]
-print(spot.list_providers())    # ["coingecko", "coinmarketcap"]
+print(spot.list_providers())    # ["coinmarketcap", "coingecko", "dexscreener", "coinpaprika", "dia"]
 print(spot.best_ask("BTCUSDT")) # ("gate", 71107.5)
 
 # Access styles — all equivalent
@@ -87,8 +87,9 @@ that run in parallel.
 
 ## Data providers
 
-CoinGecko and CoinMarketCap are built-in providers accessible through the
-same `Spot` object alongside your trading exchanges — no trading required.
+CoinGecko, CoinMarketCap, DexScreener, CoinPaprika and DIA are built-in
+providers accessible through the same `Spot` object alongside your trading
+exchanges — no trading required.
 
 ```python
 import nexrade
@@ -101,13 +102,206 @@ print(cg.get_trending())
 cmc = nexrade.CoinMarketCap({"api_key": "YOUR_CMC_KEY"})
 print(cmc.get_global_market())
 
+dex = nexrade.DexScreener({})                  # no API key — all routes are public
+print(dex.get_price("PEPE"))                   # symbol → biggest live pool
+print(dex.get_pair("solana", "0x…pairAddress"))
+print(dex.get_markets(limit=20))               # top boosted pools by 24h volume
+
+cp = nexrade.CoinPaprika({})                   # no API key on the free host
+print(cp.get_price("BTC"))
+print(cp.get_markets(limit=10))                # rank-ordered, like CoinGecko
+print(cp.get_klines("BTC", interval="24h"))
+
+dia = nexrade.DIA({})                          # oracle prices, no API key
+print(dia.get_price("BTC"))                    # case-sensitive symbol → uppercased
+print(dia.get_price_by_address("Ethereum", "0x…tokenAddress"))
+print(dia.get_market_cap("ETH"))               # Price × CirculatingSupply
+
 # Via Spot instance (always loaded alongside your exchanges)
 spot.coingecko.get_price("ETH")
 spot.coinmarketcap.get_market_data("BTC")
+spot.dexscreener.get_trending()
+spot.coinpaprika.get_global_market()
+spot.dia.get_price("BTC")
 ```
 
 `spot.list_providers()` returns the loaded provider names so you can check
 what's available.
+
+### DexScreener caveats
+
+DexScreener is pair-oriented, so it is not a drop-in for the two CEX
+providers. Know these before swapping it in:
+
+- Pairs are keyed by **chain + address**. `get_pair`, `get_pairs`,
+  `get_tokens`, `get_token_pairs` and `get_price_by_address` take a `chain`
+  (`DexScreener.chains()` lists the known ids).
+- `get_price("PEPE")` resolves a symbol through search, which returns at most
+  30 pools. The biggest *live* pool wins (pools with zero 24h volume are
+  dropped, then `min_liquidity` / `min_volume` floors, default `$10,000`), but
+  a token whose real pool sits outside those 30 rows resolves wrong. For
+  anything that matters, pass `chain=` or use the address-based methods.
+- `get_markets()` / `get_trending()` are **synthesized** from DexScreener's
+  boosted-token feed (there is no chain-wide listing endpoint) and are ordered
+  by 24h volume / boost amount — not market-cap rank. `rank` is always `0`.
+- There is **no `get_global_market()`** and **no OHLCV/kline** method — the API
+  serves neither. `get_categories()` is the closest thing to global stats:
+  aggregate market cap / liquidity / volume per trending meta category.
+- Public routes are capped at **60 requests/min** (300/min on `/tokens/v1`),
+  so every method caches; lower `delay` per call or in `delays` config to trade
+  freshness for rate-limit headroom.
+
+| Method                                       | Returns                                                     |
+| -------------------------------------------- | ----------------------------------------------------------- |
+| `get_price("PEPE", delay=-1, chain=None)`    | USD price of the token's biggest live pool                    |
+| `get_prices(["PEPE", "WIF"])`                | `{SYMBOL: price}`                                             |
+| `get_market_data("PEPE")`                    | Full normalized pool row (see below)                          |
+| `get_markets(limit=50, page=1, chain=None)`  | Top boosted pools by 24h volume                              |
+| `get_trending(limit=20, chain=None)`         | Same rows ordered by boost amount                             |
+| `search(query, chain=None)`                  | Up to 30 normalized pools matching symbol/name/address        |
+| `get_pair(chain, pair_address)`              | One pool by chain + pair address                              |
+| `get_pairs(chain, [pair_address, …])`        | Up to 30 pools per call (chunked automatically)               |
+| `get_token_pairs(chain, token_address)`      | Every pool a token trades in on that chain                    |
+| `get_tokens(chain, [token_address, …])`      | Latest pool per token address (300 rpm route, ≤30 per call)   |
+| `get_price_by_address(chain, token_address)` | USD price for a known contract — no symbol resolution         |
+| `get_boosts(top=True)`                       | Boosted tokens (paid promotion), with `total_amount`          |
+| `get_profiles(recent=False)`                 | Tokens with a claimed profile (socials, website, CTO flag)    |
+| `get_categories()`                           | Trending meta categories with aggregate cap / liquidity       |
+| `DexScreener.chains()`                       | Known `chainId` values (static — the API has no list route)   |
+
+Normalized pool row:
+
+```python
+{
+    "symbol": "PEPE", "name": "Pepe", "price": 0.001277,
+    "market_cap": 1313390.0, "volume_24h": 2324638.26, "change_24h": 21.47,
+    "rank": 0, "id": "<pairAddress>",
+    "chain": "solana", "dex": "raydium",
+    "pair_address": "FCEn…", "token_address": "B5WT…",
+    "base_token": "PEPE", "quote_token": "SOL",
+    "base_address": "B5WT…", "quote_address": "So11…",
+    "liquidity_usd": 362464.98, "fdv": 1313390.0, "price_native": 1.142e-05,
+    "txns_24h": {"buys": 18206, "sells": 18819},
+    "url": "https://dexscreener.com/solana/…", "created_at": 1716658709000,
+    "boost_amount": 0.0,
+}
+```
+
+### CoinPaprika
+
+CoinPaprika is a CEX-oriented provider (12,000+ coins across 350+ exchanges),
+so `get_markets`/`get_price`/`get_global_market`/`search` are drop-in
+compatible with CoinGecko and CoinMarketCap. The differences worth knowing:
+
+- Coins are keyed by a **slug id** (`btc-bitcoin`, `eth-ethereum`), not a
+  ticker. Symbol lookups resolve through the cached ticker window first, then
+  `/search/`. Pass a slug id directly to skip resolution.
+- The quota is **monthly** (free: 20,000 requests/month), not per-minute, and
+  there is no burst limit. TTLs are long by design and every method caches; a
+  single `/tickers` call is ~1.6 MB, so avoid `delay=0` in a hot loop.
+- `get_markets()` is **genuinely rank-ordered** (unlike the DEX/oracle
+  providers) — `/tickers` returns coins by market-cap rank, capped at 2000
+  assets on the free plan.
+- `get_trending()` is **synthesized** as the biggest 24h movers
+  (`losers=True` for the downside) — CoinPaprika has no trending feed.
+- OHLCV is thin on free: `get_klines()` (`/ohlcv/historical`) serves only the
+  last 24 hours at `24h` granularity. For daily history use
+  `get_historical_ticks()` (price/volume/market-cap back a year) — that is
+  close+volume, not OHLC.
+- A key switches to `api-pro.coinpaprika.com` and is sent as the whole
+  `Authorization` header (no `Bearer`). `eth_dominance` and `markets` are `0`
+  in `get_global_market` — `/global` publishes neither.
+
+| Method                                        | Returns                                                    |
+| --------------------------------------------- | ---------------------------------------------------------- |
+| `get_price("BTC", quote="USD")`               | USD (or `quote`) price of a symbol or slug id              |
+| `get_prices(["BTC", "ETH"])`                  | `{SYMBOL: price}` from one cached window                   |
+| `get_market_data("BTC")`                      | Full normalized tick row (see below)                       |
+| `get_markets(limit=250, page=1)`              | Top coins by market-cap rank (≤2000 on free)               |
+| `get_trending(limit=20, losers=False)`        | Synthesized 24h movers                                     |
+| `get_global_market()`                         | Market-wide cap / volume / BTC dominance / ATHs            |
+| `search(query, limit=6)`                      | Normalized currency matches                                |
+| `get_ticker("BTC")`                           | One coin's full tick (all change buckets, supply, ATH)     |
+| `get_coin("BTC")`                             | Descriptive data: supply, tags, links, team (no price)     |
+| `get_coin_markets("BTC")`                     | Every market a coin trades on                              |
+| `get_coin_events("BTC")`                      | Conferences, releases, hard forks                          |
+| `get_exchanges()` / `get_exchange("binance")` | Exchange list / one exchange                               |
+| `get_exchange_markets("binance")`             | Every market on an exchange                                |
+| `get_tags()` / `get_tag("proof-of-work")`     | Categories / one category                                  |
+| `get_klines("BTC", interval="24h")`           | OHLC candles (thin on free — see above)                    |
+| `get_historical_ticks("BTC", start=…)`        | Daily price/volume/market-cap points                       |
+| `convert_price(1.5, "BTC", "ETH")`            | Convert an amount between two assets                       |
+| `get_ticker_by_contract("eth-ethereum", "0x…")` | Tick for a token by platform + contract                  |
+| `CoinPaprika.quotes()` / `.intervals()`       | Accepted quote currencies / history intervals              |
+
+Normalized tick row:
+
+```python
+{
+    "symbol": "BTC", "name": "Bitcoin", "price": 81203.17,
+    "market_cap": 1631091168068.0, "volume_24h": 28691834893.9, "change_24h": 4.2,
+    "rank": 1, "id": "btc-bitcoin",
+    "quote": "USD",
+    "change_1h": -0.02, "change_6h": 0.28, "change_12h": 0.16,
+    "change_7d": 3.1, "change_30d": -5.4, "change_1y": 42.0,
+    "market_cap_change_24h": 4.2, "volume_24h_change_24h": 29.27,
+    "total_supply": 20086550.0, "max_supply": 21000000.0, "beta_value": 1.02291,
+    "ath_price": 126198.0, "percent_from_ath": -35.6,
+    "last_updated": "2026-09-19T11:04:16Z",
+}
+```
+
+### DIA
+
+DIA (diadata.org) is an oracle provider — prices sourced directly from exchange
+trade data. The parity interface works, but the data model differs enough to
+call out:
+
+- **Symbols are case-sensitive and not unique.** Lowercase `btc` resolves to an
+  unrelated $0.025 token; `BTC` is Bitcoin. Every lookup uppercases first. When
+  the contract matters, use `get_price_by_address(blockchain, address)`.
+- **`get_markets()` / `get_trending()` are synthesized** from a bounded leading
+  slice of DIA's symbol list (`universe_size`, default 50), priced one request
+  per symbol and cached as a unit. Rows are re-ranked by volume; `rank` is
+  always `0` (DIA publishes none) and list-row `market_cap` is `0.0` (needs a
+  per-symbol GraphQL supply call).
+- **`volume_24h` / `change_24h` are DIA's *yesterday* figures** (no trailing-24h
+  field exists). The raw values are also exposed as `price_yesterday` /
+  `volume_yesterday_usd`. Do not sum `volume_24h` across providers.
+- **No OHLCV/history, no `get_global_market()`, no pair/liquidity data** — DIA
+  prices assets, not pools. `get_market_data()` / `get_market_cap()` do fetch
+  market cap as `Price × CirculatingSupply`.
+
+| Method                                            | Returns                                                    |
+| ------------------------------------------------- | ------------------------------------------------------------ |
+| `get_price("BTC", blockchain=None)`               | USD price (symbol uppercased)                                |
+| `get_prices(["BTC", "ETH"])`                      | `{SYMBOL: price}`                                            |
+| `get_market_data("BTC")`                          | Normalized row **with** market cap (extra GraphQL call)      |
+| `get_markets(limit=50, page=1)`                   | Synthesized universe by volume (`rank` 0)                    |
+| `get_trending(limit=20)`                          | Same universe ranked by 24h change                           |
+| `search(query)`                                   | Symbol substring matches (bare rows, no price)               |
+| `get_quotation("BTC")` / `get_quotation_by_address(...)` | Raw normalized quotation row                          |
+| `get_price_by_address(blockchain, address)`       | Unambiguous price by contract                                |
+| `get_supply("BTC")` / `get_supplies("BTC")`       | GraphQL supply (one / all sources)                           |
+| `get_market_cap("BTC")`                           | `Price × CirculatingSupply`                                  |
+| `get_change_24h("BTC")`                           | Percent vs `PriceYesterday`                                  |
+| `get_exchanges()`                                 | DIA's scrape coverage (CEX/DEX venues)                       |
+| `symbols()` / `blockchains()`                     | All quotable symbols / all supported chains                  |
+
+Normalized quotation row:
+
+```python
+{
+    "symbol": "BTC", "name": "Bitcoin", "price": 81203.62,
+    "market_cap": 0.0,                       # 0.0 in list rows; get_market_data fills it
+    "volume_24h": 11541212397.18,            # DIA's VolumeYesterdayUSD
+    "change_24h": 3.86,                       # vs PriceYesterday
+    "rank": 0, "id": "Bitcoin:0x000…",
+    "blockchain": "Bitcoin", "address": "0x000…",
+    "price_yesterday": 78186.13, "volume_yesterday_usd": 11541212397.18,
+    "timestamp": 1789814399000, "source": "diadata.org",
+}
+```
 
 ---
 

@@ -1,4 +1,3 @@
-from .v1.spot import BitunixSpotApi
+from .v1 import BitunixSpotApi, BitunixFutureApi
 
-__all__ = ['BitunixSpotApi']
-
+__all__ = ['BitunixSpotApi', 'BitunixFutureApi']

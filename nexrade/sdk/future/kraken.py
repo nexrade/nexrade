@@ -114,7 +114,18 @@ class KrakenFutureSdk(Base):
     def is_success(self, json):
         if not isinstance(json, dict):
             return False
-        if json.get('result') == 'success':
+        if json.get('status','') == 'REJECTED':
+            return False
+        if json.get('result') == 'success' :
+            # orders = json.get("orders", [])
+            # for order_item in orders:
+            #     if order_item.get("status", "") == "REJECTED":
+            #         return False
+            if json.get("sendStatus", {}).get("status") == "invalidSize":
+                return False
+            
+            if json.get("sendStatus", {}).get("status") == "wouldNotReducePosition":
+                return False
             return True
         if json.get('result') == 'error':
             return False
@@ -155,6 +166,11 @@ class KrakenFutureSdk(Base):
                 return self.skip_message
             if 'postwouldexecute' in err:
                 return self.skip_message
+            if 'invalidSize' in err:
+                return self.skip_message
+            # if 'rejected' in err:
+            #     return self.skip_message
+
         elif func in ('cancel_order', 'cancel_orders'):
             err = str(error).lower()
             if 'ordernotfound' in err or 'order not found' in err:
@@ -905,7 +921,7 @@ self._user_key(''), response, 30,
             qty_precision = int(info.get('contractValueTradePrecision') or 0)
             # Smallest order in base units: 10^-cvtp
             # cvtp=4 → 0.0001 XBT, cvtp=0 → 1 DOGE, cvtp=1 → 0.1 LINK
-            min_qty = 10 ** -qty_precision if qty_precision > 0 else 1.0
+            min_qty = 10 ** abs(qty_precision) if qty_precision != 0 else 1.0
             # Price the minimum in USDT using the live bid, not impactMidSize
             # (which is a base-coin impact-calculation threshold).
             bid_price = ticker_prices.get(str(sym).upper(), 0)
@@ -1114,10 +1130,12 @@ self._user_key(''), response, 9999,
             if placeOrder == self.skip_message:
                 break
             sleep(1)
+            print (placeOrder)
             order_id = self._extract_order_id(placeOrder)
             if not order_id:
                 break
             orderStatus = self.get_order(symbol, order_id)
+  
             if self.is_success(orderStatus):
                 status = self._extract_status(orderStatus)
                 # _extract_status upper-cases; ENTERED_BOOK is the live
@@ -1142,6 +1160,7 @@ self._user_key(''), response, 9999,
             if not order_id:
                 break
             orderStatus = self.get_order(symbol, order_id)
+            print (orderStatus)
             if self.is_success(orderStatus):
                 status = self._extract_status(orderStatus)
                 # _extract_status upper-cases; ENTERED_BOOK is the live

@@ -110,6 +110,8 @@ class KuCoinFutureSdk(Base):
                 return self.skip_message
             if "no position" in err or "position is available" in err:
                 return self.skip_message
+            if "invalid" in err:
+                return self.skip_message
             if "minimum" in err:
                 return self.skip_message
             if "leverage" in err:

@@ -1111,19 +1111,41 @@ def test_bitrue_ticker_normalize_reconciles() -> None:
 
 
 
+
 # ── 13.5. WEEX futures SDK ─────────────────────────────────────────────
 #
-# Audit findings from the live API:
-#   - v2 single-symbol endpoints (ticker/depth/contracts/balance) use
-#     ``cmt_<base>usdt`` (lowercase). v3 endpoints (kline + tickers-list +
-#     funding rate) use ``BTCUSDT`` (uppercase, no prefix). Symbol form
-#     depends on the endpoint family.
-#   - The depth ``limit`` accepts only ``15``. Other values (1/5/10/20/50)
-#     return -1142; 5/20/50 in the old SDK would silently return
-#     error_message.
-#   - ``is_hedge_mode`` is hardcoded False - WEEX has no positionSide
-#     parameter anywhere in the v2 docs, and no endpoint switches
-#     position mode.
+# Migrated from v2 to v3. WEEX withdrew the whole v2 service — every
+# /capi/v2/... route answers {"code": "40018", "msg": "The v2 service has
+# been discontinued."} — so the SDK now speaks v3 exclusively.
+#
+# Live-verified differences that shaped the rewrite (all probed against
+# api-contract.weex.com):
+#   - **Signature.** The pre-image is ``timestamp + METHOD + requestPath +
+#     "?" + queryString + body`` where ``requestPath`` already carries its
+#     leading slash. The v2 client built ``timestamp + METHOD + "/" + path``
+#     from a path that also started with "/", producing a DOUBLE slash, and
+#     it omitted the query string entirely. Every signed call would have been
+#     rejected once credentials exist.
+#   - **Symbols.** v3 uses plain uppercase ``BTCUSDT``. The lowercase
+#     ``cmt_``-prefixed form was v2-only; v3 answers -1121 for it.
+#   - **Depth limit** is an enum of exactly ``15`` and ``200`` (v2 allowed
+#     only 15). 20/50/100 are -1142.
+#   - **Kline intervals** are an enum of exactly 1m/5m/15m/30m/1h/4h/12h/
+#     1d/1w. The v2 SDK advertised 15 of them; 6 returned -1142.
+#   - **Klines take no time window** on /market/klines — the v2 SDK passed
+#     ``start``/``end``, which were silently ignored, so every "windowed"
+#     read quietly returned recent bars. Only /market/historyKlines has a
+#     window, and it requires startTime+endTime TOGETHER (-1128) despite the
+#     docs marking both optional, and rejects a future endTime (-1142).
+#   - **positionSide is mandatory** on every order and is independent of
+#     ``side`` (closing a long is side=SELL + positionSide=LONG). v2 had no
+#     such field, which is why the old SDK hardcoded one-way mode.
+#   - **Quantity precision is NEGATIVE on 378 of 1036 contracts** — WEEX
+#     spells a whole-unit step as a negative exponent (DOGEUSDT is -2, i.e.
+#     multiples of 100).
+#   - There is **no modify-order route and no closed-position route** in v3.
+#   - Batch/cancel routes answer with a bare ``success`` flag, not a
+#     ``code``/``msg`` envelope.
 
 
 def test_weex_lazy_class_loading() -> None:
@@ -1153,122 +1175,696 @@ def test_weex_aggregator_has(futures_weex: nexrade.Futures) -> None:
     assert futures_weex.has("weex") is True
 
 
-def test_weex_is_always_one_way() -> None:
-    """WEEX has no hedge mode, so is_hedge_mode is hardcoded False.
+def test_weex_api_client_lives_under_v3() -> None:
+    """The futures client moved to the v3 package alongside spot.
 
-    A caller passing True must NOT be able to fake one-way behaviour, since
-    WEEX does not expose positionSide or any equivalent field. The ``is_hedge``
-    parameter is still accepted on ``place_order`` for interface parity with
-    the other futures SDKs but has no effect.
+    ``nexrade/api/weex/v2/`` is gone — the venue withdrew it — so the SDK's
+    ``from nexrade.api.weex import WeexFutureApi`` must resolve to the v3
+    module. A stale v2 import would surface as an ImportError at SDK
+    construction, not at import time, because the aggregator lazy-loads.
     """
+    from nexrade.api.weex import WeexFutureApi
+    assert WeexFutureApi.__module__ == "nexrade.api.weex.v3.future"
+    import nexrade.api.weex as pkg
+    assert not hasattr(pkg, "v2")
+
+
+def test_weex_signature_preimage_format() -> None:
+    """The ACCESS-SIGN pre-image must be ``ts + METHOD + path + ?qs + body``.
+
+    Regression for the v2 client, which emitted a double slash (the path
+    already started with "/" and the template added another) and never
+    included the query string. Both are silently wrong — the request still
+    goes out, it just never authenticates.
+    """
+    import base64
+    import hashlib
+    import hmac
+    from nexrade.api.weex import WeexFutureApi
+
+    api = WeexFutureApi("key", "secret", "pass", timeout=5)
+
+    def expected(ts, method, path, query="", body=""):
+        payload = f"{ts}{method.upper()}{path}"
+        if query:
+            payload += f"?{query}"
+        payload += body
+        return base64.b64encode(
+            hmac.new(b"secret", payload.encode(), hashlib.sha256).digest()
+        ).decode()
+
+    # GET with a query string — the docs' own depth example.
+    assert api._sign("1591089508404", "GET", "/api/v3/market/depth",
+                     "symbol=BTCUSDT&limit=20") == expected(
+        "1591089508404", "GET", "/api/v3/market/depth",
+        "symbol=BTCUSDT&limit=20")
+    # POST with a JSON body and no query.
+    body = '{"symbol":"BTCUSDT","side":"BUY"}'
+    assert api._sign("1561022985382", "POST", "/capi/v3/order", "", body) == expected(
+        "1561022985382", "POST", "/capi/v3/order", "", body)
+    # Empty query -> no "?" appended.
+    assert api._sign("1", "GET", "/capi/v3/account/balance") == expected(
+        "1", "GET", "/capi/v3/account/balance")
+    # The docs' literal pre-image, computed independently:
+    #   '1591089508404GET/api/v3/market/depth?symbol=BTCUSDT&limit=20'
+    ts, path, qs = "1591089508404", "/api/v3/market/depth", "symbol=BTCUSDT&limit=20"
+    want = base64.b64encode(hmac.new(
+        b"secret", f"{ts}GET{path}?{qs}".encode(), hashlib.sha256).digest()).decode()
+    assert api._sign(ts, "GET", path, qs) == want
+
+
+def test_weex_sign_request_sends_the_string_it_signed() -> None:
+    """The query string must be encoded ONCE and reused.
+
+    Signing one encoding while the HTTP client re-encodes the dict is a
+    classic signature mismatch: any disagreement on ordering or escaping
+    produces a request the server cannot verify. Both GET and DELETE must
+    put the encoded query on the URL that is actually requested.
+    """
+    from nexrade.api.weex import WeexFutureApi
+
+    api = WeexFutureApi("key", "secret", "pass", timeout=5)
+    seen = {}
+
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        text = "[]"
+
+        def json(self):
+            return []
+
+    def fake_get(url, **kw):
+        seen["url"] = url
+        seen["headers"] = kw.get("headers") or {}
+        return FakeResp()
+
+    def fake_delete(url, **kw):
+        seen["url"] = url
+        seen["headers"] = kw.get("headers") or {}
+        return FakeResp()
+
+    api.session.get = fake_get
+    api.session.delete = fake_delete
+
+    api.sign_request("GET", "/capi/v3/openOrders", {"symbol": "BTCUSDT", "limit": 50})
+    assert seen["url"].endswith("/capi/v3/openOrders?symbol=BTCUSDT&limit=50"), seen["url"]
+    # The signature must cover that exact query.
+    import base64, hashlib, hmac
+    ts = seen["headers"]["ACCESS-TIMESTAMP"]
+    want = base64.b64encode(hmac.new(
+        b"secret", f"{ts}GET/capi/v3/openOrders?symbol=BTCUSDT&limit=50".encode(),
+        hashlib.sha256).digest()).decode()
+    assert seen["headers"]["ACCESS-SIGN"] == want
+
+    # DELETE uses the same query-string transport (cancel takes ?orderId=).
+    api.sign_request("DELETE", "/capi/v3/order", {"orderId": "702345678901234567"})
+    assert seen["url"].endswith("?orderId=702345678901234567"), seen["url"]
+
+    # None values are dropped so "?symbol=None" is never sent.
+    api.sign_request("GET", "/capi/v3/openOrders", {"symbol": None, "limit": 5})
+    assert seen["url"].endswith("?limit=5"), seen["url"]
+
+
+def test_weex_hedge_mode_is_configurable_not_constant() -> None:
+    """v3 supports BOTH position modes; the v2 SDK hardcoded one-way.
+
+    v2 had no ``positionSide`` anywhere, so one-way was the only possible
+    mode. v3 has ``separatedType`` (COMBINED / SEPARATED) on
+    POST /capi/v3/account/marginType, so the flag is now genuinely
+    configurable. Default stays False (COMBINED is the venue default).
+
+    ``is_hedge`` stays a NAMED sink on ``place_order`` rather than a
+    **kwargs catch-all: place_order forwards leftover kwargs into the
+    signed request body, so an exchange-agnostic caller passing
+    is_hedge=True would otherwise ship a nexrade-local flag on the wire.
+    """
+    import inspect
     from nexrade.sdk.future.weex import WeexFutureSdk
 
     sdk = WeexFutureSdk({"enable_cache": False})
     assert sdk.is_hedge_mode is False
-    ignored = WeexFutureSdk({"enable_cache": False, "is_hedge_mode": True})
-    assert ignored.is_hedge_mode is False
-    import inspect
+    separated = WeexFutureSdk({"enable_cache": False, "is_hedge_mode": True})
+    assert separated.is_hedge_mode is True
     assert "is_hedge" in inspect.signature(sdk.place_order).parameters
 
-    # ...and it must be a NAMED sink, not a **kwargs catch-all: place_order
-    # forwards leftover kwargs into the signed request body, so an
-    # exchange-agnostic caller passing is_hedge=True would otherwise ship a
-    # nexrade-local flag on the wire to WEEX.
     sent = {}
 
     def fake_place_order(params):
         sent["params"] = params
-        return {"code": 0, "msg": "ok", "data": {"order_id": "1"}}
+        return {"orderId": "1", "success": True}
 
     sdk.session_auth.place_order = fake_place_order
     result = sdk.place_order("BTCUSDT", 1, 64000, "buy", False, is_hedge=True)
     assert sdk.is_success(result), result
     assert "is_hedge" not in sent["params"], sent["params"]
-    # Legit extras still ride along, so the kwargs passthrough is intact.
-    sdk.place_order("BTCUSDT", 1, 64000, "buy", False, take_profit_price="1")
-    assert sent["params"].get("take_profit_price") == "1", sent["params"]
+    # Legit v3 extras ride along untouched — the raw escape hatch now
+    # forwards REAL v3 field names, which the v2 body could not accept.
+    sdk.place_order("BTCUSDT", 1, 64000, "buy", False, tpTriggerPrice="70000")
+    assert sent["params"].get("tpTriggerPrice") == "70000", sent["params"]
 
 
-def test_weex_reformat_symbol_to_v2_cmt_prefix() -> None:
-    """``BTCUSDT`` -> ``cmt_btcusdt`` for v2 single-symbol endpoints.
+def test_weex_place_order_builds_the_v3_body() -> None:
+    """side and positionSide are independent, BOTH required, on every order.
 
-    Klines and the all-tickers list are v3 and use the original form. A
-    wrong mapping is silent - the v2 path answers a bad symbol with
-    ``{"code":"-1121","msg":"..."}`` rather than an HTTP error, so a broken
-    symbol just looks like an empty market.
+    Closing keeps the leg it closes, so the four combinations are:
+
+        open  / buy  LONG  -> side=BUY,  positionSide=LONG,  reduceOnly=False
+        close / sell LONG  -> side=SELL, positionSide=LONG,  reduceOnly=True
+        open  / sell SHORT -> side=SELL, positionSide=SHORT, reduceOnly=False
+        close / buy  SHORT -> side=BUY,  positionSide=SHORT, reduceOnly=True
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False, "error_waiting": 0})
+    sent = {}
+
+    def fake_place_order(params):
+        sent.update(params)
+        return {"orderId": "1", "success": True}
+
+    sdk.session_auth.place_order = fake_place_order
+
+    cases = [
+        ("buy",  False, "BUY",  "LONG",  False),
+        ("sell", True,  "SELL", "LONG",  True),
+        ("sell", False, "SELL", "SHORT", False),
+        ("buy",  True,  "BUY",  "SHORT", True),
+    ]
+    for side, reduce, want_side, want_pos, want_reduce in cases:
+        sent.clear()
+        sdk.place_order("BTCUSDT", 0.001, 64000, side, reduce)
+        assert sent["side"] == want_side, (side, reduce, sent)
+        assert sent["positionSide"] == want_pos, (side, reduce, sent)
+        assert sent["reduceOnly"] is want_reduce, (side, reduce, sent)
+        assert sent["type"] == "LIMIT", sent
+        assert sent["symbol"] == "BTCUSDT", sent
+        assert sent["quantity"] == "0.001", sent
+        assert sent["price"] == "64000", sent
+
+    # timeInForce is a LIMIT-only field: the docs mark it conditional and
+    # sending it with type=MARKET is an invalid combination (-1128).
+    sent.clear()
+    sdk.place_order("BTCUSDT", 0.001, 64000, "buy", False, orderType="market")
+    assert sent["type"] == "MARKET", sent
+    assert "timeInForce" not in sent, sent
+    assert "price" not in sent, sent
+
+    # force maps onto the enum; post-only is a VALUE, not a separate flag.
+    for force, want in (("post_only", "POST_ONLY"), ("gtc", "GTC"),
+                        ("ioc", "IOC"), ("fok", "FOK")):
+        sent.clear()
+        sdk.place_order("BTCUSDT", 0.001, 64000, "buy", False, force=force)
+        assert sent["timeInForce"] == want, (force, sent)
+
+    # An unusable side must not be signed onto the wire. It comes back as an
+    # error_message rather than a skip: an out-of-range side is a caller bug,
+    # and letting it through would ask the venue for a BUY/SELL that v3 does
+    # not accept on any order.
+    sent.clear()
+    assert sdk.place_order("BTCUSDT", 1, 1, "sideways", False) == sdk.error_message
+    assert not sent, sent
+
+
+def test_weex_client_order_id_is_legal() -> None:
+    """newClientOrderId is REQUIRED and constrained to ^[.A-Z:/a-z0-9_-]{1,36}$.
+
+    Anything outside the charset or over 36 chars is -1142, so both the
+    generated id and a caller-supplied one are sanitised and truncated.
+    """
+    import re
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    sent = {}
+    sdk.session_auth.place_order = lambda p: (sent.update(p),
+                                              {"orderId": "1", "success": True})[1]
+
+    legal = re.compile(r"^[.A-Z:/a-z0-9_-]{1,36}$")
+
+    # Generated (clientOid omitted).
+    sdk.place_order("BTCUSDT", 1, 1, "buy", False)
+    assert legal.match(sent["newClientOrderId"]), sent["newClientOrderId"]
+
+    # A caller-supplied id is sanitised, not trusted.
+    sdk.place_order("BTCUSDT", 1, 1, "buy", False,
+                    clientOid="bad id with spaces!!" + "x" * 60)
+    oid = sent["newClientOrderId"]
+    assert legal.match(oid), oid
+    assert len(oid) <= 36, oid
+
+
+def test_weex_reformat_symbol_is_plain_uppercase() -> None:
+    """v3 symbols are plain uppercase — the ``cmt_`` prefix is gone.
+
+    A wrong mapping is silent: v3 answers -1121 for ``cmt_btcusdt`` rather
+    than an HTTP error, so a broken symbol just looks like an empty market.
     """
     sdk = nexrade.future_exchange("weex")
-    assert sdk.reformat_symbol("BTCUSDT") == "cmt_btcusdt"
-    assert sdk.reformat_symbol("ETHUSDT") == "cmt_ethusdt"
-    assert sdk.reformat_symbol("BTCUSDC") == "cmt_btcusdc"
-    # Lowercase and empty/None pass through unchanged (same convention
-    # as the other SDKs).
-    assert sdk.reformat_symbol("btcusdt") == "btcusdt"
+    assert sdk.reformat_symbol("BTCUSDT") == "BTCUSDT"
+    assert sdk.reformat_symbol("btcusdt") == "BTCUSDT"
+    assert sdk.reformat_symbol("BTC-USDT") == "BTCUSDT"
+    assert sdk.reformat_symbol("BTC_USDT") == "BTCUSDT"
+    # Falsy input passes through so symbol=None keeps meaning "all symbols".
     assert sdk.reformat_symbol("") == ""
     assert sdk.reformat_symbol(None) is None
-    # Already-cmt_ form is idempotent (caller pre-converted).
-    assert sdk.reformat_symbol("cmt_btcusdt") == "cmt_btcusdt"
 
 
-def test_weex_orderbook_limit_clamps_to_15() -> None:
-    """The spot SDK bug, repeated on futures.
+def test_weex_timeframe_map_only_advertises_real_intervals() -> None:
+    """v3 takes an interval ENUM; the v2 map advertised 15 of them.
 
-    WEEX v2 rejects every depth ``limit`` except ``15`` with -1142. Old SDK
-    defaults were 5 (get_price) and 20 (get_orderbook_normalize), which
-    silently returned error_message. Caller-supplied values that aren't 15
-    should also clamp so the live API never sees an invalid value.
+    2h, 3m, 6h, 8h, 3d and 1M were all mapped to themselves and shipped to
+    the API, which answered -1142 for every one. They must now be rejected
+    locally rather than turned into a silent error_message downstream.
+    """
+    from nexrade.sdk.future import weex as weex_mod
+
+    assert set(weex_mod._TIMEFRAME_MAP) == {
+        "1m", "5m", "15m", "30m", "1h", "4h", "12h", "1d", "1w"}
+    for bogus in ("3m", "2h", "6h", "8h", "3d", "1M"):
+        assert bogus not in weex_mod._TIMEFRAME_MAP, bogus
+
+    sdk = nexrade.future_exchange("weex")
+    assert sdk.get_kline_normalize("BTCUSDT", bogus := "3m", limit=10) == sdk.error_message
+    assert sdk.get_kline_normalize("BTCUSDT", "1M", limit=10) == sdk.error_message
+
+
+def test_weex_orderbook_limit_snaps_to_15_or_200() -> None:
+    """v3 depth limit is an enum of exactly 15 and 200.
+
+    v2 allowed only 15; v3 adds 200. Caller-supplied values in between
+    (20, 50, 100) are -1142, so the SDK snaps down to 15 for small asks and
+    up to 200 otherwise, then truncates the normalized book back down to
+    what was actually requested.
+    """
+    from nexrade.sdk.future.weex import _depth_limit
+
+    assert _depth_limit(1) == 15
+    assert _depth_limit(15) == 15
+    assert _depth_limit(16) == 200
+    assert _depth_limit(20) == 200
+    assert _depth_limit(100) == 200
+    assert _depth_limit(None) == 15
+
+    sdk = nexrade.future_exchange("weex")
+    captured = {}
+
+    def fake_get_orderbook(params):
+        captured["limit"] = (params or {}).get("limit")
+        return {"bids": [["64690.0", "1.0"]] * 200, "asks": [["64700.0", "1.0"]] * 200}
+
+    sdk.session_unauth.get_orderbook = fake_get_orderbook
+
+    sdk.get_orderbook("BTCUSDT", limit=50)
+    assert captured["limit"] == 200, captured
+    sdk.get_orderbook("BTCUSDT", limit=5)
+    assert captured["limit"] == 15, captured
+
+    # Normalized output still honours the caller's requested depth even
+    # though the wire limit had to snap up to 200.
+    book = sdk.get_orderbook_normalize("BTCUSDT", limit=20)
+    assert len(book["bids"]) == 20, len(book["bids"])
+    assert len(book["asks"]) == 20, len(book["asks"])
+    assert captured["limit"] == 200, captured
+
+
+def test_weex_price_reads_the_book_ticker() -> None:
+    """get_price/get_bid_ask read /market/ticker/bookTicker, not depth.
+
+    Same weight (1) but a single price pair instead of a 15- or 200-level
+    book, and it is the endpoint WEEX publishes top-of-book on. The
+    repo-wide convention of reporting a locked/crossed book as unavailable
+    still applies.
     """
     sdk = nexrade.future_exchange("weex")
     captured = {}
 
-    class FakeResp:
-        def json(self):
-            # Symbols must come back valid (list) so is_success is True and
-            # the value is read from the cache path.  Use a 1-bid/1-ask shape
-            # to avoid order/sort failures in normalize_orderbook.
-            return {
-                "code": 0,
-                "data": {"asks": [["64700.0", "1.0"]], "bids": [["64690.0", "1.0"]]},
-            }
+    def fake_book_ticker(params):
+        captured["symbol"] = (params or {}).get("symbol")
+        return [{"symbol": "BTCUSDT", "bidPrice": "64690.0", "askPrice": "64700.0"}]
 
-    def fake_get(params=None, **kw):
-        # Patched onto WeexFutureApi.get_orderbook(self, params), which the
-        # SDK always calls with params as the SINGLE positional arg — so the
-        # dict lands here, not on a `url` first arg. (The previous signature,
-        # `fake_get(url, params=None)`, matched a raw requests.get() call
-        # instead and therefore captured None for every limit value, making
-        # the assertions below unpassable regardless of the SDK's clamping.)
-        captured["limit"] = (params or {}).get("limit")
-        return FakeResp()
-    sdk.session_unauth.get_orderbook = fake_get
+    sdk.session_unauth.get_book_ticker = fake_book_ticker
+    assert sdk.get_price("BTCUSDT") == 64700.0
+    assert sdk.get_price("BTCUSDT", is_ask=False) == 64690.0
+    assert sdk.get_bid_ask("BTCUSDT") == (64690.0, 64700.0)
+    assert captured["symbol"] == "BTCUSDT", captured
 
-    # get_orderbook, get_orderbook_normalize and get_price should all clamp.
-    sdk.get_orderbook("BTCUSDT", limit=50)
-    assert captured["limit"] == 15, captured
-    sdk.get_orderbook("BTCUSDT")
-    assert captured["limit"] == 15, captured
-    sdk.get_orderbook_normalize("BTCUSDT", limit=100)
-    assert captured["limit"] == 15, captured
-    sdk.get_price("BTCUSDT")
-    assert captured["limit"] == 15, captured
+    # Crossed book -> unavailable, not an ask below the bid.
+    sdk.session_unauth.get_book_ticker = lambda p: [
+        {"symbol": "BTCUSDT", "bidPrice": "64700.0", "askPrice": "64690.0"}]
+    assert sdk.get_price("BTCUSDT") == 0
+    assert sdk.get_bid_ask("BTCUSDT") == (0, 0)
 
 
-def test_weex_is_success_handles_v2_and_v3_envelopes() -> None:
-    """Both v2 (``{code, msg, data}``) and v3 (``{code, msg, data:[]}``)
-    envelopes are accepted; numeric negative codes are rejected."""
+def test_weex_is_success_decodes_every_v3_shape() -> None:
+    """v3 has no single envelope, so is_success has to tell four apart.
+
+    An explicit ``success`` flag wins (the trade routes report failure
+    there, not in ``code``); otherwise ``code`` decides; otherwise there is
+    nothing that could have failed. ``code`` is compared as a string
+    because marginType/leverage acknowledge with the STRING "200" while
+    errors are always negative ints.
+    """
     from nexrade.sdk.future.weex import WeexFutureSdk
 
     sdk = WeexFutureSdk({"enable_cache": False})
-    # v2-style success
-    assert sdk.is_success({"code": 0, "msg": "ok", "data": {"x": 1}}) is True
-    # v3-style success
-    assert sdk.is_success({"code": "0", "msg": "ok", "data": []}) is True
-    # v2-style error
+
+    # Trade-route success flag.
+    assert sdk.is_success({"orderId": "1", "success": True}) is True
+    assert sdk.is_success({"orderId": "1", "success": False,
+                           "errorCode": "-1121"}) is False
+    # Envelope codes.
+    assert sdk.is_success({"code": "200", "msg": "success"}) is True
+    assert sdk.is_success({"code": 0, "msg": "ok"}) is True
+    assert sdk.is_success({"code": -1142, "msg": "Parameter 'limit' is invalid."}) is False
     assert sdk.is_success({"code": -1044, "msg": "Invalid ACCESS_KEY."}) is False
-    # v3-style error
-    assert sdk.is_success({"code": "401", "msg": "Unauthorized"}) is False
-    # bare list (e.g. depth on a single-symbol path that returned a list)
-    assert sdk.is_success([{"price": 1.0, "size": 2.0}]) is True
+    # Bare payloads with no envelope at all.
+    assert sdk.is_success({"bids": [], "asks": [], "lastUpdateId": 1}) is True
+    assert sdk.is_success({"orderId": 1, "status": "NEW", "symbol": "BTCUSDT"}) is True
+    assert sdk.is_success({"assets": [], "symbols": []}) is True
+    # Lists: a batch where any item failed fails the batch; a plain array
+    # (open orders, trades) has no success key and passes through.
+    assert sdk.is_success([{"orderId": "1", "success": True}]) is True
+    assert sdk.is_success([{"orderId": "1", "success": True},
+                           {"orderId": "2", "success": False}]) is False
+    assert sdk.is_success([{"orderId": "1", "status": "NEW"}]) is True
+    # Non-dict garbage is a failure, not a silent pass.
+    assert sdk.is_success(None) is False
+    assert sdk.is_success("nope") is False
+
+
+def test_weex_cancels_use_v3_routes() -> None:
+    """Cancels are DELETE on v3, and cancel-by-client-id renamed its key.
+
+    v2 used POST /capi/v2/order/cancel_order and sent ``clientOrderId``.
+    v3 is DELETE /capi/v3/order and the key is ``origClientOrderId``, so the
+    old spelling is silently ignored and nothing gets cancelled.
+
+    cancel_all_orders is also a single symbol-less call now — v2 had to
+    loop the open-orders list per symbol because it insisted on one.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False, "error_waiting": 0})
+    sent = {}
+
+    sdk.session_auth.cancel_order = lambda p: (sent.update({"cancel": p}),
+                                               {"orderId": "1", "success": True})[1]
+    sdk.session_auth.cancel_all_open_orders = lambda p=None: (
+        sent.update({"cancel_all": p}), [{"orderId": "1", "success": True}])[1]
+
+    sdk.cancel_order("BTCUSDT", orderId="702345678901234567")
+    assert sent["cancel"] == {"orderId": "702345678901234567"}, sent["cancel"]
+
+    sent.clear()
+    sdk.cancel_order("BTCUSDT", clientOid="mine-1")
+    assert sent["cancel"] == {"origClientOrderId": "mine-1"}, sent["cancel"]
+    assert "clientOrderId" not in sent["cancel"], sent["cancel"]
+
+    # No id at all is a caller bug: error_message, and nothing signed.
+    assert sdk.cancel_order("BTCUSDT") == sdk.error_message
+
+    # Scoped cancel carries the symbol; the global one sends no symbol.
+    sent.clear()
+    sdk.cancel_orders("BTCUSDT")
+    assert sent["cancel_all"] == {"symbol": "BTCUSDT"}, sent["cancel_all"]
+    sent.clear()
+    sdk.cancel_all_orders()
+    assert sent["cancel_all"] == {}, sent["cancel_all"]
+
+
+def test_weex_set_leverage_uses_v3_field_names() -> None:
+    """v2 forced longLeverage+shortLeverage as a pair; v3 replaced them.
+
+    Sending the v2 names to v3 is not an error — it is ignored, and the
+    account silently stays at its previous leverage. So the new names are
+    mandatory, not cosmetic.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    sent = {}
+    sdk.session_auth.set_leverage = lambda p: (sent.update(p), {"symbol": "BTCUSDT"})[1]
+
+    sdk.set_leverage("BTCUSDT", 20, marginMode="cross")
+    assert sent["marginType"] == "CROSSED", sent
+    assert sent["crossLeverage"] == "20", sent
+    assert "longLeverage" not in sent and "shortLeverage" not in sent, sent
+
+    sent.clear()
+    sdk.set_leverage("BTCUSDT", 20, marginMode="isolated")
+    assert sent["marginType"] == "ISOLATED", sent
+    assert sent["isolatedLongLeverage"] == "20", sent
+    assert sent["isolatedShortLeverage"] == "20", sent
+    assert "crossLeverage" not in sent, sent
+
+
+def test_weex_order_normalize_reads_the_flat_v3_object() -> None:
+    """v3 orders are FLAT — the v2 normalizer required a ``data`` wrapper.
+
+    GET /capi/v3/order, /openOrders and /order/history all return bare
+    objects, so the old ``if not isinstance(data, dict): return None`` path
+    rejected every real order and callers got None for orders that existed.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    flat = {"orderId": 702345678901234567, "avgPrice": "68990.5",
+            "status": "FILLED", "executedQty": "0.01", "cumQuote": "689.905"}
+    out = WeexFutureSdk.order_normalize(flat)
+    assert out == {"orderId": 702345678901234567, "avgPrice": "68990.5",
+                   "status": "FILLED"}
+
+    # Still tolerant of a data-wrapped payload.
+    wrapped = {"data": {"orderId": 9, "avg_price": "1.0", "state": "NEW"}}
+    assert WeexFutureSdk.order_normalize(wrapped) == {
+        "orderId": 9, "avgPrice": "1.0", "status": "NEW"}
+
+    # Not an order.
+    assert WeexFutureSdk.order_normalize({"bids": []}) is None
+    assert WeexFutureSdk.order_normalize("x") is None
+
+
+def test_weex_get_precision_survives_negative_quantity_precision() -> None:
+    """378 of 1036 live contracts report a NEGATIVE quantityPrecision.
+
+    WEEX spells a whole-unit step as a negative exponent — DOGEUSDT is -2,
+    meaning quantity must be a multiple of 10**2 == 100 (confirmed against
+    the tape: every recent DOGE print is a multiple of 100).
+
+    The step therefore has to be ``10 ** -precision``. Routing it through
+    ``common.format_decimal_price`` raises ValueError on a negative count,
+    and the entry loop swallows ValueError — so 37% of the venue silently
+    vanished from the precision map.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+
+    def fake_exchange_info(params=None):
+        return {"assets": [], "rateLimits": [], "symbols": [
+            {"symbol": "BTCUSDT", "pricePrecision": 1, "quantityPrecision": 4,
+             "minOrderSize": 0.0001, "maxOrderSize": 2000, "minLeverage": 1,
+             "maxLeverage": 400, "contractVal": 0.0001, "contractType": "PERPETUAL"},
+            {"symbol": "DOGEUSDT", "pricePrecision": 5, "quantityPrecision": -2,
+             "minOrderSize": 100, "maxOrderSize": 600000000, "minLeverage": 1,
+             "maxLeverage": 200, "contractVal": 100, "contractType": "PERPETUAL"},
+            {"symbol": "1MBABYDOGEUSDT", "pricePrecision": 7, "quantityPrecision": -3,
+             "minOrderSize": 1000, "maxOrderSize": 3000000000, "minLeverage": 1,
+             "maxLeverage": 75, "contractVal": 1000, "contractType": "PERPETUAL"},
+        ]}
+
+    sdk.session_unauth.get_exchange_info = fake_exchange_info
+    p = sdk.get_precision()
+
+    # Nothing may be dropped.
+    assert set(p) == {"BTCUSDT", "DOGEUSDT", "1MBABYDOGEUSDT"}, sorted(p)
+    assert p["BTCUSDT"]["minStepQty"] == 0.0001, p["BTCUSDT"]
+    assert p["DOGEUSDT"]["minStepQty"] == 100, p["DOGEUSDT"]
+    assert p["1MBABYDOGEUSDT"]["minStepQty"] == 1000, p["1MBABYDOGEUSDT"]
+    # Negative precision is preserved, not normalised away.
+    assert p["DOGEUSDT"]["qtyPrecision"] == -2, p["DOGEUSDT"]
+    # exchangeInfo states no notional floor, so mintradeUSDT is 0 and the
+    # base-asset minimum is the field to gate on.
+    assert p["DOGEUSDT"]["mintradeUSDT"] == 0, p["DOGEUSDT"]
+    assert p["DOGEUSDT"]["mintradingQty"] == 100, p["DOGEUSDT"]
+
+    # Single-symbol lookups still work, including separator spellings.
+    assert "DOGEUSDT" in sdk.get_precision("doge-usdt")
+
+
+def test_weex_kline_window_uses_history_klines_and_pages() -> None:
+    """A time window can only be honoured by /market/historyKlines.
+
+    v3's /market/klines accepts no startTime/endTime/cursor at all — the
+    v2 SDK passed ``start``/``end`` there and they were silently ignored, so
+    every windowed read quietly returned recent bars. historyKlines is the
+    only route with a window, and it has three traps:
+
+      - ``startTime`` and ``endTime`` must be sent TOGETHER (-1128), even
+        though the docs mark both optional. A half-specified window has to
+        be completed by the SDK, not shipped.
+      - ``endTime`` must not be in the future (-1142).
+      - ``limit`` maxes at 100 per page, so a wide window needs paging.
+
+    It also answers newest-first, the opposite of the un-windowed route, so
+    the result must come back ascending.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    calls = []
+
+    # No window -> exactly one cheap /market/klines call.
+    def fake_kline(params):
+        calls.append(("klines", dict(params)))
+        return [[1_700_000_000_000, "1", "1", "1", "1", "1", 2, "1", 1, "0", "0"]]
+
+    sdk.session_unauth.get_kline = fake_kline
+    sdk.get_kline_normalize("BTCUSDT", "1m", limit=10)
+    assert [c[0] for c in calls] == ["klines"], calls
+    assert calls[0][1]["limit"] == 10, calls
+
+    # Window -> historyKlines, start and end always sent together.
+    calls.clear()
+
+    def fake_history(params):
+        calls.append(("history", dict(params)))
+        # Answer newest-first, 3 rows per page, and stop after 2 pages.
+        page = [[1_700_000_000_000 + i * 60_000, "1", "1", "1", "1", "1",
+                 0, "1", 1, "0", "0"] for i in range(2, -1, -1)]
+        return page if len(calls) < 2 else page[:1]
+
+    sdk.session_unauth.get_history_klines = fake_history
+    out = sdk.get_kline_normalize("BTCUSDT", "1m",
+                                  start_time=1_699_999_000_000,
+                                  end_time=1_700_000_300_000, limit=100)
+    assert calls and all(c[0] == "history" for c in calls), calls
+    for c in calls:
+        assert "startTime" in c[1] and "endTime" in c[1], c[1]
+    # Ascending, deduped, inside the window.
+    assert out == sorted(out, key=lambda b: b[0]), out
+    assert len({b[0] for b in out}) == len(out), out
+    assert all(1_699_999_000_000 <= b[0] <= 1_700_000_300_000 for b in out), out
+
+    # endTime alone is completed with a startTime rather than shipped half
+    # specified.
+    calls.clear()
+    sdk.get_kline_normalize("BTCUSDT", "5m", end_time=1_700_000_000_000, limit=10)
+    assert calls and "startTime" in calls[0][1] and "endTime" in calls[0][1], calls
+
+    # A future endTime is clamped to now, not rejected.
+    calls.clear()
+    sdk.get_kline_normalize("BTCUSDT", "5m", end_time=4_102_444_800_000, limit=10)
+    assert calls and calls[0][1]["endTime"] < 4_102_444_800_000, calls
+
+
+def test_weex_modify_order_is_cancel_then_replace() -> None:
+    """v3 has no modify route — the v2 ``amend_order`` call is gone.
+
+    There is no PUT /capi/v3/order, so a modification has to be
+    cancel-then-replace. That is a real behavioural change, not a shim: the
+    replacement loses queue priority and gets a new order id.
+
+    The original is read back first so the replacement keeps its side,
+    positionSide and reduceOnly — replacing an order whose direction is
+    unknown would risk flipping the position.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False, "error_waiting": 0})
+    seq = []
+
+    sdk.session_auth.get_order = lambda p: {
+        "orderId": "111", "side": "SELL", "positionSide": "LONG",
+        "reduceOnly": True, "type": "LIMIT", "timeInForce": "GTC",
+        "status": "NEW", "price": "64000"}
+    sdk.session_auth.cancel_order = lambda p: (seq.append(("cancel", dict(p))),
+                                               {"orderId": "111", "success": True})[1]
+
+    def fake_place(params):
+        seq.append(("place", dict(params)))
+        return {"orderId": "222", "success": True}
+
+    sdk.session_auth.place_order = fake_place
+
+    out = sdk.modify_order("BTCUSDT", 64500, 0.002, orderId="111")
+    assert [s[0] for s in seq] == ["cancel", "place"], seq
+    assert seq[1][1]["side"] == "SELL", seq[1][1]
+    assert seq[1][1]["positionSide"] == "LONG", seq[1][1]
+    assert seq[1][1]["reduceOnly"] is True, seq[1][1]
+    assert seq[1][1]["price"] == "64500", seq[1][1]
+    assert sdk._extract_order_id(out) == "222", out
+
+    # An order that is already terminal has nothing live to replace.
+    sdk.session_auth.get_order = lambda p: {
+        "orderId": "111", "side": "SELL", "positionSide": "LONG",
+        "status": "FILLED"}
+    seq.clear()
+    assert sdk.modify_order("BTCUSDT", 64500, 0.002, orderId="111") == sdk.skip_message
+    assert seq == [], seq
+
+    # An unreadable original must not be replaced blind.
+    sdk.session_auth.get_order = lambda p: {"code": -1044, "msg": "Invalid ACCESS_KEY."}
+    assert sdk.modify_order("BTCUSDT", 64500, 0.002, orderId="111") == sdk.skip_message
+
+
+def test_weex_historical_position_falls_back_to_user_trades() -> None:
+    """v3 has no closed-position route; ``/userTrades`` carries realisedPnl.
+
+    v2's ``/capi/v2/account/close_position`` went away with the rest of v2
+    and nothing replaced it. The closest live equivalent is the fills feed,
+    where every row carries ``realizedPnl`` alongside symbol, leg and time.
+    The symbol/start/end/limit filters still have to be forwarded so the
+    method signature stays usable.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    sent = {}
+    sdk.session_auth.get_user_trades = lambda p=None: (
+        sent.update(p or {}), [{"id": 1, "symbol": "BTCUSDT", "realizedPnl": "1.5",
+                                "side": "SELL", "positionSide": "LONG"}])[1]
+    def _gone(p=None):
+        raise AssertionError("v2 /account/close_position route must be gone")
+
+    sdk.session_auth.get_close_pnl = _gone
+
+    out = sdk.get_historical_position("BTCUSDT", limit=50)
+    assert out and out[0]["realizedPnl"] == "1.5", out
+    assert sent["symbol"] == "BTCUSDT", sent
+    assert sent["limit"] == 50, sent
+
+
+def test_weex_position_normalize_maps_v3_fields() -> None:
+    """v3 positions are unsigned with the leg in ``side``.
+
+    Getting this wrong is silent and expensive: with ``side_from_sign`` left
+    on, every position would normalise as a long because the sign of ``size``
+    carries no direction on v3. v3 also has no entry price on the wire —
+    it is ``openValue / size`` — and uses ``updatedTime`` where the default
+    key list looks for ``updateTime``.
+    """
+    from nexrade.sdk.future.weex import WeexFutureSdk
+
+    sdk = WeexFutureSdk({"enable_cache": False})
+    sdk.session_auth.get_all_positions = lambda p=None: [{
+        "id": 1, "asset": "USDT", "symbol": "BTCUSDT", "side": "SHORT",
+        "marginType": "CROSSED", "separatedMode": "COMBINED", "leverage": "100",
+        "size": "0.020000", "openValue": "1801.067", "unrealizePnl": "-85.569",
+        "liquidatePrice": "0", "createdTime": 1764505776347,
+        "updatedTime": 1764588886461}]
+
+    out = sdk.my_position_normalize()
+    assert len(out) == 1, out
+    rec = out[0]
+    assert rec["symbol"] == "BTCUSDT", rec
+    assert rec["side"] == "short", rec          # not "long" from the sign
+    assert rec["positionSide"] == "short", rec
+    assert float(rec["contracts"]) == 0.02, rec
+    assert abs(float(rec["entryPrice"]) - 1801.067 / 0.02) < 1e-6, rec
+    assert rec["marginMode"] == "cross", rec    # "CROSSED" -> cross
+    # The wire key is updatedTime; the unified record's key is timestamp.
+    assert rec["timestamp"] == 1764588886461, rec
 
 
 def test_weex_uses_pyureq_for_authenticated_calls() -> None:
@@ -2582,12 +3178,14 @@ def test_bingx_cancel_side_orders_uses_position_side() -> None:
 
 
 def test_bingx_batch_cancel_and_leverage_params() -> None:
-    """``orderIdList`` / ``ClientOrderIDList``, and leverage is per-leg.
+    """``orderIdList`` / ``clientOrderIdList``, and leverage is per-leg.
 
     The batch-cancel body documents ``orderIdList`` (a list of int64) and
-    ``ClientOrderIDList`` - note the capitalisation. The previous
+    ``clientOrderIdList`` - note the lower-case ``d`` in ``clientOrderId``.
+    The previous ``ClientOrderIDList`` matched nothing BingX sends, so
+    cancelling by client oid was a silent no-op. The older
     ``orderIds``/``clientOrderIds`` comma-strings are not parameters BingX
-    defines.
+    defines at all.
 
     ``POST trade/leverage`` also takes a ``side`` of LONG/SHORT. BingX is
     always two-way, so leverage is per-leg and omitting ``side`` leaves one
@@ -2604,7 +3202,8 @@ def test_bingx_batch_cancel_and_leverage_params() -> None:
     assert 'orderIds' not in sent[-1]
 
     sdk.cancel_orders('BTCUSDT', [], ['abc', 'def'])
-    assert sent[-1]['ClientOrderIDList'] == '["abc","def"]'
+    assert sent[-1]['clientOrderIdList'] == '["abc","def"]'
+    assert 'ClientOrderIDList' not in sent[-1], 'regressed to the wrong spelling'
     assert 'clientOrderIds' not in sent[-1]
 
     # Leverage must be applied to both legs.
@@ -2614,6 +3213,131 @@ def test_bingx_batch_cancel_and_leverage_params() -> None:
     assert [p['side'] for p in lev] == ['LONG', 'SHORT']
     assert all(p['leverage'] == '10' for p in lev)
     assert all(p['symbol'] == 'BTC-USDT' for p in lev)
+
+
+def test_bingx_place_order_param_names() -> None:
+    """``clientOrderId`` (not ``newClientOrderId``) and post-only via timeInForce.
+
+    Two silently-ignored params found in the 2026-10 audit:
+
+    * swap names the client id ``clientOrderId`` (only *spot* uses
+      ``newClientOrderId``), so every generated oid was dropped;
+    * there is no ``postOnly`` parameter - post-only is the **value**
+      ``PostOnly`` of ``timeInForce`` - so ``force='post_only'`` went
+      through as a plain GTC order, taking liquidity it should have avoided.
+    """
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sent = []
+    sdk.session_auth.place_order = lambda p: sent.append(p) or {'code': 0, 'data': {'orderId': 1}}
+
+    sdk.place_order('BTCUSDT', 1, 80000, 'BUY', reduce=False, force='post_only')
+    assert sent[-1]['clientOrderId'], 'client oid must be sent under clientOrderId'
+    assert 'newClientOrderId' not in sent[-1], 'swap does not accept newClientOrderId'
+    assert sent[-1]['timeInForce'] == 'PostOnly'
+    assert 'postOnly' not in sent[-1], 'there is no postOnly param on BingX swap'
+    assert sent[-1]['positionSide'] == 'LONG'
+
+    sdk.place_order('BTCUSDT', 1, 0, 'SELL', reduce=True, force='gtc', orderType='market')
+    assert sent[-1]['timeInForce'] == 'GTC'
+    assert 'price' not in sent[-1], 'MARKET must not carry a price'
+
+
+def test_bingx_get_order_matches_client_oid_case_insensitively() -> None:
+    """BingX "converts this field to lowercase" on store.
+
+    ``place_order`` generates an UPPER-case id (``LIMITBTCUSDT1234``), so an
+    exact match against the stored lower-case id never found the order and
+    ``get_order`` raised "Order not found" for every client-oid lookup.
+    """
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    oid = 'LIMITBTCUSDT1234567890'
+    sdk.session_auth.get_open_orders = lambda p: {
+        'code': 0, 'data': {'orders': [
+            {'symbol': 'BTC-USDT', 'orderId': 99, 'side': 'BUY', 'positionSide': 'LONG',
+             'status': 'PENDING', 'price': '1', 'clientOrderId': oid.lower()}]}}
+    sdk.session_auth.get_history_orders = lambda p: {'code': 0, 'data': {'orders': []}}
+
+    found = sdk.get_order('BTCUSDT', clientOid=oid)
+    assert sdk.is_success(found), found
+    assert found['data']['orderId'] == 99
+
+
+def test_bingx_order_list_unwraps_every_documented_shape() -> None:
+    """``data`` may be a list, or nest under ``orders`` / ``success`` / ``order``."""
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    assert sdk._order_list({'code': 0, 'data': [{'orderId': 1}]}) == [{'orderId': 1}]
+    assert sdk._order_list({'code': 0, 'data': {'orders': [{'orderId': 2}]}}) == [{'orderId': 2}]
+    assert sdk._order_list({'code': 0, 'data': {'success': [{'orderId': 3}]}}) == [{'orderId': 3}]
+    assert sdk._order_list({'code': 0, 'data': {'order': {'orderId': 4}}}) == [{'orderId': 4}]
+    for empty in ({'code': 0, 'data': []}, {'code': 0, 'data': {}}, None, 'x'):
+        assert sdk._order_list(empty) == []
+
+
+def test_bingx_depth_limit_snaps_to_allowed_levels() -> None:
+    """BingX swap depth accepts ONLY {5,10,20,50,100,500,1000}.
+
+    A live sweep of 1..60 plus 100/150/200/300 rejected every other value
+    with ``109400 Invalid parameters, err:limit`` - so the SDK's own default
+    of 150 always failed and returned the error sentinel. (Spot is laxer and
+    takes any integer 1..1000; swap is not.)
+    """
+    from nexrade.sdk.future.bingx import _clamp_depth_level
+
+    assert _clamp_depth_level(5) == 5
+    assert _clamp_depth_level(20) == 20
+    assert _clamp_depth_level(150) == 100      # the SDK default, previously a 109400
+    assert _clamp_depth_level(1) == 5          # floored, not rejected
+    assert _clamp_depth_level(1000) == 1000
+    assert _clamp_depth_level(5000) == 1000
+    assert _clamp_depth_level("bogus") == 20
+
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+    book = sdk.get_orderbook("BTC-USDT")          # default limit=150
+    assert sdk.is_success(book), book
+    assert len(book['data']['bids']) > 0
+
+
+def test_bingx_precision_step_comes_from_size_not_precision() -> None:
+    """``size`` is authoritative for the order-quantity step.
+
+    It is NOT always ``10**-quantityPrecision``: 138 of 1246 live contracts
+    disagree, and DOGE / XRP / ADA ship ``quantityPrecision: 0`` with
+    ``size: 1`` - so deriving the step from the precision reported
+    ``minStepQty: 0`` for 134 contracts, an unplaceable order size.
+    """
+    from nexrade.sdk.future.bingx import BingXFutureSdk
+
+    sdk = BingXFutureSdk({'enable_cache': False, 'is_show_error': False})
+
+    def _contracts(*rows):
+        return {'code': 0, 'data': list(rows)}
+
+    base = {'symbol': 'X-USDT', 'pricePrecision': 1, 'quantityPrecision': 0,
+            'tradeMinUSDT': 2, 'tradeMinQuantity': 1, 'status': 1,
+            'apiStateOpen': 'true', 'apiStateClose': 'true'}
+
+    sdk.get_symbol_details = lambda delay=-1: _contracts(
+        {**base, 'size': '1'},                              # precision 0, real size 1
+        {**base, 'symbol': 'Y-USDT', 'size': '0.001', 'quantityPrecision': 3},
+        {**base, 'symbol': 'Z-USDT', 'status': 25},          # delisted
+        {**base, 'symbol': 'W-USDT', 'apiStateOpen': 'false'},  # API orders off
+    )
+    p = sdk.get_precision()
+    assert p['XUSDT']['minStepQty'] == 1, p['XUSDT']
+    assert p['XUSDT']['sizeMultiplier'] == 1
+    assert p['YUSDT']['minStepQty'] == 0.001
+    assert p['ZUSDT']['allowTradingAPI'] is False        # status != 1
+    assert p['WUSDT']['allowTradingAPI'] is False        # apiStateOpen false
+    assert p['XUSDT']['allowTradingAPI'] is True
+    # allowTradingAPI is present on every entry and is a real bool.
+    assert all(isinstance(v['allowTradingAPI'], bool) for v in p.values())
 
 
 # ── 21. Poloniex futures SDK ────────────────────────────────────────────

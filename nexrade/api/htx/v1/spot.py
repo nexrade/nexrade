@@ -201,6 +201,9 @@ class HTXSpotApi:
         return self.sign_request('GET', '/v1/order/matchresults', params)
 
     # Wallet endpoints
+    def transfer(self, params):
+        return self.sign_request('POST', '/v2/account/transfer', params)
+
     def get_deposit_address(self, params):
         currency = params.pop('currency')
         return self.sign_request('GET', f'/v2/account/deposit/address', {'currency': currency})

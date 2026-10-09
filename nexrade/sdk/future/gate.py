@@ -131,6 +131,9 @@ class GateFutureSdk(Base):
                 return self.error_message
             if "BALANCE_NOT_ENOUGH" in err or "Insufficient" in err or "balance" in err.lower():
                 return self.skip_message
+            if "reduce_exceeded" in err.lower():
+                return self.skip_message
+
             if "INVALID_PARAM_VALUE" in err:
                 return self.skip_message
             if "The minimum is 1 USDT" in err or "minimum" in err.lower():

@@ -333,6 +333,133 @@ class TestSecurityProperties:
             "Different API keys produced colliding cache keys!"
 
 
+class TestCacheBackendResolution:
+    """Every SDK must resolve its backend through ``resolve_cache``.
+
+    Two SDKs resolved it by hand instead::
+
+        self.redis_cache = config.get(
+            'redis_cache', RedisCacheManager.get_instance(self.redis_index))
+
+    which is wrong twice over. ``dict.get`` evaluates its default argument
+    **eagerly**, so ``RedisCacheManager.get_instance`` ran on EVERY
+    construction — including when the caller had supplied a backend
+    explicitly. A caller who deliberately passed their own cache (or
+    ``None``, which means "no cache") still got a Redis connection opened,
+    and still got the "redis package is not installed" failure, because the
+    manager is constructed before ``.get`` ever decides to use it. The second
+    defect is that this pattern never consults ``enable_cache``, so
+    ``enable_cache: False`` was silently ignored.
+    """
+
+    def test_supplied_backend_does_not_construct_the_manager(self, monkeypatch):
+        """An explicit backend must be used verbatim, with no Redis at all."""
+        from nexrade.utils import redis_cache as rc
+
+        def explode(*a, **kw):
+            raise AssertionError("Redis manager built despite an explicit backend")
+
+        monkeypatch.setattr(rc.RedisCacheManager, "get_instance", explode)
+
+        import nexrade.sdk.future.hyperliquid as hl
+        import nexrade.sdk.spot.hotcoin as hc
+
+        class Sentinel:
+            """Stands in for a caller-supplied backend.
+
+            Distinct from NullCache on purpose: the assertion is that the
+            object arrives UNTOUCHED, not merely that caching ended up off.
+            """
+
+            def get_data(self, *a, **kw):
+                return None
+
+            def save_data(self, *a, **kw):
+                return None
+
+        supplied = Sentinel()
+        for sdk_cls in (hc.HotcoinSpotSdk, hl.HyperliquidFutureSdk):
+            sdk = sdk_cls({'redis_cache': supplied, 'is_show_error': False})
+            assert sdk.redis_cache is supplied, sdk_cls.__name__
+
+        # ``None`` explicitly means "no cache" — still no Redis.
+        for sdk_cls in (hc.HotcoinSpotSdk, hl.HyperliquidFutureSdk):
+            sdk = sdk_cls({'redis_cache': None, 'is_show_error': False})
+            assert isinstance(sdk.redis_cache, rc.NullCache), sdk_cls.__name__
+
+    def test_enable_cache_false_gives_null_cache_everywhere(self, monkeypatch):
+        """No SDK may connect to Redis when caching is switched off.
+
+        Driven through the aggregators so the whole registered surface is
+        covered rather than a hand-maintained list that silently rots.
+
+        The baseline pass matters: an aggregator **silently drops** an
+        exchange whose SDK raises during ``__init__`` (it logs "Failed to
+        init" and carries on). So an SDK that wrongly reaches for Redis does
+        not show up as a wrong cache type — it just vanishes from
+        ``list()``, and a sweep that only checked "is every survivor a
+        NullCache?" would pass. Comparing against the baseline set catches
+        that too.
+        """
+        from nexrade.utils import redis_cache as rc
+
+        baseline = {}
+        for factory in (nexrade.Spot, nexrade.Futures):
+            agg = factory({'enable_cache': False, 'is_show_error': False,
+                           'redis_cache': rc.NullCache()})
+            baseline[factory.__name__] = set(agg.list())
+            assert baseline[factory.__name__], \
+                f"{factory.__name__} registered no exchanges"
+
+        def explode(*a, **kw):
+            raise AssertionError("Redis manager built despite enable_cache=False")
+
+        monkeypatch.setattr(rc.RedisCacheManager, "get_instance", explode)
+
+        offenders, dropped = {}, {}
+        for factory in (nexrade.Spot, nexrade.Futures):
+            agg = factory({'enable_cache': False, 'is_show_error': False})
+            loaded = set(agg.list())
+            missing = baseline[factory.__name__] - loaded
+            if missing:
+                dropped[factory.__name__] = sorted(missing)
+            for exchange in loaded:
+                sdk = agg.get(exchange)
+                cache = getattr(sdk, 'redis_cache', None)
+                if not isinstance(cache, rc.NullCache):
+                    offenders[exchange] = type(cache).__name__
+
+        assert not dropped, (
+            "exchanges silently dropped — the aggregator swallows __init__ "
+            f"errors, so this is how a wrong cache lookup shows up: {dropped}")
+        assert not offenders, f"enable_cache=False ignored by: {offenders}"
+
+    def test_redis_index_still_reaches_the_manager(self, monkeypatch):
+        """``redis_index`` must still select the database on the default path."""
+        from nexrade.utils import redis_cache as rc
+
+        seen = []
+
+        class FakeRedisCache:
+            def __init__(self, db):
+                self.db = db
+
+        def fake_get_instance(db=0, **kw):
+            seen.append(db)
+            return FakeRedisCache(db)
+
+        monkeypatch.setattr(rc.RedisCacheManager, "get_instance", fake_get_instance)
+
+        import nexrade.sdk.future.hyperliquid as hl
+        import nexrade.sdk.spot.hotcoin as hc
+
+        for sdk_cls in (hc.HotcoinSpotSdk, hl.HyperliquidFutureSdk):
+            sdk = sdk_cls({'redis_index': 3, 'is_show_error': False})
+            assert sdk.redis_cache.db == 3, sdk_cls.__name__
+
+        assert seen and set(seen) == {3}, seen
+
+
 if __name__ == '__main__':
     # Run tests with verbose output
     pytest.main([__file__, '-v', '--tb=short'])

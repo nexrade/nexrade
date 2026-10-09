@@ -157,8 +157,14 @@ class BingXFutureApi:
         return self.sign_request("GET", "/openApi/swap/v2/trade/openOrders", params)
 
     def get_history_orders(self, params):
-        """Order history (filled / cancelled). params: symbol, limit, startTime, endTime."""
-        return self.sign_request("GET", "/openApi/swap/v2/trade/historyOrders", params)
+        """Order history (filled / cancelled). params: symbol, limit, startTime, endTime.
+
+        The route is ``trade/allOrders``, not ``trade/historyOrders`` — the
+        latter answers ``100400 "this api is not exist"`` on the live gateway
+        (spot v1 has a ``historyOrders``; swap v2 does not). ``limit`` is
+        required here, and the payload nests as ``data.orders``.
+        """
+        return self.sign_request("GET", "/openApi/swap/v2/trade/allOrders", params)
 
     def set_leverage(self, params):
         """Set leverage. params: symbol, side (LONG/SHORT), leverage.

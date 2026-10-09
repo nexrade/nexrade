@@ -109,39 +109,75 @@ class HTXFutureApi:
     def get_funding_rate(self, params):
         return self.public_request('GET', '/linear-swap-api/v1/swap_funding_rate', params)
 
-    # ── Trading (cross margin) ────────────────────────────────────────────
+    def get_batch_funding_rate(self, params=None):
+        """Funding rate for EVERY linear-swap contract in one call.
+
+        Verified live: 378 rows under ``{"status":"ok","data":[...],"ts":...}``,
+        same field names as the per-contract ``swap_funding_rate`` (including
+        the always-null ``next_funding_time``). Prefer this over looping
+        ``get_funding_rate`` once per symbol.
+        """
+        return self.public_request('GET', '/linear-swap-api/v1/swap_batch_funding_rate', params)
+
+    # ── Trading (V5) ──────────────────────────────────────────────────────
+    # HTX retired the v1/v3 linear-swap trading surface for live accounts
+    # (err_code 6023 "upgrade to the V5 interface") and replaced it with the
+    # /v5/... platform documented as "U本位联合保证金". Same host
+    # (api.hbdm.com), same request signing; every route below was confirmed
+    # live — an unsigned call answers code 401 (route exists, auth rejected)
+    # where a bogus path answers 404. Public market data did NOT move (all
+    # /linear-swap-api/v1 and /linear-swap-ex/market routes still answer
+    # status:ok), so only the trading/account half lives here.
 
     def place_order(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_order', params)
+        return self.sign_request('POST', '/v5/trade/order', params)
 
     def cancel_order(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_cancel', params)
+        """Cancel ONE order. V5 takes a single order_id, not a list — see
+        ``cancel_batch_orders`` for the array form."""
+        return self.sign_request('POST', '/v5/trade/cancel_order', params)
 
-    def cancel_all_orders(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_cancelall', params)
+    def cancel_batch_orders(self, params):
+        """Cancel up to 10 orders. ``order_id``/``client_order_id`` are JSON
+        ARRAYS here (the v1 single route accepted a comma-joined string)."""
+        return self.sign_request('POST', '/v5/trade/cancel_batch_orders', params)
 
-    def get_open_orders(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_openorders', params)
+    def cancel_all_orders(self, params=None):
+        params = params or {}
+        return self.sign_request('POST', '/v5/trade/cancel_all_orders', params)
+
+    def get_open_orders(self, params=None):
+        params = params or {}
+        return self.sign_request('GET', '/v5/trade/order/opens', params)
 
     def get_order_detail(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_order_info', params)
+        return self.sign_request('GET', '/v5/trade/order', params)
 
-    def get_order_history(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_hisorders', params)
+    def get_order_history(self, params=None):
+        params = params or {}
+        return self.sign_request('GET', '/v5/trade/order/history', params)
 
     # ── Position / Account ────────────────────────────────────────────────
 
     def get_positions(self, params=None):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_position_info', params)
+        params = params or {}
+        return self.sign_request('GET', '/v5/trade/position/opens', params)
 
     def set_leverage(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_switch_lever_rate', params)
+        return self.sign_request('POST', '/v5/position/lever', params)
+
+    def get_position_mode(self, params=None):
+        params = params or {}
+        return self.sign_request('GET', '/v5/position/mode', params)
 
     def get_account_info(self, params=None):
-        return self.sign_request('POST', '/linear-swap-api/v1/swap_cross_account_info', params)
+        params = params or {}
+        return self.sign_request('GET', '/v5/account/balance', params)
 
-    def get_financial_record(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v3/swap_financial_record', params)
+    def get_financial_record(self, params=None):
+        params = params or {}
+        return self.sign_request('GET', '/v5/account/bills', params)
 
-    def get_close_pnl(self, params):
-        return self.sign_request('POST', '/linear-swap-api/v3/swap_cross_position_history', params)
+    def get_close_pnl(self, params=None):
+        params = params or {}
+        return self.sign_request('GET', '/v5/account/bills', params)

@@ -96,54 +96,78 @@ flowchart TD
 
 ## Supported exchanges
 
-Capability matrix for built-in exchange SDKs (not including data providers).
+Every SDK in this table is registered and reachable from its aggregator
+(`Spot(exchanges=[...])` / `Futures(exchanges=[...])`). 35 spot + 32 futures
+venues, plus 5 data providers and 1 coin-margined delivery venue.
 
 **Status legend**
 
 - ![Done](https://img.shields.io/badge/status-Done-brightgreen) = Full support
   (public + authenticated verified)
-- ![Public Only](https://img.shields.io/badge/status-Public%20Only-yellow) =
-  Implemented but auth not verified (regional restrictions may apply)
 - ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) =
-  In Progress
+  In Progress — full method surface ships and public reads work; authenticated
+  paths are not live-verified (often the venue publishes no test credentials)
 - ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) = Planned
 - ![Maintenance](https://img.shields.io/badge/status-Maintenance-orange) =
   Maintenance
 - ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) =
-  Unsupported
+  Unsupported — no SDK at this layer
+
+### CEX — centralized exchanges
 
 | Exchange   | Spot SDK | Futures SDK | Delivery SDK |
 |------------|----------|-------------|--------------|
-| Binance    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
+| Binance    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
 | Bybit      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
 | Mexc       | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Gate       | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) |
 | KuCoin     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
-| OKX        | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
+| OKX        | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
 | Bitget     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Coinex     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| HTX        | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Kraken     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Bitmart    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| BingX      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Bitrue     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Poloniex   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Coinbase   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| HTX        | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Kraken     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| BingX      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Poloniex   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Coinex     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Cryptocom  | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| WhiteBit   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Ascendex   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Phemex     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Bithumb    | ![Public Only](https://img.shields.io/badge/status-Public%20Only-yellow) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Upbit      | ![Public Only](https://img.shields.io/badge/status-Public%20Only-yellow) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Backpack   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Bitfinex   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Bitmart    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Bitrue     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| WhiteBit   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | XT         | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Hyperliquid | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Aster      | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| GRVT       | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Weex        | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
+| Bitunix    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Toobit     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Hotcoin    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Blofin     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| OrangeX    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| CoinW      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Weex       | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
+| Coinbase   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Bitfinex   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| LBank      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Pionex     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Probit     | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Backpack   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Ascendex   | ![Maintenance](https://img.shields.io/badge/status-Maintenance-orange) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Bithumb    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Upbit      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 
-> **Spot SDK** — Done = full verified support. Public Only = implemented but auth not verified (often regional KYC, e.g. Bithumb). See [docs/spot.md](docs/spot.md).
+### DEX — decentralized / on-chain perps
+
+Non-custodial venues: you hold the wallet and sign orders yourself (EIP-712,
+EIP-712 + L2 contract signatures, or Starknet SNIP-12 settlement signing).
+
+| Exchange   | Spot SDK | Futures SDK | Delivery SDK |
+|------------|----------|-------------|--------------|
+| Aster      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Aden       | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| GateDEX Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Hyperliquid | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| GRVT       | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| ApeX Omni  | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Extended   | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+
+> **Spot SDK** — Done = full verified support. See [docs/spot.md](docs/spot.md).
 >
 > **Futures SDK** — see [docs/future.md](docs/future.md) for the per-method surface and verified exchanges.
 >
@@ -244,4 +268,4 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, 
 
 MIT — see [LICENSE](LICENSE) for the full text.
 
-Copyright © 2024–2026 vuongphu
+Copyright © 2024–2026 nexrade

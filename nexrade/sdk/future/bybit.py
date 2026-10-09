@@ -448,7 +448,7 @@ class BybitFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'category': 'linear'}
+            params = {'category': 'linear', 'limit':1000}
             response = self.session_unauth.get_instruments_info(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "", response, 9999)

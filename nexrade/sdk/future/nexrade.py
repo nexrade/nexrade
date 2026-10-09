@@ -44,6 +44,7 @@ _REGISTRY = {
     'orangex':   ('nexrade.sdk.future.orangex',   'OrangexFutureSdk'),
     'blofin':  ('nexrade.sdk.future.blofin',  'BlofinFutureSdk'),
     'coinw':   ('nexrade.sdk.future.coinw',   'CoinwFutureSdk'),
+    'extended': ('nexrade.sdk.future.extended', 'ExtendedFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs
@@ -52,8 +53,12 @@ _MIXED_ONLY = {'exchanges', 'account_map', 'env_data'}
 # Extra fields to pull from the env account dict per exchange.
 # Standard fields (api_key, secret, passphrase) are always extracted automatically.
 _ACCOUNT_FIELD_MAP: Dict[str, Dict[str, str]] = {
-    # Add per-exchange extras here if needed, e.g.:
-    # 'someexchange': {'account_group': 'GROUP'},
+    # Extended settles on Starknet: the "secret" is a Stark PRIVATE key (the
+    # SDK maps API_SECRET -> secret), and these two extras come off the same
+    # API management page. Without all three, order methods skip instead of
+    # raising; reads still work with just API_KEY.
+    'extended': {'stark_public_key': 'STARK_PUBLIC_KEY',
+                 'vault_id': 'VAULT_ID'},
 }
 
 

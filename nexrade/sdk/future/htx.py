@@ -49,6 +49,30 @@ _ORDER_FILLED = 6
 # _default_handle_error maps to skip_message and exits the loop anyway.
 _ORDER_TERMINAL = {5, 6, 7, 8}
 
+# V5 reports order state as a STRING on every order route
+# (`state`: new | partially_filled | filled | partially_canceled | canceled)
+# where v1 sent a numeric `status`. The whole order-loop layer above is built
+# on those numbers, so V5 states are translated back into them here rather
+# than re-deriving every caller. `new` keeps the v1 code 1 (live/ambiguous —
+# see the note above) and `canceled` keeps 7; `partially_canceled` keeps 5,
+# so a close that partly filled and was then pulled is still `_ORDER_DEAD`
+# and still gets re-placed.
+_V5_STATE_TO_CODE = {
+    'new': 1,
+    'partially_filled': 4,
+    'filled': 6,
+    'partially_canceled': 5,
+    'canceled': 7,
+}
+
+# Numeric venue codes that make a place_order PERMANENTLY un-fillable as
+# submitted, so `_default_handle_error` answers skip_message instead of the
+# retry sentinel (a retry loop would otherwise spin on the same params):
+#   1066 field cannot be empty | 1067 field is invalid  (malformed order)
+#   6015 joint-margin opening not allowed | 6016 ... closing not allowed
+#   14610 long position cap exceeded | 14620 short position cap exceeded
+_ORDER_FATAL_CODES = {1066, 1067, 6015, 6016, 14610, 14620}
+
 
 class HTXFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -91,7 +115,11 @@ class HTXFutureSdk(Base):
         self.qtyPrecisions = {}
         self.session_unauth = HTXFutureApi("", "", "", self.timeout, scraping=self.scraping,
             testnet=self.testnet)
-        self.session_auth = HTXFutureApi(self.api_key, self.secret, "", self.timeout, proxies=self.proxies, testnet=self.testnet)
+        # scraping= on the auth client too: the configured transport carries the
+        # session's proxies/User-Agent, and omitting it silently pinned every
+        # signed call to raw `requests`.
+        self.session_auth = HTXFutureApi(self.api_key, self.secret, "", self.timeout,
+            proxies=self.proxies, scraping=self.scraping, testnet=self.testnet)
         if self.create_symbol_details:
             self.load_symbols()
         self.is_hedge_mode = config.get('is_hedge_mode', False)
@@ -110,6 +138,12 @@ class HTXFutureSdk(Base):
         if json.get('status') == 'ok':
             return True
         if json.get('code') == 200:
+            cancel_reason = ''
+            
+            if isinstance(json, dict):
+                cancel_reason = json.get('cancel_reason', '')
+                if cancel_reason == 'Order cancelation due to reduce only':
+                    return False
             return True
         return False
 
@@ -119,6 +153,32 @@ class HTXFutureSdk(Base):
         else:
             print(f"{message}")
 
+    @staticmethod
+    def _error_code(error):
+        """The numeric venue code inside an HTX error, or None.
+
+        v1 answers ``{'status':'error','err_code':N}`` and v5 answers
+        ``{'code':N}``. Branching on the envelope's own key matters: a
+        substring test against ``str(error)`` also matches echoed params and
+        millisecond timestamps, so an unrelated 1067 or 6023 anywhere in the
+        payload would be read as the error. The payload itself is unwrapped
+        from the Exception first — every public method raises
+        ``Exception(response)`` and hands THAT to log_error.
+        """
+        if isinstance(error, BaseException):
+            error = error.args[0] if error.args else None
+        if not isinstance(error, dict):
+            return None
+        for key in ('err_code', 'code'):
+            value = error.get(key)
+            if isinstance(value, bool) or value is None:
+                continue
+            if isinstance(value, (int, float)):
+                return int(value)
+            if isinstance(value, str) and value.strip().lstrip('-').isdigit():
+                return int(value.strip())
+        return None
+
     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
         if self.is_show_error:
             mess = f"*ERROR* {func} | {error}"
@@ -127,6 +187,7 @@ class HTXFutureSdk(Base):
             if params:
                 mess += f" | params={params}"
             self.log(mess)
+        code = self._error_code(error)
         if func == 'get_price':
             return 0
         elif func == 'get_bid_ask':
@@ -145,10 +206,25 @@ class HTXFutureSdk(Base):
                 return self.skip_message
             if 'minimum order' in err:
                 return self.skip_message
+            if 'not exist' in err:
+                return self.skip_message
+            if 'order cancelation due to reduce only' in err:
+                return self.skip_message
+            if code in _ORDER_FATAL_CODES:
+                return self.skip_message
         elif func in ('cancel_order', 'cancel_orders'):
             err = str(error).lower()
             if 'not found' in err or 'order does not exist' in err:
                 return self.skip_message
+        # err_code 6023 ("The current API version has expired. Please upgrade
+        # to the V5 interface") is what HTX answers for a RETIRED v1/v3
+        # trading route. The trading surface now runs on /v5/... (see
+        # nexrade/api/htx/v1/future.py), so this only reappears if a route is
+        # retired out from under us again — and it is PERMANENT, so the retry
+        # sleep below would never help; it just stalls the caller once per
+        # symbol.
+        if code == 6023 or 'api version has expired' in str(error).lower():
+            return self.skip_message
         if not self.debug:
             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
         return self.error_message
@@ -185,7 +261,15 @@ class HTXFutureSdk(Base):
             out = []
             for r in records:
                 try:
-                    # HTX: size is unsigned; side is explicit direction buy/sell.
+                    # HTX V5: size is unsigned; side is explicit direction
+                    # buy/sell. `position_side` is the hedge leg and stays
+                    # 'both' in one-way mode, so `direction` remains the only
+                    # side signal — but it is NOT the hedge leg, and reading it
+                    # into positionSide (the shared default fold, which lists
+                    # `direction` as a candidate) mislabels every one-way row.
+                    # Note the position table dropped v1's position_value and
+                    # calls the open average open_avg_price instead; entry_keys
+                    # already covers both spellings.
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('contract_code',),
@@ -199,7 +283,9 @@ class HTXFutureSdk(Base):
                         pnl_keys=('profit_unreal',),
                         notional_keys=('position_value', 'value', 'notional'),
                         margin_mode_keys=('margin_mode', 'margin_type'),
-                        ts_keys=('updated_at', 'update_time'),
+                        position_side_keys=('position_side', 'positionSide',
+                                            'posSide'),
+                        ts_keys=('updated_time', 'update_time', 'updated_at'),
                     )
                     if rec:
                         out.append(rec)
@@ -271,14 +357,72 @@ class HTXFutureSdk(Base):
             raw = self.get_funding_rate(symbol)
             if not self.is_success(raw):
                 return self.error_message
-            data = raw.get('data', {})
+            # HTX sends these as present-but-null on contracts that have no
+            # funding scheduled yet (estimated_rate / next_funding_time both
+            # arrive as None), and `data` itself can be null. `or 0` / `or {}`
+            # rather than a .get default — the default only fires on a MISSING
+            # key, so int(None)/float(None) raised TypeError and a null `data`
+            # raised AttributeError, turning the whole lookup into a sentinel.
+            data = raw.get('data') or {}
             return {
-                'funding_rate': float(data.get('funding_rate', 0)),
-                'next_funding_time': int(data.get('next_funding_time', 0)),
+                'funding_rate': float(data.get('funding_rate') or 0),
+                'next_funding_time': int(data.get('next_funding_time') or 0),
                 'mark_price': 0.0,
             }
         except Exception as e:
             return self.log_error(e)
+
+    def get_funding_rates(self):
+        """Funding rate for EVERY contract in one call, keyed by unified symbol.
+
+        ``{"BTCUSDT": {"funding_rate": -0.0000694, "next_funding_time": 0,
+        "mark_price": 0.0}, ...}`` — ``{}`` on failure.
+
+        Use this instead of looping :meth:`get_funding_rate_normalize`: the
+        batch route returns all ~378 contracts under one ``data`` array, so a
+        ten-symbol sweep costs one request rather than ten.
+
+        The public TICKER feed cannot serve as a substitute — it publishes no
+        funding field at all. Live-verified against
+        ``/linear-swap-ex/market/detail/batch_merged``: all 390 rows carry
+        ``funding_rate: null`` and the key is absent from the payload, so
+        scraping it yields nothing and forces a per-symbol fallback.
+
+        Deliberately UNCACHED, and unlike every other read on this SDK it
+        takes no ``delay``: funding rates are re-based on a venue schedule
+        and stale ones are worse than a fresh request, the payload is public
+        and identical for every account (a ``_user_key``-scoped entry would
+        shard one shared map per user), and the whole-universe map is one
+        request already — caching it bought little and cost a stale-rate
+        failure mode. Callers wanting to throttle should throttle the loop.
+        """
+        try:
+            response = self.session_unauth.get_batch_funding_rate(None)
+            if not self.is_success(response):
+                raise Exception(response)
+            records = self.unwrap_tickers_response(
+                response, candidate_paths=[('data',), ('ticks',), ('result',)])
+            out = {}
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                contract = r.get('contract_code') or ''
+                if not contract:
+                    continue
+                # Same present-but-null hazard as get_funding_rate_normalize:
+                # next_funding_time is null on EVERY live contract here.
+                out[self.clean_symbol(contract)] = {
+                    'funding_rate': float(r.get('funding_rate') or 0),
+                    'next_funding_time': int(r.get('next_funding_time') or 0),
+                    'mark_price': 0.0,
+                }
+            return out
+        except Exception as e:
+            # log_error returns the error_message SENTINEL (a truthy dict), so
+            # `log_error(e) or {}` would hand back {'msg': 'failed'} — callers
+            # iterating this would pick up a bogus 'msg' symbol. Return {}.
+            self.log_error(e)
+            return {}
 
     def get_market_trades(self, symbol, limit=100, delay=-1):
         if delay > 0:
@@ -336,9 +480,9 @@ class HTXFutureSdk(Base):
                         is_buyer_maker = (direction.lower() == 'sell')
 
                     normalized.append({
-                        'price': float(trade.get('price', 0)),
-                        'quantity': float(trade.get('amount', trade.get('qty', 0))),
-                        'timestamp': int(trade.get('ts', 0)),
+                        'price': float(trade.get('price') or 0),
+                        'quantity': float(trade.get('amount') or trade.get('qty') or 0),
+                        'timestamp': int(trade.get('ts') or 0),
                         'is_buyer_maker': is_buyer_maker if is_buyer_maker is not None else False
                     })
                 except (KeyError, ValueError, TypeError):
@@ -414,34 +558,56 @@ class HTXFutureSdk(Base):
         try:
             hedged = self.is_hedge_mode if is_hedge is None else is_hedge
             re_symbol = self.reformat_symbol(symbol)
-            order_price_type = 'post_only' if force == 'post_only' else 'limit'
-            if orderType == 'market':
-                order_price_type = 'optimal_5'
-            elif force == 'gtc':
-                order_price_type = 'limit'
             if clientOid is None:
                 prefix = 'MARKET' if orderType == 'market' else 'LIMIT'
                 clientOid = prefix + re.sub(r'[^0-9a-zA-Z_-]', '', symbol) + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
             client_order_id = int(re.sub(r'\D', '', clientOid)[-15:] or common.random_digits(10))
+            # V5 types `volume` as a STRING holding a whole contract count:
+            # json.dumps of a float emits `9.0`, which the venue rejects with
+            # err_code 1067 "The volume field is invalid" — even for a whole
+            # 9. It also contradicted get_precision's own qtyPrecision: 0
+            # ("HTX rejects a fractional volume"). Truncate rather than round:
+            # a fraction is not representable here, and rounding down never
+            # exceeds what the caller asked for on an open.
             params = {
                 'contract_code': re_symbol,
-                'volume': float(size),
-                'direction': side.lower(),
-                'order_price_type': order_price_type,
-                'client_order_id': client_order_id,
+                'volume': str(int(float(size))),
+                'side': side.lower(),
+                'margin_mode': marginMode,
+                'client_order_id': str(client_order_id),
             }
-            if orderType != 'market':
-                params['price'] = float(price)
-            if hedged:
-                # HTX docs: offset is required in hedge mode (open/close);
-                # reduce_only is invalid there.
-                params['offset'] = 'close' if reduce else 'open'
+            # V5 folded v1's order_price_type into a single `type` enum, and
+            # post-only is its own value rather than a modifier on limit.
+            # Market orders take a `price_match` depth instead of a price.
+            if orderType == 'market':
+                params['type'] = 'market'
+                params['price_match'] = 'optimal_5'
+            elif force == 'post_only':
+                params['type'] = 'post_only'
+                params['price'] = str(price)
             else:
-                # HTX docs: in one-way mode offset must be 'both' if filled;
-                # reduce_only carries the close intent instead.
-                params['offset'] = 'both'
-                if reduce:
-                    params['reduce_only'] = 1
+                params['type'] = 'limit'
+                params['price'] = str(price)
+                if force == 'ioc':
+                    params['time_in_force'] = 'ioc'
+                elif force == 'fok':
+                    params['time_in_force'] = 'fok'
+            if hedged:
+                # V5's position_side names the POSITION, not the order side: a
+                # sell that closes a long carries position_side 'long'. HTX's
+                # own /v5/trade/order sample is a `buy` with position_side
+                # 'short' — a buy that closes a short. Deriving it from `side`
+                # alone (the previous code) submits every close as an OPEN on
+                # the opposite leg. Truth table, reduce=T means closing:
+                #   buy+open->long  buy+close->short
+                #   sell+open->short  sell+close->long
+                params['position_side'] = 'long' if (side.lower() == 'buy') != bool(reduce) else 'short'
+            else:
+                # One-way mode: 'both' is the documented placeholder and
+                # reduce_only is what distinguishes an open from a close.
+                params['position_side'] = 'both'
+            if reduce:
+                params['reduce_only'] = 1
             response = self.session_auth.place_order(params)
             if self.is_success(response):
                 return response
@@ -478,7 +644,7 @@ class HTXFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {}
+            params = {'limit': 100}
             if symbol:
                 params['contract_code'] = self.reformat_symbol(symbol)
             response = self.session_auth.get_open_orders(params)
@@ -492,14 +658,29 @@ class HTXFutureSdk(Base):
     def cancel_order(self, symbol, orderId=None, clientOid=None):
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'contract_code': re_symbol}
-            if orderId:
-                params['order_id'] = ','.join(str(x) for x in orderId) if isinstance(orderId, (list, tuple)) else str(orderId)
-            elif clientOid:
-                params['client_order_id'] = ','.join(str(x) for x in clientOid) if isinstance(clientOid, (list, tuple)) else str(clientOid)
-            else:
+            ids = orderId if isinstance(orderId, (list, tuple)) else ([orderId] if orderId else None)
+            clients = clientOid if isinstance(clientOid, (list, tuple)) else ([clientOid] if clientOid else None)
+            if not ids and not clients:
                 raise Exception("Null Id and Oid")
-            response = self.session_auth.cancel_order(params)
+            if len(ids or clients) > 1:
+                # V5's cancel_order takes ONE id; the comma-joined list v1
+                # accepted is the batch route, which wants a JSON ARRAY. The
+                # SDK's own cancel_side_orders hands over 10 at a time, so
+                # without this split every cancel after the first is silently
+                # dropped on the floor.
+                params = {'contract_code': re_symbol}
+                if ids:
+                    params['order_id'] = [str(x) for x in ids]
+                else:
+                    params['client_order_id'] = [str(x) for x in clients]
+                response = self.session_auth.cancel_batch_orders(params)
+            else:
+                params = {'contract_code': re_symbol}
+                if ids:
+                    params['order_id'] = str(ids[0])
+                else:
+                    params['client_order_id'] = str(clients[0])
+                response = self.session_auth.cancel_order(params)
             if self.is_success(response):
                 return response
             raise Exception(response)
@@ -517,25 +698,63 @@ class HTXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def cancel_all_orders(self):
+    def cancel_all_orders(self, symbol=None):
         try:
             params = {}
+            if symbol:
+                params['contract_code'] = self.reformat_symbol(symbol)
             response = self.session_auth.cancel_all_orders(params)
             if self.is_success(response):
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
-    def set_leverage(self, symbol, leverage):
+    def set_leverage(self, symbol, leverage, marginMode='cross', position_side='both'):
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'contract_code': re_symbol, 'lever_rate': int(leverage)}
+            params = {
+                'contract_code': re_symbol,
+                'lever_rate': str(int(leverage)),
+                'margin_mode': marginMode,
+            }
+            # V5 only REQUIRES position_side for an isolated position in
+            # dual-side mode. In cross margin long and short always share one
+            # leverage and the field must not be sent; in isolated one-way it
+            # is "not required" either way, so the caller's value is forwarded
+            # only when the mode actually has two sides to distinguish.
+            if marginMode == 'isolated':
+                params['position_side'] = position_side
             response = self.session_auth.set_leverage(params)
             if self.is_success(response):
                 return response
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
+
+    def get_position_mode(self):
+        """``'single_side'`` (one-way) or ``'dual_side'`` (hedge), or ''.
+
+        V5 /v5/position/mode. v1 served the same query from
+        ``swap_cross_position_side``, which this SDK never wrapped — so
+        ``is_hedge_mode`` could only ever be a config guess, and a wrong guess
+        silently submits opens where closes were meant. Worth one call at
+        startup now that the venue has an endpoint for it.
+        """
+        try:
+            response = self.session_auth.get_position_mode({})
+            if self.is_success(response):
+                data = response.get('data') or {}
+                if isinstance(data, dict):
+                    return str(data.get('position_mode') or '')
+            raise Exception(response)
+        except Exception as e:
+            # log_error returns the error_message SENTINEL (a truthy dict),
+            # which a caller comparing against 'dual_side' would treat as an
+            # unknown mode anyway — but returning it would leak a dict into a
+            # str-typed API. Return the documented empty value instead.
+            self.log_error(e)
+            return ''
 
     def get_symbol_details(self, delay=-1):
         if delay > 0:
@@ -640,11 +859,15 @@ class HTXFutureSdk(Base):
             candles = response.get('data', [])
             normalized = []
             for c in candles:
-                ts = int(c.get('id', 0))
+                # `or 0`: HTX nulls individual candle fields on contracts with
+                # thin history, and one null used to abort the WHOLE fetch
+                # (no per-row guard here) — silently costing the caller every
+                # bar on the symbol, not just the bad one.
+                ts = int(c.get('id') or 0)
                 if ts < 10**12:
                     ts *= 1000
-                close = float(c.get('close', 0))
-                base_vol = float(c.get('amount', 0))
+                close = float(c.get('close') or 0)
+                base_vol = float(c.get('amount') or 0)
                 # HTX linear-swap: amount = base currency, trade_turnover =
                 # quote volume. 'vol' is contracts — it used to land in the
                 # quoteVolume slot, corrupting it.
@@ -652,13 +875,13 @@ class HTXFutureSdk(Base):
                 quote_vol = float(quote_vol) if quote_vol is not None else base_vol * close
                 normalized.append([
                     ts,
-                    float(c.get('open', 0)),
-                    float(c.get('high', 0)),
-                    float(c.get('low', 0)),
+                    float(c.get('open') or 0),
+                    float(c.get('high') or 0),
+                    float(c.get('low') or 0),
                     close,
                     base_vol,
                     quote_vol,
-                    int(c.get('count', 0)),
+                    int(c.get('count') or 0),
                 ])
             return sorted(normalized, key=lambda x: x[0])
         except Exception as e:
@@ -706,8 +929,11 @@ class HTXFutureSdk(Base):
             return 0.0
 
         def _process_symbol_info(info, contract_code):
-            price_tick = float(info.get('price_tick', 0))
-            contract_size = float(info.get('contract_size', 0))
+            # `or 0` — HTX nulls price_tick/contract_size on some rows, and the
+            # per-row guard below would drop the contract entirely instead of
+            # listing it unpriced.
+            price_tick = float(info.get('price_tick') or 0)
+            contract_size = float(info.get('contract_size') or 0)
             # HTX's real floor is ONE CONTRACT (swap_contract_info carries no
             # min-order field), so the minimum order is contract_size in base
             # units and that many coins in the quote coin. The old flat 5.0
@@ -798,11 +1024,16 @@ class HTXFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'margin_account': 'USDT'}
-            response = self.session_auth.get_account_info(params)
+            # V5 /v5/account/balance takes NO parameters. The v1
+            # swap_cross_account_info needed margin_account='USDT' to pick a
+            # row out of a per-currency list; V5 replaced that with ONE object
+            # carrying `equity` / `available_margin` plus a `details` array
+            # with an entry per currency, so the selector no longer exists.
+            response = self.session_auth.get_account_info({})
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.WALLET, self._cache_key(),self._user_key(''), response, 9999)
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
@@ -826,6 +1057,31 @@ class HTXFutureSdk(Base):
                 break
             sleep(1)
 
+    @staticmethod
+    def _is_reduce_order(order):
+        """True when an open-order row is the closing side.
+
+        V5 dropped v1's ``offset`` and flags a reduce with ``reduce_only``,
+        which arrives as a real bool, a 0/1, or an empty string depending on
+        how the field mix was filled — so it is parsed rather than coerced
+        (``bool('false')`` is True, which would flip every branch).
+        """
+        if not isinstance(order, dict):
+            return False
+        raw = order.get('reduce_only')
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return raw != 0
+        if isinstance(raw, str):
+            text = raw.strip().lower()
+            if text in ('1', 'true', 'yes'):
+                return True
+            if text != '':
+                return False
+        # Nothing usable in reduce_only — fall back to v1's hedge marker.
+        return str(order.get('offset') or '').lower() == 'close'
+
     def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
         skipNewOrder = False
         if all_order == {}:
@@ -842,12 +1098,13 @@ class HTXFutureSdk(Base):
             for single_order in order_list:
                 if single_order.get('contract_code') != re_symbol:
                     continue
-                order_side = single_order.get('direction', '').upper()
-                order_offset = single_order.get('offset', '')
-                # Hedge mode marks a close with offset=='close'; one-way mode
-                # uses offset=='both' + reduce_only=1. Honour both so reduce
-                # orders are detected regardless of position mode.
-                order_reduce = (order_offset == 'close') or bool(single_order.get('reduce_only', 0))
+                # V5 open orders carry `side`; v1 used `direction`. Reading
+                # the missing key made every row compare against '' and the
+                # whole cancel loop match nothing, so resting orders on this
+                # symbol were never pulled.
+                order_side = str(
+                    single_order.get('side') or single_order.get('direction') or '').upper()
+                order_reduce = self._is_reduce_order(single_order)
                 if order_side != side.upper():
                     continue
                 if order_reduce != reduce:
@@ -856,7 +1113,8 @@ class HTXFutureSdk(Base):
                     continue
                 orders_id.append(single_order['order_id'])
         if orders_id:
-            # HTX swap_cross_cancel accepts up to 10 comma-separated order_ids per call.
+            # V5 batch cancel takes up to 10 ids per call; cancel_order splits
+            # a longer list for us.
             for i in range(0, len(orders_id), 10):
                 self.cancel_order(symbol, orders_id[i:i + 10])
             sleep(1)
@@ -881,12 +1139,34 @@ class HTXFutureSdk(Base):
             return data.get('order_id') or data.get('order_id_str')
         return None
 
+    @staticmethod
+    def _order_state_code(order):
+        """Numeric order-state code from either envelope, or None.
+
+        V5 sends `state` as a string and drops `status` entirely, so reading
+        the old key alone returned None for every live order. None makes the
+        loops treat the order as neither filled nor dead: open_position_limit
+        would break out on its first poll, and open_position_fill would fall
+        into its modify branch and cancel/re-create forever. Anything the map
+        does not know also lands on None deliberately — guessing a terminal
+        state could strand a resting order, while `filled` could strand an
+        open position.
+        """
+        if not isinstance(order, dict):
+            return None
+        state = order.get('state')
+        if isinstance(state, str) and state:
+            return _V5_STATE_TO_CODE.get(state.strip().lower())
+        status = order.get('status')
+        return status if isinstance(status, int) and not isinstance(status, bool) else None
+
     def _extract_order_status(self, order_detail):
         data = order_detail.get('data') if isinstance(order_detail, dict) else None
         if isinstance(data, list) and data:
-            return data[0].get('status'), data[0].get('price')
+            return self._order_state_code(data[0]), data[0].get('price')
+        # V5 /v5/trade/order returns ONE object, not v1's single-element list.
         if isinstance(data, dict):
-            return data.get('status'), data.get('price')
+            return self._order_state_code(data), data.get('price')
         return None, None
 
     def open_position_limit(self, symbol, qty, price_precision, price, is_long):
@@ -922,7 +1202,9 @@ class HTXFutureSdk(Base):
                 break
             sleep(1)
             order_id = self._extract_order_id(placeOrder)
+            print (placeOrder)
             orderStatus = self.get_order(symbol, order_id)
+            print (orderStatus)
             if self.is_success(orderStatus):
                 status, _ = self._extract_order_status(orderStatus)
                 if status in _ORDER_DEAD:
@@ -969,9 +1251,11 @@ class HTXFutureSdk(Base):
     def order_normalize(raw):
         """Normalize HTX order response to unified dict.
 
-        Input:  nested dict {status, data: [{order_id, price, status}]} or {data: {...}}
+        Input:  V5 ``{"code":200,"data":{order_id, state, price, ...}}`` or
+                v1 ``{"status":"ok","data":[{order_id, status, price}]}``.
         Output: {orderId, avgPrice, status} or None if not a valid order dict.
-        Note:   HTX uses numeric status codes (6=fully filled). Data can be list or dict.
+        Note:   V5 reports state as a STRING (``state``), v1 as a number
+                (``status``). Data can be a dict or a list.
         """
         if not isinstance(raw, dict):
             return None
@@ -985,13 +1269,21 @@ class HTXFutureSdk(Base):
             return None
         if not isinstance(item, dict) or "order_id" not in item:
             return None
-        # Map numeric status to string. Covers 1/8/9/11 too — the old 2-7 map
-        # handed a caller a bare "8" wherever those codes appeared.
-        status = item.get("status")
+        # Map to string. Two encodings: V5's `state` words, and v1's numeric
+        # `status` — which covered 1/8/9/11 too, since the old 2-7 map handed
+        # a caller a bare "8" wherever those codes appeared.
+        _STATE_MAP = {"new": "open", "partially_filled": "partially_filled",
+                      "filled": "filled", "partially_canceled": "partially_canceled",
+                      "canceled": "canceled"}
         _STATUS_MAP = {1: "open", 2: "submitted", 3: "open", 4: "partially_filled",
                        5: "partially_canceled", 6: "filled", 7: "canceled",
                        8: "open", 9: "partially_filled", 11: "canceling"}
-        status = _STATUS_MAP.get(status, str(status)) if isinstance(status, int) else status
+        state = item.get("state")
+        if isinstance(state, str) and state:
+            status = _STATE_MAP.get(state.strip().lower(), state)
+        else:
+            status = item.get("status")
+            status = _STATUS_MAP.get(status, str(status)) if isinstance(status, int) else status
         return {
             "orderId": item.get("order_id"),
             # `price` is the LIMIT price, not the fill — a limit order that
@@ -1067,9 +1359,17 @@ class HTXFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'page_size': int(limit)}
+            # V5 publishes NO position-history route: v1's
+            # /linear-swap-api/v3/swap_cross_position_history is absent from
+            # HTX's own endpoint index and 404s on the live gateway, so this
+            # method was pointed at a path that never existed. The closest V5
+            # feed is /v5/account/bills, whose type 3/4 rows are the close-long
+            # and close-short entries with the realized amount, so that is what
+            # comes back now. Bills are window-bounded — 48h per query, 90 days
+            # back — so a caller paging older history has to chunk itself.
+            params = {'limit': int(limit), 'type': '3,4'}
             if symbol:
-                params['contract'] = self.reformat_symbol(symbol)
+                params['contract_code'] = self.reformat_symbol(symbol)
             if startTime:
                 params['start_time'] = int(startTime)
             if endTime:

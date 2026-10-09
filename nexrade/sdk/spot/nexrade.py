@@ -47,7 +47,7 @@ _REGISTRY = {
     'blofin':       ('nexrade.sdk.spot.blofin',     'BlofinSpotSdk'),
     'orangex':      ('nexrade.sdk.spot.orangex',    'OrangexSpotSdk'),
     'coinw':        ('nexrade.sdk.spot.coinw',      'CoinwSpotSdk'),
-    # 'probit':       ('nexrade.sdk.spot.probit',     'ProbitSpotSdk'),
+    'probit':       ('nexrade.sdk.spot.probit',     'ProbitSpotSdk'),
 }
 
 # Data providers — always loaded, not trading exchanges, excluded from list()/list_auth()
@@ -62,10 +62,16 @@ _PROVIDERS = {
 # Keys consumed by Spot itself — NOT forwarded to exchange configs
 _MIXED_ONLY = {'exchanges', 'skip_exchanges', 'skip_exchange', 'account_map', 'env_data'}
 
-# Exchanges skipped by default when the caller does not provide skip_exchanges.
-# Ascendex spot is shut down, so loading it from exchanges='all' only creates
-# noisy init/API failures. Pass skip_exchanges=[] to opt back in explicitly.
-_DEFAULT_SKIP_EXCHANGES = {'ascendex'}
+# Exchanges skipped by default when the caller asks for exchanges='all'.
+# The default set only trims the 'all' bulk request — an exchange the caller
+# names explicitly is always loaded (see the resolution block in __init__).
+#   ascendex — spot is shut down, so loading it only creates noisy failures.
+#   coinex   — the API host answers 503 on every path, including the root.
+#   probit   — the API sits behind a Cloudflare JS challenge that a plain
+#              HTTP client cannot pass; every read comes back 403.
+#   bitmart  — api-cloud-v2.bitmart.com does not resolve from some networks.
+# Pass skip_exchanges=[] to opt back in explicitly.
+_DEFAULT_SKIP_EXCHANGES = {'probit', 'ascendex', 'coinex', 'bitmart'}
 
 # Extra fields to pull from the env account dict per exchange.
 # Format: {exchange: {config_key: env_account_key}}
@@ -84,9 +90,17 @@ class Spot(Base):
     exchanges     : list of exchange names, or 'all' to load every registered exchange.
                     Default: 'all'
     skip_exchanges: list/string of exchange names to exclude after resolving exchanges.
-                    Default: ['ascendex'] because Ascendex spot is shut down.
-                    Pass [] to opt back in explicitly. 'skip_exchange' is accepted
-                    as an alias.
+                    Default: ['probit', 'ascendex', 'coinex', 'bitmart'] — venues whose
+                    public API is currently unreachable (CoinEx answers 503 on every
+                    path, Probit sits behind a Cloudflare JS challenge, BitMart's host
+                    is unresolvable from some networks), plus Ascendex spot, which is
+                    shut down. The default only applies when 'exchanges' is 'all':
+                    an explicitly named exchange is never dropped, so
+                    Spot({'exchanges': ['probit']}) loads probit. Pass
+                    skip_exchanges=[] to opt every default-skipped venue back in
+                    for 'all'. 'skip_exchange' is accepted as an alias, and an
+                    explicitly supplied skip list always applies — including to
+                    an explicitly named exchange.
     account_map   : dict controlling which env account key maps to which exchange.
                     'prefix'  — suffix appended to exchange name to find env key (default '_MAIN')
                                 e.g. prefix='_MAIN' → looks for 'MEXC_MAIN', 'GATE_MAIN', ...
@@ -170,10 +184,32 @@ class Spot(Base):
         exchanges_cfg = config.get('exchanges', 'all')
         if exchanges_cfg == 'all' or exchanges_cfg == ['all']:
             exchanges = list(_REGISTRY.keys())
+            # 'all' is a bulk request — the default skip set applies.
+            is_explicit = False
         else:
             exchanges = [self._resolve(e) for e in self._as_list(exchanges_cfg)]
+            # The caller named these exchanges, so they are asking for them
+            # by name and the default skip set must not silently drop them.
+            is_explicit = True
 
-        skip_cfg = config.get('skip_exchanges', config.get('skip_exchange', _DEFAULT_SKIP_EXCHANGES))
+        # An explicitly supplied skip_exchanges / skip_exchange is the
+        # caller's own instruction and always applies, to an explicit
+        # request as well as to 'all'. Only the DEFAULT set yields to an
+        # explicit request: without that, ``Spot(exchanges=['probit'])``
+        # resolved to an empty aggregator and ``spot.probit`` raised
+        # AttributeError, because probit is in _DEFAULT_SKIP_EXCHANGES.
+        # The default set exists to keep ``exchanges='all'`` quiet, not to
+        # make a named venue unreachable.
+        #
+        # Presence of the key is what counts, not its value: passing
+        # skip_exchanges=None (or skip_exchange=None) has always meant "skip
+        # nothing", and must keep meaning that.
+        if 'skip_exchanges' in config:
+            skip_cfg = config['skip_exchanges']
+        elif 'skip_exchange' in config:
+            skip_cfg = config['skip_exchange']
+        else:
+            skip_cfg = [] if is_explicit else _DEFAULT_SKIP_EXCHANGES
         skip_exchanges = {self._resolve(e) for e in self._as_list(skip_cfg)}
         exchanges = [e for e in exchanges if e not in skip_exchanges]
 

@@ -59,16 +59,27 @@ class AsterSpotApi:
     }
 
     def __init__(self, api_key, secret, passphrase="", timeout=20,
-                 scraping=requests, proxies=None, save_header=False, testnet=False):
+                 scraping=requests, proxies=None, save_header=False, testnet=False,
+                 send_user=None):
         """
         Aster uses an Ethereum wallet for authentication.
         api_key:    User (login) wallet address (0x...)
         secret:     Signer wallet address (0x...)
         passphrase: Signer private key (0x...)
+
+        send_user: also transmit ``user`` alongside ``signer``. If ``None``, the
+            constructor now defaults to ``'derive'`` ( model): the address
+            is derived from the private key and sent as BOTH ``user`` and
+            ``signer``. This is the most practical default for personal accounts
+            because it avoids the "agent not registered"/"not funded" path.
+            Set to ``False`` or ``'none'`` to send ``signer`` only (agent mode).
+            Set to ``True`` or ``'explicit'`` to send ``api_key`` as master
+            ``user``.
         """
         self.api_key = api_key
         self.secret = secret
         self.passphrase = passphrase
+        self.send_user = send_user if send_user is not None else 'derive'
         self.timeout = timeout
         self.scraping = scraping
         self.proxies = proxies or {}
@@ -138,6 +149,24 @@ class AsterSpotApi:
         except Exception as e:
             return {"error": str(e)}
 
+    def _resolve_user(self):
+        """See the full docstring in nexrade/api/aster/v3/future.py — same
+        three modes: False (signer only), True (explicit master ``user``), or
+        ``'derive'`` ( model: derive the address from the private key and
+        send it as both ``user`` and ``signer``)."""
+        if not self.send_user:
+            return None
+        if self.send_user == 'derive':
+            return self.wallet.address if self.wallet else None
+        return self.api_key or None
+
+    def _resolve_signer(self):
+        """See nexrade/api/aster/v3/future.py — in ``'derive'`` mode the signer
+        is ALSO the derived address, never ``self.secret``."""
+        if self.send_user == 'derive':
+            return self.wallet.address if self.wallet else self.secret
+        return self.secret
+
     def sign_request(self, method: str, path: str, params: dict):
         """Authenticated API request — routes through pyureq.Session.
 
@@ -148,9 +177,16 @@ class AsterSpotApi:
         """
         url = self.base_url + path
         try:
+            # ``user`` = master-account address, ``signer`` = API-wallet address; the
+            # docs make both conditional and the reference order sample signs
+            # signer+nonce only, so `user` is opt-in (self.send_user). See the
+            # full note in nexrade/api/aster/v3/future.py.
             my_params = dict(params or {})
             my_params['nonce'] = str(self._get_nonce())
-            my_params['signer'] = self.secret
+            user = self._resolve_user()
+            if user:
+                my_params['user'] = user
+            my_params['signer'] = self._resolve_signer()
 
             param_str = urlencode(my_params)
 

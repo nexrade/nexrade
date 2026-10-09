@@ -128,6 +128,14 @@ _SKIP_LABELS = (
     'MISSING_REQUIRED_PARAM', 'BAD_REQUEST',
     'INVALID_CREDENTIALS', 'INVALID_KEY', 'INVALID_SIGNATURE', 'IP_FORBIDDEN',
     'READ_ONLY', 'FORBIDDEN', 'ACCOUNT_LOCKED', 'MISSING_REQUIRED_HEADER',
+    # INCREASE_POSITION is documented by the venue ("POC order will increase
+    # position") and  maps it to InvalidOrder -- an order that can never
+    # succeed on retry, which is exactly what a skip label is for.
+    # REDUCE_ONLY_FAIL is the Gate.io spelling of the same condition; it is
+    # NOT in GateDEX's own published label table, but GateDEX is a Gate
+    # lineage fork, so keeping it costs nothing (the match is a plain
+    # substring test) and covers the label if the venue inherits it.
+    'INCREASE_POSITION', 'REDUCE_ONLY_FAIL',
 )
 
 
@@ -697,10 +705,24 @@ class GateperpdexFutureSdk(Base):
             cacheDict = self.redis_cache.get_data(
                 self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "")
             if self._is_cache_valid(cacheDict, delay):
-                return cacheDict['value']
+                cached = cacheDict.get('value')
+                # Only a non-empty LIST record is usable. A poisoned write —
+                # a reverse-proxy/WAF JSON object that passed is_success
+                # (anything without GateDEX's `label` key does), or an empty
+                # list — would otherwise blind every caller for the cache
+                # window with no error logged. Skip it and refetch live.
+                if isinstance(cached, list) and cached:
+                    return cached
         try:
             response = self.session_unauth.get_contracts({})
-            if self.is_success(response):
+            # Shape-check before trusting (and never cache) the payload:
+            # is_success only rejects GateDEX's own `label` errors, so a
+            # reverse-proxy error JSON or an empty list would sail through,
+            # get cached for 9999s, and surface downstream as a silent
+            # "no symbols". A contracts endpoint with no rows is a fault,
+            # not data — raise so log_error reports it.
+            if (self.is_success(response)
+                    and isinstance(response, list) and response):
                 self.redis_cache.save_data(
                     self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "",
                     response, 9999)

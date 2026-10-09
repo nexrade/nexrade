@@ -45,6 +45,11 @@ _SKIP_ERROR_CODES = (
     '-2013',  # order does not exist
     '-2018',  # balance insufficient
     '-4164',  # order's notional below the minimum
+    # DEPOSIT_REQUIRED -- returned by the wallet-transfer endpoint
+    # (/api/v3/asset/wallet/transfer, FUTURE_SPOT / SPOT_FUTURE) when the
+    # account has no deposit history. Permanent until a human funds the
+    # account, so retrying the same transfer cannot succeed.
+    '-5050',
 )
 # Wording fallbacks for messages that carry no stable code.
 _SKIP_ERROR_TEXT = (
@@ -120,7 +125,8 @@ class AsterSpotSdk(Base):
                                           save_header=self.save_header, testnet=self.testnet)
         self.session_auth = AsterSpotApi(self.api_key, self.secret, self.passphrase,
                                          self.timeout, proxies=self.proxies,
-                                         save_header=self.save_header, testnet=self.testnet)
+                                         save_header=self.save_header, testnet=self.testnet,
+                                         send_user=config.get('send_user', None))
 
         if self.create_symbol_details:
             self.load_symbols()

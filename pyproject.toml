@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexrade"
-version = "0.3.0"
+version = "0.3.1"
 description = "Multi-exchange crypto trading SDK with built-in technical indicators — spot markets, futures, data providers, cross-exchange utilities"
 readme = "README.md"
 license = "MIT"
@@ -40,6 +40,12 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-cov",
+]
+# Extended settles on Starknet: placing/cancelling orders needs a SNIP-12
+# (Poseidon-hashed) StarkEx settlement signature. Pulled in only on demand so
+# public-data users of the other 30+ exchanges don't install a crypto stack.
+starknet = [
+    "starknet-py>=0.14",
 ]
 
 [project.urls]

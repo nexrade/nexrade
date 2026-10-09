@@ -12,6 +12,7 @@ from datetime import datetime
 from nexrade.sdk.base import Base
 from nexrade.sdk.base_future import BaseFuture
 import random
+import re
 from nexrade.api.aster import AsterFutureApi
 from nexrade.utils import common
 from nexrade.utils.redis_cache import resolve_cache
@@ -69,7 +70,8 @@ class AsterFutureSdk(Base):
         self.session_unauth = AsterFutureApi("", "", "", self.timeout,
                                              scraping=self.scraping, testnet=self.testnet)
         self.session_auth = AsterFutureApi(self.api_key, self.secret, self.passphrase,
-                                           self.timeout, proxies=self.proxies, testnet=self.testnet)
+                                           self.timeout, proxies=self.proxies, testnet=self.testnet,
+                                           send_user=config.get('send_user', None))
 
         if self.create_symbol_details:
             self.load_symbols()
@@ -136,8 +138,29 @@ class AsterFutureSdk(Base):
             #   -4062 invalid or improper reduceOnly value
             #   -4131 counterparty best price does not meet PERCENT_PRICE
             #   -4164 order's notional below the minimum
-            for code in ('-1013', '-1106', '-1111', '-2018', '-2019',
-                         '-2022', '-4061', '-4062', '-4131', '-4164'):
+            #   -4013 order price exceeds the PRICE_FILTER ceiling
+            #   -4014 PRICE_NOT_INCREASED_BY_TICK_SIZE -- the price is not an
+            #     exact multiple of PRICE_FILTER.tickSize. Retrying the SAME
+            #     price cannot help; it is wrong by construction because the
+            #     caller rounded to `pricePrecision` (which disagrees with
+            #     tickSize on ~92% of Aster contracts) instead of the tick.
+            #   -4015 client order id too long
+            #   -5050 DEPOSIT_REQUIRED -- the account has never deposited; no
+            #     amount of retrying fixes it, it needs a human to fund the
+            #     account. Left out, a bot looped every 180s would sleep and
+            #     re-place the same doomed request indefinitely.
+            #   -2029 is NOT in Aster's published V3 error table (the table
+            #     jumps -2028 MIN_LEVERAGE_RATIO -> -2031
+            #     INVALID_BUILDER_PARAMETER); it was added as a defensive
+            #     entry for a rejection the venue has been seen to emit that
+            #     is not yet documented.
+            #     Keeping an undocumented code here is safe: the check below
+            #     is a substring match on the error text, and "-2029" does
+            #     not appear as a substring of any documented code ("-2028"
+            #     and "-2031" both differ from it) nor of a price/quantity.
+            for code in ('-1013', '-1106', '-1111', '-2013', '-2018', '-2019',
+                         '-2022', '-4013', '-4014', '-4015', '-4061', '-4062',
+                         '-4131', '-4164', '-5050', '-5018', '-2029'):
                 if code in err:
                     return self.skip_message
             # Message fallbacks for wording that has no stable code.
@@ -640,6 +663,34 @@ class AsterFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def create_client_oid(self, symbol, is_custom=False, name_strategy="LOCKTR"):
+        """Build an ASCII-safe clientOrderId.
+
+        Aster genuinely lists contracts whose symbol contains Han characters
+        (``龙虾USDT``, ``哈基米USDT``, ``币安人生USDT`` and 2 more in the live
+        exchangeInfo), so the symbol cannot be trusted as the OID source
+        verbatim. Pasting it straight in produced
+        ``LIMIT龙虾USDT14211694599495``, whose raw UTF-8 bytes Aster echoed
+        back into its error body, where ``resp.json()`` then died with
+        ``Invalid \\escape: line 1 column 98`` — a JSONDecodeError surfacing
+        as a *place_order* error with no order id, no code and no msg.
+
+        Strip to ``[0-9a-zA-Z_-]`` exactly like
+        ``nexrade.sdk.future.gate.create_client_oid``: that set is what the
+        exchange's ``newClientOrderId`` regex accepts, and it keeps the OID
+        readable for the ASCII symbols that make up the other 612 contracts.
+        Prefix is kept (``LIMIT``/``MARKET``) since bots classify by it.
+        Binance-lineage engines cap newClientOrderId at 36 chars and reject
+        over-long ids with -4015 INVALID_CL_ORD_ID_LEN.
+        """
+        random_suffix = str(common.random_digits(10))
+        if is_custom:
+            cleaned_strategy = re.sub(r'[^0-9a-zA-Z_-]', '', name_strategy)
+            return f"t-{cleaned_strategy}{random_suffix}"[:36]
+        cleaned_symbol = re.sub(r'[^0-9a-zA-Z_-]', '', str(symbol or ''))
+        prefix = 't-'
+        return f"{prefix}{cleaned_symbol}{random_suffix}"[:36]
+
     def place_order(self, symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None, is_hedge=None):
         """Place a new order"""
         try:
@@ -647,7 +698,8 @@ class AsterFutureSdk(Base):
             side = side.upper()
             if clientOid is None:
                 prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
-                clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
+                cleaned_symbol = re.sub(r'[^0-9a-zA-Z_-]', '', str(symbol or ''))
+                clientOid = prefix + cleaned_symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
 
             # Map force to Aster time-in-force
             tif_map = {'post_only': 'GTX', 'gtc': 'GTC', 'ioc': 'IOC', 'fok': 'FOK'}

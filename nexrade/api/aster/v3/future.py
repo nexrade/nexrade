@@ -52,16 +52,34 @@ class AsterFutureApi:
     }
 
     def __init__(self, api_key, secret, passphrase="", timeout=20,
-                 scraping=requests, proxies=None, save_header=False, testnet=False):
+                 scraping=requests, proxies=None, save_header=False, testnet=False,
+                 send_user=None):
         """
         Aster uses Ethereum wallet for authentication.
         api_key: User wallet address (0x...)
         secret: Signer wallet address (0x...)
         passphrase: Private key for signing (0x...)
+
+        send_user: also transmit ``user`` alongside ``signer``. If ``None``, the
+            constructor now defaults to ``'derive'`` ( model): the address
+            is derived from the private key and sent as BOTH ``user`` and
+            ``signer``. This is the most practical default for personal accounts
+            because it avoids the "agent not registered"/"not funded" path.
+            Set to ``False`` or ``'none'`` to send ``signer`` only (agent mode).
+            Set to ``True`` or ``'explicit'`` to send ``api_key`` as master
+            ``user``.
         """
         self.api_key = api_key      # User wallet address
         self.secret = secret        # Signer wallet address
         self.passphrase = passphrase  # Private key
+        self.send_user = send_user if send_user is not None else 'derive'
+        self.wallet = None
+        if self.passphrase and self.passphrase != "":
+            try:
+                from eth_account import Account
+                self.wallet = Account.from_key(self.passphrase)
+            except Exception:
+                self.wallet = None
         self.timeout = timeout
         self.scraping = scraping
         self.proxies = proxies or {}
@@ -134,14 +152,69 @@ class AsterFutureApi:
         except Exception as e:
             return {"error": str(e)}
 
+    def _resolve_user(self):
+        """The ``user`` param to send, or None to omit it.
+
+        ``send_user`` accepts three modes:
+
+        * ``False`` / ``'none'``     — omit ``user`` entirely. The account is
+          identified by ``signer`` alone, which is what Aster's own reference
+          client (``send_by_url``) does. Correct for the AGENT model, where the
+          signer is a separately-registered agent wallet.
+        * ``True`` / ``'explicit'``  — send ``api_key`` (the master-account
+          address) as ``user``. Use with the agent model when the account must be
+          addressed as master.
+        * ``'derive'``               —  model: derive the address from the
+          private key and send it as BOTH ``user`` and ``signer``. A personal
+          wallet needs no agent registration this way, so a "No agent found"
+          (-1000) on a plain account is fixed by using this instead of agent
+          mode. Requires ``secret`` to be the matching address.
+        """
+        if not self.send_user:
+            return None
+        if self.send_user == 'derive':
+            return self.wallet.address if self.wallet else None
+        return self.api_key or None
+
+    def _resolve_signer(self):
+        """The ``signer`` param to send.
+
+        In ``'derive'`` mode this MUST also be the derived address, not
+        ``self.secret``.  sends one address as both ``user`` and ``signer``
+        (``signerAddress = options['signerAddress'] or walletAddress``), and a
+        derived ``user`` paired with a different registered-agent ``signer`` is
+        a different identity than the probe/tested path -- it authenticates as
+        the agent and inherits the agent's balance (or its -5050
+        DEPOSIT_REQUIRED when the agent was never funded).
+        """
+        if self.send_user == 'derive':
+            return self.wallet.address if self.wallet else self.secret
+        return self.secret
+
     def sign_request(self, method: str, path: str, params: dict):
         """Authenticated API request — routes through pyureq.Session."""
         url = self.base_url + path
         try:
-            # Add nonce and signer
+            # ``user`` = MASTER-account wallet address; ``signer`` = API-wallet
+            # address. The docs make these CONDITIONAL: "If master account
+            # authentication is required, a user should be included in the
+            # request body" / "If API_WALLET authentication is required, a
+            # signer should be included". Normal account/trade endpoints are
+            # API_WALLET-scoped and the reference New Order sample signs ONLY
+            # signer+nonce, so ``user`` stays opt-in (self.send_user) rather
+            # than always on -- sending it on an agent-scoped call can make the
+            # gateway act as the master account instead of the agent.
+            #
+            # "No agent found" (-1000) is NOT this param: it means the signer
+            # address is not a registered AGENT. Agents are provisioned in the
+            # Aster UI (API Wallet page -> switch to "Pro API"), never by the
+            # SDK, so no amount of signing changes it.
             my_params = params.copy()
             my_params['nonce'] = str(self._get_nonce())
-            my_params['signer'] = self.secret
+            user = self._resolve_user()
+            if user:
+                my_params['user'] = user
+            my_params['signer'] = self._resolve_signer()
 
             # Build query string for signing
             param_str = urlencode(my_params)

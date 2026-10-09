@@ -102,7 +102,7 @@ DexScreener   = DexscreenerSDK    # nexrade.DexScreener({...})
 CoinPaprika   = CoinpaprikaSDK    # nexrade.CoinPaprika({...})
 DIA           = DiaSDK            # nexrade.DIA({...})
 
-__version__ = '0.3.0'
+__version__ = '0.3.1'
 
 # ── exchange() — single spot exchange factory ────────────────────────────────
 def exchange(name: str, config: dict | None = None) -> '_BaseSdk':

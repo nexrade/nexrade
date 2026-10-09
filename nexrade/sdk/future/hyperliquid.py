@@ -16,7 +16,7 @@ import re
 import random
 from nexrade.api.hyperliquid import HyperliquidFutureApi
 from nexrade.utils import common
-from nexrade.utils.redis_cache import RedisCache, RedisCacheManager
+from nexrade.utils.redis_cache import RedisCache, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
 
@@ -58,7 +58,7 @@ class HyperliquidFutureSdk(Base):
         self.delays = config.get('delays', None) or self._delays
         self.market_type = 'FUTURE'
         self.exchange = EXCHANGE
-        self.redis_cache: RedisCache = config.get('redis_cache', RedisCacheManager.get_instance(self.redis_index))
+        self.redis_cache: RedisCache = resolve_cache({**config, "redis_index": self.redis_index})
 
         self.session_unauth = HyperliquidFutureApi("", "", "", self.timeout,
                                                     scraping=self.scraping, testnet=self.testnet)

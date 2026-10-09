@@ -677,6 +677,37 @@ self._user_key(''),
                     
         return total, usdt, assets
 
+    def transfer_currency(self, currency, fromType, toType, amount, margin_account='USDT'):
+        """Transfer funds between HTX account types (spot / linear-swap / otc / ...).
+
+        Same call shape as the Bitget/Bybit ``transfer_currency``, but
+        ``fromType``/``toType`` are HTX account-type NAMES ('spot',
+        'linear-swap', 'otc', 'futures', 'swap') — not numeric enums — so the
+        direction is explicit and the SDK does not remap them. HTX additionally
+        requires ``margin-account`` (e.g. 'USDT', or a pair like 'btc-usdt' for
+        isolated contract margin); it defaults to the USDT margin account,
+        which is what a spot<->linear-swap USDT move needs.
+
+        Served by the spot host (api.huobi.pro) — the futures client on
+        api.hbdm.com cannot make this call.
+
+            POST /v2/account/transfer
+        """
+        try:
+            params = {
+                'from': fromType,
+                'to': toType,
+                'currency': currency,
+                'amount': common.float_to_str(amount),
+                'margin-account': margin_account,
+            }
+            response = self.session_auth.transfer(params)
+            if self.is_success(response):
+                return response
+            raise Exception(response)
+        except Exception as e:
+            return self.log_error(e)
+
     def create_client_oid(self,symbol,is_custom=False,name_strategy="LOCKTR"):
         '''IMPORTANT classify strategy by name_strategy'''
         '''w == true => oid = lock'''

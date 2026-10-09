@@ -19,7 +19,7 @@ from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.hotcoin import HotcoinSpotApi
 from nexrade.utils import common
 from nexrade.utils.normalize import normalize_ticker_record
-from nexrade.utils.redis_cache import RedisCache, RedisCacheManager
+from nexrade.utils.redis_cache import RedisCache, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
 
@@ -71,8 +71,8 @@ class HotcoinSpotSdk(Base):
         self.is_show_error = config.get('is_show_error', True)
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
-        self.redis_cache: RedisCache = config.get(
-            'redis_cache', RedisCacheManager.get_instance(self.redis_index))
+        self.redis_cache: RedisCache = resolve_cache(
+            {**config, "redis_index": self.redis_index})
         self.error_waiting = config.get('error_waiting', self.error_waiting)
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)

@@ -37,6 +37,29 @@ _FILLED_STATUS = {'FILLED'}
 _CANCEL_STATUS = {'CANCELED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'FAILED'}
 _OPEN_STATUS = {'NEW', 'PENDING', 'PARTIALLY_FILLED', 'LIVE', 'PENDING_NEW', 'ACCEPTED', 'RUNNING'}
 
+# BingX swap depth accepts ONLY these levels — a live sweep of 1..60 plus
+# 100/150/200/300/500/1000 shows every other value rejected with
+# ``109400 Invalid parameters, err:limit``. (Spot is laxer and takes any
+# integer 1..1000; swap is not.) The SDK's own default of 150 was therefore
+# always rejected, returning the error sentinel on every call.
+_BINGX_DEPTH_LEVELS = [5, 10, 20, 50, 100, 500, 1000]
+
+
+def  _clamp_depth_level(limit):
+    """Snap a requested depth to the largest allowed BingX swap level.
+
+    Floored at the smallest allowed level (5) so a caller asking for 1-3
+    still gets a usable book instead of an error.
+    """
+    try:
+        requested = int(limit)
+    except (TypeError, ValueError):
+        return 20
+    for level in reversed(_BINGX_DEPTH_LEVELS):
+        if level <= requested:
+            return level
+    return _BINGX_DEPTH_LEVELS[0]
+
 
 class BingXFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -95,7 +118,8 @@ class BingXFutureSdk(Base):
     # ── core infra ──────────────────────────────────────────────────────
     def is_success(self, json):
         if isinstance(json, dict):
-            return json.get('code') == 0
+            #  reads `code` via safeString, so tolerate "0" as well as 0.
+            return str(json.get('code')) == '0'
         if isinstance(json, list):
             return True
         return False
@@ -151,8 +175,9 @@ class BingXFutureSdk(Base):
     def _order_list(self, response):
         """Pull the list of orders out of a BingX open/history-orders response.
 
-        BingX wraps in ``{'code':0,'data':[...]}``; ``data`` is usually the
-        list directly, but a few callers nest it under ``data.orders``.
+        BingX swap wraps in ``{'code':0,'data':[...]}``; ``openOrders`` /
+        ``allOrders`` nest under ``data.orders``, a single order under
+        ``data.order``, and ``allOpenOrders`` under ``data.success``.
         """
         if not isinstance(response, dict):
             return []
@@ -160,9 +185,12 @@ class BingXFutureSdk(Base):
         if isinstance(data, list):
             return data
         if isinstance(data, dict):
-            for key in ('orders', 'list', 'entrustedList'):
-                if isinstance(data.get(key), list):
-                    return data[key]
+            for key in ('orders', 'list', 'success', 'order', 'entrustedList'):
+                value = data.get(key)
+                if isinstance(value, list):
+                    return value
+                if isinstance(value, dict):
+                    return [value]
         return []
 
     @staticmethod
@@ -236,7 +264,7 @@ class BingXFutureSdk(Base):
                 return cacheDict['value']
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'symbol': re_symbol, 'limit': limit}
+            params = {'symbol': re_symbol, 'limit': _clamp_depth_level(limit)}
             response = self.session_unauth.get_depth(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
@@ -248,7 +276,7 @@ class BingXFutureSdk(Base):
     def get_orderbook_normalize(self, symbol, limit=20):
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'symbol': re_symbol, 'limit': limit}
+            params = {'symbol': re_symbol, 'limit': _clamp_depth_level(limit)}
             response = self.session_unauth.get_depth(params)
             if not self.is_success(response):
                 return self.error_message
@@ -268,7 +296,9 @@ class BingXFutureSdk(Base):
                 return cacheDict['value']
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'symbol': re_symbol, 'limit': limit}
+            # BingX rejects limit>1000 with 109400; the server returns up to
+            # 1000 rows regardless, so cap rather than propagate the error.
+            params = {'symbol': re_symbol, 'limit': max(1, min(int(limit), 1000))}
             response = self.session_unauth.get_trades(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol, response, 60)
@@ -468,15 +498,24 @@ class BingXFutureSdk(Base):
         ``quantityPrecision`` as integers directly, so they are used as-is;
         the step sizes are derived from those precisions (``10**-precision``).
 
-        Live-verified field mapping (2026-09):
+        Live-verified field mapping (2026-10):
           - ``tradeMinUSDT`` (not ``minTradeAmount``) — min notional in USDT
           - ``tradeMinQuantity`` (not ``minTradeNum``) — min base qty
-          - ``size`` — contract size (multiplier per lot)
-          - ``status`` — integer: 1 = active, 25 = delisted/paused
+          - ``size`` — per-contract multiplier. It agrees with
+            ``10**-quantityPrecision`` on 1242 of the 1246 live contracts, so
+            it looks like the step; it is not one (see the note in
+            ``_process_symbol_info``). Only 4 differ: SOL, YFI, UMA, ZBT.
+          - ``status`` — integer: 1 = active, 25 = suspended/delisted
           - ``apiStateOpen`` — string ``"true"``/``"false"``: whether new
-            orders are accepted via API (146 of 1253 contracts are ``"false"``)
+            orders are accepted via API (144 of 1246 contracts are ``"false"``,
+            yet they still quote live market data)
           - ``apiStateClose`` — string ``"true"``/``"false"``: whether
             close-only is allowed via API
+
+        ``allowTradingAPI`` requires **both** ``status == 1`` and
+        ``apiStateOpen == "true"`` (897 contracts qualify): status 25 answers
+        ``109415 "is pause currently"`` on every market read, while
+        ``apiStateOpen == "false"`` still quotes a ticker but rejects orders.
 
         Contracts with ``status != 1`` are excluded (delisted). Keys are the
         UNIFIED symbol form with no separators (BTCUSDT). ``symbol=None``
@@ -495,12 +534,24 @@ class BingXFutureSdk(Base):
             # apiStateOpen is a STRING "true"/"false", not a bool
             api_open = str(info.get('apiStateOpen', '')).lower() == 'true'
             status = info.get('status')
+            # The tradable step is ``10 ** -quantityPrecision``, NOT ``size``.
+            # ``size`` is the per-contract multiplier and agrees with the step
+            # on 1242 of the 1246 live contracts, which is why it looks
+            # authoritative; the four that differ are SOL (size 1, precision 2),
+            # YFI (0.001 / 4), UMA (0.1 / 3) and ZBT (0.01 / 3). The trade tape
+            # settles it: over 1000 recent prints on each, 100% are multiples
+            # of ``10 ** -quantityPrecision`` while only 296-1000 are multiples
+            # of ``size`` (YFI prints 0.0022, ZBT 312.105, SOL 16.60), and the
+            # decimals always match ``quantityPrecision``. So ``quantity`` is
+            # coin-denominated and ``size`` never constrains it; taking the step
+            # from ``size`` would coarsen those four (SOL 1 instead of 0.01).
+            step = common.format_decimal_price(qty_precision) if qty_precision else 1.0
             return {
                 'pricePrecision': price_precision,
                 'qtyPrecision': qty_precision,
                 'minStepPrice': common.format_decimal_price(price_precision) if price_precision else 0,
-                'minStepQty': common.format_decimal_price(qty_precision) if qty_precision else 0,
-                'sizeMultiplier': common.format_decimal_price(qty_precision) if qty_precision else 0,
+                'minStepQty': step,
+                'sizeMultiplier': step,
                 'tickSize': common.format_decimal_price(price_precision) if price_precision else 0,
                 'mintradeUSDT': float(info.get('tradeMinUSDT', 0) or 0),
                 'mintradingQty': float(info.get('tradeMinQuantity', 0) or 0),
@@ -630,7 +681,14 @@ class BingXFutureSdk(Base):
                 'side': side,                  # BUY / SELL
                 'type': orderType.upper(),     # LIMIT / MARKET
                 'quantity': common.float_to_str(size),
-                'newClientOrderId': clientOid,
+                # BingX swap calls it ``clientOrderId`` (spot uses
+                # ``newClientOrderId``); ``newClientOrderId`` here was
+                # silently dropped, so every generated oid was lost.
+                'clientOrderId': clientOid,
+                # Post-only is a timeInForce VALUE on BingX -- there is no
+                # ``postOnly`` parameter, so the flag was never applied and
+                # post_only orders went through as plain GTC.
+                'timeInForce': 'PostOnly' if force == 'post_only' else 'GTC',
             }
             if orderType.lower() == 'limit':
                 params['price'] = common.float_to_str(price)
@@ -638,8 +696,6 @@ class BingXFutureSdk(Base):
             # still positionSide=LONG.
             is_long_leg = (side == 'BUY') != reduce
             params['positionSide'] = 'LONG' if is_long_leg else 'SHORT'
-            if force == 'post_only':
-                params['postOnly'] = 'true'
             response = self.session_auth.place_order(params)
             if self.is_success(response):
                 return response
@@ -661,12 +717,16 @@ class BingXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def cancel_orders(self, symbol, orderId=[], clientOid=[]):
+    def cancel_orders(self, symbol, orderId=None, clientOid=None):
         """Batch-cancel the given order ids. Raises if neither ids nor oids given.
 
-        The body takes ``orderIdList`` (a JSON list of int64) or
-        ``ClientOrderIDList`` — note the capitalised spelling.
+        The body takes ``orderIdList`` / ``clientOrderIdList`` (JSON lists).
+        The old ``ClientOrderIDList`` spelling was wrong -- the docs bundle
+        lists ``clientOrderIdList`` (lower-case ``d``) alongside
+        ``orderIdList``, so cancelling by client oid matched nothing.
         """
+        orderId = list(orderId or [])
+        clientOid = list(clientOid or [])
         try:
             if len(orderId) == 0 and len(clientOid) == 0:
                 raise Exception("Null Id and Oid")
@@ -675,7 +735,7 @@ class BingXFutureSdk(Base):
             if len(orderId) > 0:
                 params['orderIdList'] = '[' + ','.join(str(i) for i in orderId) + ']'
             else:
-                params['ClientOrderIDList'] = ('["'
+                params['clientOrderIdList'] = ('["'
                                                + '","'.join(str(i) for i in clientOid)
                                                + '"]')
             response = self.session_auth.batch_cancel_order(params)
@@ -712,8 +772,14 @@ class BingXFutureSdk(Base):
             def matches(o):
                 if orderId and str(o.get('orderId')) == str(orderId):
                     return True
-                if clientOid and str(o.get('clientOrderId') or o.get('newClientOrderId')) == str(clientOid):
-                    return True
+                # BingX "will convert this field to lowercase", so the stored
+                # id is lower-case while ``place_order`` generates an upper-case
+                # one (e.g. LIMITBTCUSDT123). Compare case-insensitively or
+                # every client-oid lookup misses and get_order 404s.
+                if clientOid:
+                    stored = o.get('clientOrderId') or o.get('clientOrderID')
+                    if stored and str(stored).lower() == str(clientOid).lower():
+                        return True
                 return False
 
             order = None
@@ -811,7 +877,7 @@ class BingXFutureSdk(Base):
                 break
             sleep(1)
 
-    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
+    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=None, skip_price=0, all_order=None):
         """Cancel open orders on one side.
 
         ``side`` is matched literally (the flip convention): closing a long
@@ -822,14 +888,16 @@ class BingXFutureSdk(Base):
         its leg (SELL on LONG, BUY on SHORT).
         """
         skipNewOrder = False
-        if all_order == {}:
+        # ``orders_id=[]`` / ``all_order={}`` were shared mutable defaults:
+        # ``orders_id.append(...)`` leaked ids into every later call.
+        orders_id = list(orders_id or [])
+        if not all_order:
             all_order = self.get_pending_orders(symbol=symbol)
         if not self.is_success(all_order):
             sleep(0.5)
             return skipNewOrder
         re_symbol = self.reformat_symbol(symbol)
-        if orders_id == [] or orders_id is None:
-            orders_id = []
+        if not orders_id:
             for single_order in self._order_list(all_order):
                 order_symbol = single_order.get('symbol')
                 if order_symbol not in (symbol, re_symbol):

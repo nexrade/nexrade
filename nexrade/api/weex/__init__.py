@@ -1,4 +1,3 @@
-from .v2 import WeexFutureApi
-from .v3 import WeexSpotApi
+from .v3 import WeexFutureApi, WeexSpotApi
 
 __all__ = ['WeexFutureApi', 'WeexSpotApi']

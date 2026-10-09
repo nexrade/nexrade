@@ -158,8 +158,20 @@ class GateperpdexFutureApi:
         """Return the signed request headers.
 
         ``path`` must already include the ``/api/v1`` prefix.
+
+        The timestamp is the RAW ``time.time()`` float, matching the venue's
+        own ``gen_sign`` reference implementation and Gate's client — both use
+        ``t = time.time()`` and put that untruncated value in both the
+        signature string and the header. Do NOT truncate it to ``int()``:
+        GateDEX parses the ``Timestamp`` header as a number and re-renders it
+        into its own copy of the signature string, so an integer is re-emitted
+        as e.g. ``"1792232664.0"`` while the client signed ``"1792232664"``.
+        The two pre-images then differ and every signed call is rejected with
+        ``INVALID_SIGNATURE``. The float round-trips identically under both
+        readings of that step (verbatim, or parsed-and-re-rendered), which is
+        why it is the only safe form.
         """
-        ts = timestamp if timestamp is not None else str(int(time.time()))
+        ts = timestamp if timestamp is not None else str(time.time())
         hashed_payload = (hashlib.sha512(payload_string.encode('utf-8')).hexdigest()
                           if payload_string else self.EMPTY_BODY_HASH)
         sign_payload = f'{method}\n{path}\n{query_string or ""}\n{hashed_payload}\n{ts}'
@@ -190,7 +202,7 @@ class GateperpdexFutureApi:
                                          timeout=self.timeout, proxies=self.proxies)
         return self._finish(response)
 
-    def sign_request(self, method, path, params=None, params_in='body'):
+    def sign_request(self, method, path, params=None, params_in=None):
         """Authenticated request — uses ``self.session`` (pyureq).
 
         Args:
@@ -201,7 +213,20 @@ class GateperpdexFutureApi:
                 empty query string; ``'query'`` puts them on the URL and
                 signs an empty body. GateDEX uses the latter for the
                 margin/leverage/risk_limit/dual_mode POSTs.
+
+        ``params_in=None`` (the default) derives the routing from the verb,
+        matching the Gate client this SDK was ported from: **GET and DELETE
+        always carry their parameters in the query string**, and only
+        POST/PUT sign a JSON body. Routing a GET's params into the body
+        instead sends a request the server cannot reproduce — it rebuilds the
+        signature pre-image from the (empty) query string and an empty body,
+        so the two digests diverge and every such call is rejected with
+        ``INVALID_SIGNATURE``. Pass ``params_in`` explicitly only to override
+        the verb-derived default.
         """
+        method = str(method).upper()
+        if params_in is None:
+            params_in = 'query' if method in ('GET', 'DELETE') else 'body'
         if params_in == 'query':
             query_string = self._query_string(params)
             payload_string = ''

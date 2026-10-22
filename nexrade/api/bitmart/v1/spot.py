@@ -1,9 +1,12 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
 from urllib.parse import urlencode
 import requests
+
+import pyureq
 
 
 class BitmartSpotApi:
@@ -20,6 +23,9 @@ class BitmartSpotApi:
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def public_request(self, method, path, params=None):
         url = self.base_url + path
@@ -38,15 +44,19 @@ class BitmartSpotApi:
     def sign_request(self, method, path, params=None):
         timestamp = str(int(time.time() * 1000))
         body = None
+        url = self.base_url + path
 
         if method == 'GET' and params:
             # For GET: timestamp#memo#queryString
             query_string = urlencode(params)
             sign_payload = f'{timestamp}#{self.passphrase}#{query_string}'
+            # Build the URL by hand so the query string on the wire is
+            # byte-for-byte the one that was signed.
+            url = f'{url}?{query_string}'
         elif method == 'POST' and params:
             # For POST: timestamp#memo#body
             # CRITICAL: Use the exact same body string for both signature and request
-            body = json.dumps(params, separators=(',', ':'))  # No spaces
+            body = orjson.dumps(params).decode('utf-8')  # No spaces
             sign_payload = f'{timestamp}#{self.passphrase}#{body}'
         else:
             # No params
@@ -65,13 +75,13 @@ class BitmartSpotApi:
             'Content-Type': 'application/json'
         }
 
-        url = self.base_url + path
         if method == 'GET':
-            response = self.scraping.request(method, url, headers=headers, params=params,
+            # The query string is already part of the URL.
+            response = self.session.request(method, url, headers=headers,
                                              timeout=self.timeout, proxies=self.proxies)
         else:
             # For POST, send the EXACT body string we used for signature
-            response = self.scraping.request(method, url, headers=headers, data=body,
+            response = self.session.request(method, url, headers=headers, data=body,
                                              timeout=self.timeout, proxies=self.proxies)
 
         if self.save_header:

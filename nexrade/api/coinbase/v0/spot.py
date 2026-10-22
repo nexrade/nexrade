@@ -3,6 +3,7 @@ import hmac
 import hashlib
 import base64
 import json
+import orjson
 import requests
 from typing import Dict, Any
 from urllib.parse import urlencode
@@ -81,7 +82,7 @@ class CoinbaseSpotApi:
         elif params:
             # Sign the exact bytes sent on the wire (pyureq serializes
             # json= with compact separators; str(dict) would never match).
-            body = json.dumps(params, separators=(',', ':'))
+            body = orjson.dumps(params).decode('utf-8')
 
         signature = self._sign_request(timestamp, method, path, body)
 

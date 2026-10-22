@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -22,6 +24,35 @@ _TIMEFRAME_MAP = {
     '1m': 'minute1', '5m': 'minute5', '15m': 'minute15', '30m': 'minute30',
     '1h': 'hour1', '4h': 'hour4', '8h': 'hour8', '12h': 'hour12',
     '1d': 'day1', '1w': 'week1', '1M': 'month1',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'Amount less than minAmount': (INVALID_SIZE, TRADE_ERROR),
+        'Insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum order quantity': (INVALID_COST, TRADE_ERROR),
+        'Order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Order quantity exceeded lower limit': (INVALID_SIZE, TRADE_ERROR),
+        'Order value exceeded lower limit': (OPERATION_FAILED, TRADE_ERROR),
+    },
 }
 
 class LBankSpotSdk(Base):
@@ -39,6 +70,13 @@ class LBankSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -100,40 +138,39 @@ class LBankSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            error_str = str(error)
-            if any(pattern in error_str for pattern in [
-                "Insufficient balance",
-                "Order value exceeded lower limit",
-                "Order quantity exceeded lower limit",
-                "Amount less than minAmount",
-                "less than the minimum order quantity"
-            ]):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if "order not found" in err or "Order does not exist" in str(error):
-                return self.skip_message
-
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             error_str = str(error)
+#             if any(pattern in error_str for pattern in [
+#                 "Insufficient balance",
+#                 "Order value exceeded lower limit",
+#                 "Order quantity exceeded lower limit",
+#                 "Amount less than minAmount",
+#                 "less than the minimum order quantity"
+#             ]):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if "order not found" in err or "Order does not exist" in str(error):
+#                 return self.skip_message
+#
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         symbol_lower = symbol.lower()
         if '_' in symbol_lower:
@@ -572,7 +609,7 @@ class LBankSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -981,8 +1018,9 @@ class LBankSpotSdk(Base):
 
 if __name__ == "__main__":
     import json
+    import orjson
     import os
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['LBANK_MAIN']
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['LBANK_MAIN']
     client = LBankSpotSdk({
         'api_key': account_api['API_KEY'],
         'secret': account_api['API_SECRET'],
@@ -992,3 +1030,4 @@ if __name__ == "__main__":
     print(client.get_balance("USDT"))
     print(client.total_assets())
 
+LBankSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

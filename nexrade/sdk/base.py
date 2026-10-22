@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import os
+import random
 import time
 
 from datetime import datetime, timedelta
@@ -18,6 +19,9 @@ from nexrade.utils.normalize import (
     normalize_position_record,
     unwrap_positions_response,
 )
+from nexrade.sdk.errors import NOT_SUPPORTED
+
+_MISSING = object()
 
 
 class Base:
@@ -72,6 +76,144 @@ class Base:
         self.symbol_details = {}
         # Default: dump non-sensitive request context into error logs. Set False to silence.
         self.is_show_error = True
+        # Last error classification, populated by _default_handle_error (or its
+        # override). Empty until the first error is processed.
+        self.last_error_class = ''
+        self.last_error_types = []
+
+    # Per-venue metadata + exception map. SDKs override this at class level
+    # via the top-of-file EXCHANGE_INFO constant.
+    EXCHANGE_INFO = {}
+
+    def _error_sentinel(self, func):
+        """Return the configured sentinel for `func` (or None if none)."""
+        info = getattr(self, 'EXCHANGE_INFO', {}) or {}
+        sentinels = info.get('sentinels', {}) or {}
+        return sentinels.get(func)
+
+    def is_unsupported(self, func) -> bool:
+        """True when ``EXCHANGE_INFO['unsupported_methods']`` names `func`.
+
+        Aggregators use this to pre-filter fan-outs (skip venues that
+        declaratively lack a method) instead of discovering it at call time.
+        """
+        info = getattr(self, 'EXCHANGE_INFO', {}) or {}
+        return func in (info.get('unsupported_methods') or ())
+
+    def unsupported_method(self, func):
+        """Sentinel for a method this venue does not offer — never raises.
+
+        Returns `skip_message` (an unsupported method is permanent, so a
+        retry can never succeed) and records ``last_error_class =
+        'NotSupported'`` for the caller's diagnostics.
+        """
+        self.last_error_class = NOT_SUPPORTED
+        self.last_error_types = []
+        return self.skip_message
+
+    def get_ticker_normalize(self, delay=-1):
+        """Deprecated pre-rename alias — resolves to ``get_tickers_normalize``.
+
+        Kept so callers (bots, the Rust bridge) written against the old
+        singular name keep working. Subclasses that define
+        ``get_tickers_normalize`` need no override; this resolves through
+        the MRO. Remove in a future major release.
+        """
+        return self.get_tickers_normalize(delay)
+
+    def _classify_error(self, error):
+        """Return (precise_class, coarse_types_tuple) if an exceptions key
+        matches, else None.
+
+        Numeric keys (``'404'``, ``'-2018'``) match as token-anchored codes —
+        ``-2018`` never matches ``-20180``. Text keys match as
+        case-insensitive substrings.
+        """
+        info = getattr(self, 'EXCHANGE_INFO', {}) or {}
+        exceptions = info.get('exceptions', {}) or {}
+        text = str(error).lower()
+        for key, value in exceptions.items():
+            labels = (value,) if isinstance(value, str) else tuple(value)
+            if not labels:
+                continue
+            if key.lstrip('-').isdigit():
+                if re.search(rf'(?<!\d)-?{key.lstrip("-")}(?!\d)', text) is None:
+                    continue
+            elif key.lower() not in text:
+                continue
+            # value = (precise_class, coarse_type, ...)
+            return labels[0], labels[1:]
+        return None
+
+    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+        """Generic error handler driven by EXCHANGE_INFO['exceptions'].
+
+        A matched key returns `skip_message` (all coarse types mean skip);
+        the precise class and coarse types are recorded on
+        `last_error_class` / `last_error_types` for the caller. An unmatched
+        error is treated as transient: sleep `error_waiting` then return
+        `error_message` (retry).
+
+        Sentinels (per-func data sentinels such as `get_price → 0` from
+        EXCHANGE_INFO['sentinels']) are applied by the caller — data funcs
+        check `_error_sentinel(func)` before calling the handler, so a
+        rejected market never yields a skip dict where a zero belongs.
+        """
+        if getattr(self, 'is_show_error', True):
+            exchange = getattr(self, 'exchange', '') or ''
+            market = getattr(self, 'market_type', '') or ''
+            venue = f"{exchange}-{market}" if exchange and market else (exchange or market)
+            mess = f"*ERROR* {func} | {venue} | {error}" if venue else f"*ERROR* {func} | {error}"
+            if html_error := self.extract_html_error(error):
+                mess += f" | html_error={html_error}"
+            if params:
+                mess += f" | params={params}"
+            self.log(mess)
+        # Sentinel-first: data funcs (get_price, get_bid_ask, get_balance, ...)
+        # never return skip_message; they return their configured sentinel so a
+        # rejected market can't masquerade as a dict a caller subscripts.
+        sentinel = self._error_sentinel(func)
+        if sentinel is not None:
+            self.last_error_class = ''
+            self.last_error_types = []
+            return sentinel
+        info = getattr(self, 'EXCHANGE_INFO', {}) or {}
+        # Top-level skip switch (sibling of 'exceptions'/'sentinels'). An SDK
+        # can opt into "skip on every error" without filling an exceptions dict:
+        #   'skip_exception': 'ANY_ERROR'                 -> skip all, class=AnyError
+        #   'skip_exception': (PRECISE, COARSE, ...)      -> skip all, record those
+        # If 'exceptions' is missing/empty the SDK also skips on every error.
+        skip = info.get('skip_exception', _MISSING)
+        if skip is not _MISSING and isinstance(skip, (str, tuple, list)):
+            # Resolve the recorded class/types from the supplied value.
+            if isinstance(skip, str):
+                if skip.strip().upper() in ('ANY_ERROR', 'ALL_ERROR', 'ALL'):
+                    self.last_error_class = 'AnyError'
+                    self.last_error_types = []
+                else:
+                    self.last_error_class = skip
+                    self.last_error_types = []
+            else:
+                labels = tuple(skip)
+                self.last_error_class = labels[0] if labels else 'AnyError'
+                self.last_error_types = list(labels[1:]) if len(labels) > 1 else []
+            return self.skip_message
+        if not info.get('exceptions'):
+            self.last_error_class = 'AnyError'
+            self.last_error_types = []
+            return self.skip_message
+        classification = self._classify_error(error)
+        if classification is not None:
+            self.last_error_class, types = classification
+            self.last_error_types = list(types)
+            return self.skip_message
+        self.last_error_class = ''
+        self.last_error_types = []
+        # Transient error: sleep then retry. `debug=True` skips the sleep so
+        # script-based debugging doesn't stall between attempts.
+        if not getattr(self, 'debug', False):
+            self.sleep_custom(self.error_waiting)
+        return self.error_message
 
     @classmethod
     def gc_collect(cls, force: bool = False) -> bool:

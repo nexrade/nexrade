@@ -9,6 +9,8 @@ import requests
 from time import sleep
 from typing import Any, Dict
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -22,6 +24,45 @@ _TIMEFRAME_MAP = {
     '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m',
     '1h': '1h', '3h': '3h', '6h': '6h', '12h': '12h',
     '1d': '1D', '1w': '7D', '2w': '14D', '1M': '1M',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'max available is less amount': (INVALID_SIZE, TRADE_ERROR),
+        'minimum size for': (INVALID_COST, TRADE_ERROR),
+        'nonce: small': (OPERATION_FAILED, TRADE_ERROR),
+        'not enough exchange balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not enough tradable balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order is already canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'order not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+            # derived labels (skip on match):
+        '10001': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10020': (INVALID_ORDER, TRADE_ERROR),
+        '10100': (AUTHENTICATION, GENERAL_ERROR),
+        'available balance is only': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'symbol: invalid': (BAD_SYMBOL, GENERAL_ERROR),
+},
 }
 
 class BitfinexSpotSdk(Base):
@@ -39,6 +80,13 @@ class BitfinexSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -81,45 +129,44 @@ class BitfinexSpotSdk(Base):
         else:
             print(msg)
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            err = str(error).lower()
-            if 'balance' in err or 'insufficient' in err:
-                return self.skip_message
-            if "not enough exchange balance" in err:
-                return self.skip_message
-            if "not enough tradable balance" in err:
-                return self.skip_message
-            if "minimum size for" in err:
-                return self.skip_message
-            if "max available is less amount" in err:
-                return self.skip_message
-            if "nonce: small" in err:
-                return self.skip_message
-            
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if 'not found' in err or 'order not found' in err:
-                return self.skip_message
-            if 'order not exist' in err or 'order is already canceled' in err:
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             err = str(error).lower()
+#             if 'balance' in err or 'insufficient' in err:
+#                 return self.skip_message
+#             if "not enough exchange balance" in err:
+#                 return self.skip_message
+#             if "not enough tradable balance" in err:
+#                 return self.skip_message
+#             if "minimum size for" in err:
+#                 return self.skip_message
+#             if "max available is less amount" in err:
+#                 return self.skip_message
+#             if "nonce: small" in err:
+#                 return self.skip_message
+#
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if 'not found' in err or 'order not found' in err:
+#                 return self.skip_message
+#             if 'order not exist' in err or 'order is already canceled' in err:
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Convert standard BTCUSDT -> tBTCUST for Bitfinex API."""
         if symbol == None:
@@ -486,7 +533,7 @@ class BitfinexSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -882,16 +929,17 @@ class BitfinexSpotSdk(Base):
 
 if __name__ == "__main__":
     import json
+    import orjson
     import os
     # import env
-    account_api = json.loads(os.environ.get('BOT_ACCOUNT', '{}')).get('BITFINEX_MAIN', {})
+    account_api = orjson.loads(os.environ.get('BOT_ACCOUNT', '{}')).get('BITFINEX_MAIN', {})
     print (account_api)
     client = BitfinexSpotSdk({
         'api_key': account_api.get('API_KEY', ''),
         'secret': account_api.get('API_SECRET', ''),
         'debug': True,
     })
-    a= client.get_ticker_normalize()
+    a= client.get_tickers_normalize()
     print (a)
     # print (client.session_auth.get_account_info({}))
     # print (client.get_precision("TONUSD"))
@@ -902,3 +950,5 @@ if __name__ == "__main__":
     # print (client.get_orderbook("BTCUSDT"))
     # print (client.get_orderbook_normalize("BTCUSDT"))
     # print(client.total_assets())
+
+BitfinexSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

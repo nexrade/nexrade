@@ -42,6 +42,8 @@ import re
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.orangex import OrangexSpotApi
 from nexrade.utils import common
@@ -62,6 +64,43 @@ _TIF_MAP = {
     'fok': 'fill_or_kill',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    # OrangeX exposes no all-tickers RPC; the fanout implementation blocked
+    # for minutes, so bulk tickers are unsupported (returns the skip sentinel).
+    # get_tickers_normalize is listed too: that's the name the aggregators
+    # fan out over, letting them pre-filter with is_unsupported().
+    'unsupported_methods': ('get_tickers', 'get_tickers_normalize'),
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'authentication failure': (AUTHENTICATION, TRADE_ERROR),
+        'bad request': (OPERATION_FAILED, TRADE_ERROR),
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'cancelled': (ORDER_CLOSED, CANCEL_ERROR),
+        'instrument does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid parameter': (OPERATION_FAILED, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
 
 class OrangexSpotSdk(Base):
     """OrangeX spot SDK. Config keys follow the repo-wide spot convention."""
@@ -84,6 +123,13 @@ class OrangexSpotSdk(Base):
         self.testnet = config.get('testnet', False)
         self.redis_cache: RedisCache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self._delays = {
@@ -151,37 +197,36 @@ class OrangexSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = "*ERROR* " + str(func) + " | " + str(error)
-            if html_error := self.extract_html_error(error):
-                mess += " | html_error=" + str(html_error)
-            if params:
-                mess += " | params=" + str(params)
-            self.log(mess)
-        err_str = str(error).lower()
-        if any(k in err_str for k in (
-            'insufficient', 'balance', 'order does not exist',
-            'bad request', 'invalid parameter', 'authentication failure',
-            'instrument does not exist',
-        )):
-            return self.skip_message
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            if any(k in err_str for k in ('insufficient', 'balance', 'minimum')):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if 'not found' in err_str or 'cancelled' in err_str:
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = "*ERROR* " + str(func) + " | " + str(error)
+#             if html_error := self.extract_html_error(error):
+#                 mess += " | html_error=" + str(html_error)
+#             if params:
+#                 mess += " | params=" + str(params)
+#             self.log(mess)
+#         err_str = str(error).lower()
+#         if any(k in err_str for k in (
+#             'insufficient', 'balance', 'order does not exist',
+#             'bad request', 'invalid parameter', 'authentication failure',
+#             'instrument does not exist',
+#         )):
+#             return self.skip_message
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             if any(k in err_str for k in ('insufficient', 'balance', 'minimum')):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if 'not found' in err_str or 'cancelled' in err_str:
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ------------------------------------------------------------------
     # Market data
     # ------------------------------------------------------------------
@@ -445,13 +490,14 @@ class OrangexSpotSdk(Base):
             return self.log_error(e)
 
     def get_tickers(self, delay=-1):
-        """No bulk ticker — see get_ticker_note().
+        """No bulk ticker on OrangeX.
 
         OrangeX exposes no all-tickers RPC. The previous implementation
         synthesized a ticker per instrument by fanning out one order-book
         request per symbol (~578 sequential calls = minutes), producing an
-        unusable blocking method. get_tickers now raises; use get_price /
-        get_bid_ask for live data, or MyTrades for the account view.
+        unusable blocking method. get_tickers is declared unsupported and
+        returns the skip sentinel; use get_price / get_bid_ask for live data,
+        or MyTrades for the account view.
         """
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -460,96 +506,14 @@ class OrangexSpotSdk(Base):
                 self.redis_cache.TICKER, self._cache_key(), "")
             if self._is_cache_valid(cache_dict, delay):
                 return cache_dict['value']
-        try:
-            details = self.get_symbol_details(9999)
-            if not self.is_success(details):
-                raise Exception(details)
-            instruments = details.get('result', [])
-            if not isinstance(instruments, list):
-                raise Exception(details)
-            raise NotImplementedError(
-                'OrangeX spot has no bulk ticker; per-instrument fanout of '
-                'order books would block for minutes. Use get_price / '
-                'get_bid_ask per symbol instead.')
-            tickers = []
-            for inst in instruments:
-                if not isinstance(inst, dict):
-                    continue
-                if not inst.get('is_active', False):
-                    continue
-                name = inst.get('instrument_name', '')
-                if not name:
-                    continue
-                ob_resp = self.session_unauth.get_order_book(
-                    {'instrument_name': name, 'depth': 1})
-                bid = 0.0
-                ask = 0.0
-                last = 0.0
-                if self.is_success(ob_resp):
-                    ob_data = ob_resp.get('result', {})
-                    bids = ob_data.get('bids', [])
-                    asks = ob_data.get('asks', [])
-                    if bids:
-                        bid = float(bids[0][0])
-                    if asks:
-                        ask = float(asks[0][0])
-                    if bid and ask:
-                        last = (bid + ask) / 2.0
-                tickers.append({
-                    'instrument_name': name,
-                    'symbol': self._unformat_symbol(name),
-                    'last_price': str(last),
-                    'best_bid_price': str(bid),
-                    'best_ask_price': str(ask),
-                    'stats': {
-                        'high': '0',
-                        'low': '0',
-                        'volume': '0',
-                        'price_change': '0',
-                    },
-                    'timestamp': str(int(datetime.now().timestamp() * 1000)),
-                })
-            result = {'result': tickers}
-            self.redis_cache.save_data(
-                self.redis_cache.TICKER, self._cache_key(), "",
-                result, 9999)
-            return result
-        except Exception as e:
-            return self.log_error(e)
+        # Declared unsupported in EXCHANGE_INFO['unsupported_methods']:
+        # the per-instrument fanout blocked for minutes. Never raises.
+        return self.unsupported_method(current_function)
 
-    def get_ticker_normalize(self, delay=-1):
-        try:
-            raw = self.get_tickers(delay)
-            records = self.unwrap_tickers_response(raw, candidate_paths=[('result',)])
-            normalized = []
-            for r in records:
-                if not isinstance(r, dict):
-                    continue
-                enriched = dict(r)
-                enriched['symbol'] = self._unformat_symbol(
-                    enriched.get('instrument_name', enriched.get('symbol', '')))
-                stats = enriched.get('stats', {}) or {}
-                enriched['highPrice'] = stats.get('high', '0')
-                enriched['lowPrice'] = stats.get('low', '0')
-                enriched['volume'] = stats.get('volume', '0')
-                enriched['priceChangePercent'] = stats.get('price_change', '0')
-                rec = self.normalize_ticker_record(
-                    enriched,
-                    symbol_keys=('symbol',),
-                    last_keys=('last_price', 'lastPrice'),
-                    bid_keys=('best_bid_price', 'bidPrice', 'bid'),
-                    ask_keys=('best_ask_price', 'askPrice', 'ask'),
-                    high_keys=('highPrice',),
-                    low_keys=('lowPrice',),
-                    vol_keys=('volume',),
-                    change_pct_keys=('priceChangePercent',),
-                    ts_keys=('timestamp', 'ts'),
-                )
-                if rec:
-                    normalized.append(rec)
-            return normalized
-        except Exception as e:
-            return self.log_error(e) or []
+    def get_tickers_normalize(self, delay=-1):
+        # The underlying get_tickers is declared unsupported, so the
+        # normalized view has nothing to normalize. Never raises.
+        return self.unsupported_method('get_tickers_normalize')
 
     def get_precision(self, symbol=None, delay=999):
         """Precision map keyed by unified symbol (BTCUSDT).
@@ -977,3 +941,5 @@ class OrangexSpotSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+OrangexSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

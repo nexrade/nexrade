@@ -84,6 +84,8 @@ if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.extended import ExtendedFutureApi
 from nexrade.api.extended.v1.future import (
@@ -166,6 +168,120 @@ NON_RETRYABLE_CODES = frozenset(
 )
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'DEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'false',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        # Numeric codes from NON_RETRYABLE_CODES (see above). Extended nests the
+        # code inside {"status":"ERROR","error":{"code":N}}, so the digits never
+        # reach the message text — the token-anchored numeric keys are the only
+        # thing that can match them. Range keys are spelled out individually:
+        # Base._classify_error matches one key at a time.
+        '1000': (OPERATION_FAILED, TRADE_ERROR),   # asset not found
+        '1001': (OPERATION_FAILED, TRADE_ERROR),   # market not found
+        '1002': (BAD_SYMBOL, GENERAL_ERROR),       # market disabled
+        '1003': (NOT_SUPPORTED, GENERAL_ERROR),    # unsupported interval
+        '1004': (OPERATION_FAILED, GENERAL_ERROR),  # asset not found
+        '1005': (OPERATION_FAILED, GENERAL_ERROR),  # market not found
+        '1008': (OPERATION_FAILED, GENERAL_ERROR),  # client not found
+        '1009': (OPERATION_FAILED, TRADE_ERROR),    # action not allowed
+        '1011': (POST_ONLY_REJECTED, TRADE_ERROR), # post-only refused
+        '1012': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only refused
+        '1013': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only refused
+        '1014': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only refused
+        '1049': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage out of bounds
+        '1050': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage out of bounds
+        '1051': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage imprecise
+        '1052': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage imprecise
+        '1053': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage imprecise
+        '1100': (AUTHENTICATION, GENERAL_ERROR),   # bad Starknet key
+        '1101': (AUTHENTICATION, GENERAL_ERROR),   # Starknet signature rejected
+        '1102': (AUTHENTICATION, GENERAL_ERROR),   # bad vault
+        # 1120-1149: size & price increments, max order value, TP/SL, IOC,
+        # insufficient funds, market-is-reduce-only, loss > equity.
+        '1120': (INVALID_SIZE, TRADE_ERROR),
+        '1121': (INVALID_SIZE, TRADE_ERROR),
+        '1122': (INVALID_SIZE, TRADE_ERROR),
+        '1123': (INVALID_PRICE, TRADE_ERROR),
+        '1124': (INVALID_PRICE, TRADE_ERROR),      # invalid price for the market's movement
+        '1125': (INVALID_PRICE, TRADE_ERROR),
+        '1126': (INVALID_PRICE, TRADE_ERROR),
+        '1127': (INVALID_COST, TRADE_ERROR),       # max order value
+        '1128': (INVALID_PRICE, TRADE_ERROR),      # TP price
+        '1129': (INVALID_PRICE, TRADE_ERROR),      # SL price
+        '1130': (INVALID_PRICE, TRADE_ERROR),
+        '1131': (INVALID_PRICE, TRADE_ERROR),
+        '1132': (INVALID_ORDER, TRADE_ERROR),      # IOC refused
+        '1133': (INVALID_ORDER, TRADE_ERROR),
+        '1134': (INVALID_ORDER, TRADE_ERROR),
+        '1135': (INVALID_ORDER, TRADE_ERROR),
+        '1136': (INVALID_ORDER, TRADE_ERROR),
+        '1137': (INVALID_ORDER, TRADE_ERROR),
+        '1138': (INVALID_ORDER, TRADE_ERROR),
+        '1139': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # insufficient funds
+        '1140': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # insufficient funds
+        '1141': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # market is reduce-only
+        '1142': (INVALID_ORDER, TRADE_ERROR),
+        '1143': (INVALID_ORDER, TRADE_ERROR),
+        '1144': (INVALID_ORDER, TRADE_ERROR),
+        '1145': (INVALID_ORDER, TRADE_ERROR),
+        '1146': (INVALID_ORDER, TRADE_ERROR),
+        '1147': (INVALID_ORDER, TRADE_ERROR),
+        '1148': (INVALID_ORDER, TRADE_ERROR),
+        '1149': (INVALID_ORDER, TRADE_ERROR),
+        '1500': (OPERATION_FAILED, GENERAL_ERROR),  # account not selected
+        # Withdrawal refusals
+        '1600': (OPERATION_FAILED, GENERAL_ERROR),
+        '1601': (OPERATION_FAILED, GENERAL_ERROR),
+        '1602': (OPERATION_FAILED, GENERAL_ERROR),
+        '1604': (OPERATION_FAILED, GENERAL_ERROR),
+        '1605': (OPERATION_FAILED, GENERAL_ERROR),
+        '1607': (OPERATION_FAILED, GENERAL_ERROR),
+        '1608': (OPERATION_FAILED, GENERAL_ERROR),
+        '1650': (OPERATION_FAILED, GENERAL_ERROR),  # vault transfer amount incorrect
+        # Referral refusals
+        '1700': (OPERATION_FAILED, GENERAL_ERROR),
+        '1701': (OPERATION_FAILED, GENERAL_ERROR),
+        '1703': (OPERATION_FAILED, GENERAL_ERROR),
+        '1704': (OPERATION_FAILED, GENERAL_ERROR),
+        # Text keys (message spellings) — broad ones stay LAST.
+        'actionnotallowed': (OPERATION_FAILED, TRADE_ERROR),
+        'disabled_market': (NOT_SUPPORTED, TRADE_ERROR),
+        'expired': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid_fee': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid_leverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'invalid_price': (INVALID_PRICE, TRADE_ERROR),
+        'invalid_qty': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid_value': (OPERATION_FAILED, TRADE_ERROR),
+        'market not found': (OPERATION_FAILED, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'not_enough_funds': (OPERATION_FAILED, TRADE_ERROR),
+        'post_only_failed': (POST_ONLY_REJECTED, TRADE_ERROR),
+        'reduce_only_failed': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        'self_trade_protection': (OPERATION_FAILED, TRADE_ERROR),
+        'unknown_market': (OPERATION_FAILED, TRADE_ERROR),
+    },
+    # Deliberately omitted -> retry: 1006 (application error) and 1010
+    # (maintenance mode) are transient by the venue's own documentation.
+}
+
 class ExtendedFutureSdk(Base):
     """Extended USD-collateral perpetual futures.
 
@@ -194,6 +310,13 @@ class ExtendedFutureSdk(Base):
         self.save_header = config.get('save_header', False)
         self.testnet = config.get('testnet', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self._delays = {
@@ -375,51 +498,50 @@ class ExtendedFutureSdk(Base):
                     return None
         return None
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        # Numeric sentinels are routed FIRST. Callers parse these positions
-        # directly, so a market-data route that hits a permanent rejection
-        # must still read as "no data" — a dict here would blow up the caller
-        # instead of degrading quietly.
-        if func == 'get_price':
-            return 0
-        elif func in ('get_bid_ask', 'get_balance'):
-            return 0, 0
-
-        # Permanent, non-retryable rejections — skip rather than back off and
-        # hammer. Keyed on the documented numeric code: Extended answers a
-        # business failure as {"status":"ERROR","error":{"code":1140,...}}, so
-        # the code is a *nested int*. Substring matching on the message text
-        # never sees it.
-        code = self._error_code(error)
-        err_str = str(error).lower()
-        if code is not None and code in NON_RETRYABLE_CODES:
-            return self.skip_message
-        if any(k in err_str for k in (
-            'not_enough_funds', 'invalid_qty', 'invalid_price', 'invalid_value',
-            'invalid_fee', 'unknown_market', 'disabled_market',
-            'post_only_failed', 'reduce_only_failed', 'actionnotallowed',
-            'invalid_leverage', 'self_trade_protection', 'market not found',
-        )):
-            return self.skip_message
-
-        if func == 'place_order':
-            if any(k in err_str for k in (
-                'insufficient', 'not_enough_funds', 'minimum', 'expired',
-            )):
-                return self.skip_message
-
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         # Numeric sentinels are routed FIRST. Callers parse these positions
+#         # directly, so a market-data route that hits a permanent rejection
+#         # must still read as "no data" — a dict here would blow up the caller
+#         # instead of degrading quietly.
+#         if func == 'get_price':
+#             return 0
+#         elif func in ('get_bid_ask', 'get_balance'):
+#             return 0, 0
+#
+#         # Permanent, non-retryable rejections — skip rather than back off and
+#         # hammer. Keyed on the documented numeric code: Extended answers a
+#         # business failure as {"status":"ERROR","error":{"code":1140,...}}, so
+#         # the code is a *nested int*. Substring matching on the message text
+#         # never sees it.
+#         code = self._error_code(error)
+#         err_str = str(error).lower()
+#         if code is not None and code in NON_RETRYABLE_CODES:
+#             return self.skip_message
+#         if any(k in err_str for k in (
+#             'not_enough_funds', 'invalid_qty', 'invalid_price', 'invalid_value',
+#             'invalid_fee', 'unknown_market', 'disabled_market',
+#             'post_only_failed', 'reduce_only_failed', 'actionnotallowed',
+#             'invalid_leverage', 'self_trade_protection', 'market not found',
+#         )):
+#             return self.skip_message
+#
+#         if func == 'place_order':
+#             if any(k in err_str for k in (
+#                 'insufficient', 'not_enough_funds', 'minimum', 'expired',
+#             )):
+#                 return self.skip_message
+#
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ------------------------------------------------------------------
     # Market data
     # ------------------------------------------------------------------
@@ -727,7 +849,7 @@ class ExtendedFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """All perpetual tickers in the unified nexrade schema."""
         try:
             raw = self.get_tickers(delay)
@@ -1658,3 +1780,5 @@ class ExtendedFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+ExtendedFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

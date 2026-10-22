@@ -13,7 +13,7 @@ from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
 
 # ── Unified ticker schema ─────────────────────────────────────────────────────
-# Every spot SDK's `get_ticker_normalize()` returns a list of dicts whose
+# Every spot SDK's `get_tickers_normalize()` returns a list of dicts whose
 # keys come from `_UNIFIED_TICKER_KEYS`. The values are coerced to the
 # canonical Python types (float / int / str). Missing fields become 0.
 _UNIFIED_TICKER_KEYS: Tuple[str, ...] = (

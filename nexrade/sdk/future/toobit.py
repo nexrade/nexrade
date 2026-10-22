@@ -11,6 +11,8 @@ from typing import Any, Dict
 from datetime import datetime
 import random
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.toobit import ToobitFutureApi
 from nexrade.utils import common
@@ -33,6 +35,47 @@ _ACTIVE_STATUSES = ('PENDING_NEW', 'NEW', 'PARTIALLY_FILLED', 'FILLED',
 _TERMINAL_STATUSES = ('REJECTED', 'CANCELED', 'EXPIRED', 'PENDING_CANCEL',
                       'ORDER_REJECTED', 'ORDER_CANCELED', 'ORDER_FAILED')
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _INTERVAL_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'is insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'margin': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'min_notional': (OPERATION_FAILED, TRADE_ERROR),
+        'notional': (OPERATION_FAILED, TRADE_ERROR),
+        'over the maximum': (INVALID_SIZE, TRADE_ERROR),
+        'precision is over': (OPERATION_FAILED, TRADE_ERROR),
+        'unknown order': (ORDER_NOT_FOUND, TRADE_ERROR),
+        '-1007': (OPERATION_FAILED, TRADE_ERROR),
+        '-1008': (OPERATION_FAILED, TRADE_ERROR),
+        '-1013': (OPERATION_FAILED, TRADE_ERROR),
+        '-1111': (OPERATION_FAILED, TRADE_ERROR),
+        '-2011': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2013': (OPERATION_FAILED, TRADE_ERROR),
+        '-2019': (OPERATION_FAILED, TRADE_ERROR),
+        '-40003': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
 
 class ToobitFutureSdk(Base):
     """Toobit USDT-M futures SDK.
@@ -64,6 +107,13 @@ class ToobitFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -141,52 +191,51 @@ class ToobitFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        err = str(error).lower()
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            # Permanent rejections must return skip_message so
-            # loop_order_limit/loop_order_fill stop retrying:
-            #   -1013 filter failures (LOT_SIZE / PRICE_FILTER / MIN_NOTIONAL)
-            #   -1111 precision over max for this asset
-            #   -2019 margin insufficient        -40003 insufficient balance
-            #   -1008 risk limit / reduce-only style rejections
-            for code in ('-1013', '-1111', '-1008', '-2019', '-40003'):
-                if code in err:
-                    return self.skip_message
-            if 'insufficient' in err:
-                return self.skip_message
-            if 'margin' in err and 'is insufficient' in err:
-                return self.skip_message
-            if 'less than the minimum' in err or 'min_notional' in err:
-                return self.skip_message
-            if 'precision is over' in err or 'over the maximum' in err:
-                return self.skip_message
-            if 'notional' in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            # Order already filled/canceled — treat as "nothing to do".
-            for code in ('-2011', '-2013', '-1007'):
-                if code in err:
-                    return self.skip_message
-            if 'unknown order' in err or 'does not exist' in err:
-                return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         err = str(error).lower()
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             # Permanent rejections must return skip_message so
+#             # loop_order_limit/loop_order_fill stop retrying:
+#             #   -1013 filter failures (LOT_SIZE / PRICE_FILTER / MIN_NOTIONAL)
+#             #   -1111 precision over max for this asset
+#             #   -2019 margin insufficient        -40003 insufficient balance
+#             #   -1008 risk limit / reduce-only style rejections
+#             for code in ('-1013', '-1111', '-1008', '-2019', '-40003'):
+#                 if code in err:
+#                     return self.skip_message
+#             if 'insufficient' in err:
+#                 return self.skip_message
+#             if 'margin' in err and 'is insufficient' in err:
+#                 return self.skip_message
+#             if 'less than the minimum' in err or 'min_notional' in err:
+#                 return self.skip_message
+#             if 'precision is over' in err or 'over the maximum' in err:
+#                 return self.skip_message
+#             if 'notional' in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             # Order already filled/canceled — treat as "nothing to do".
+#             for code in ('-2011', '-2013', '-1007'):
+#                 if code in err:
+#                     return self.skip_message
+#             if 'unknown order' in err or 'does not exist' in err:
+#                 return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── Market data ───────────────────────────────────────────────────────────
 
     def get_price(self, symbol, is_ask=True, delay=-1):
@@ -514,7 +563,7 @@ class ToobitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """24hr futures tickers in the unified schema.
 
         Toobit's compact keys mostly match the shared
@@ -1126,3 +1175,5 @@ class ToobitFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+ToobitFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

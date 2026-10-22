@@ -14,6 +14,8 @@ import random
 from nexrade.api.kraken.v0.spot import KrakenSpotApi
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.utils import common
 
@@ -23,6 +25,48 @@ _TIMEFRAME_MAP = {
     '1m': 1, '5m': 5, '15m': 15, '30m': 30,
     '1h': 60, '4h': 240,
     '1d': 1440, '1w': 10080, '15d': 21600,
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'Insufficient funds': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Invalid arguments': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid asset pair': (OPERATION_FAILED, TRADE_ERROR),
+        'Unknown order': (ORDER_NOT_FOUND, TRADE_ERROR),
+            # derived labels (skip on match):
+        'EAPI:Invalid key': (AUTHENTICATION, GENERAL_ERROR),
+        'EFunding:Invalid amount': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'EFunding:No funding method': (INVALID_ORDER, TRADE_ERROR),
+        'EFunding:Unknown asset': (BAD_SYMBOL, GENERAL_ERROR),
+        'EGeneral:Invalid arguments': (INVALID_ORDER, TRADE_ERROR),
+        'EGeneral:Invalid arguments:price': (INVALID_ORDER, TRADE_ERROR),
+        'EGeneral:Permission denied': (PERMISSION_DENIED, GENERAL_ERROR),
+        'EOrder:Insufficient funds': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'EOrder:Invalid price:Invalid price argument': (INVALID_ORDER, TRADE_ERROR),
+        'EOrder:Order minimum not met': (INVALID_ORDER, TRADE_ERROR),
+        'EOrder:Unknown order': (INVALID_ORDER, TRADE_ERROR),
+        'EQuery:Invalid asset pair': (BAD_SYMBOL, GENERAL_ERROR),
+        'EQuery:Unknown asset': (BAD_SYMBOL, GENERAL_ERROR),
+        'ESession:Invalid session': (AUTHENTICATION, GENERAL_ERROR),
+        'ETrade:User Locked': (AUTHENTICATION, GENERAL_ERROR),
+},
 }
 
 class KrakenSpotSdk(Base):
@@ -40,6 +84,13 @@ class KrakenSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -98,46 +149,45 @@ class KrakenSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0,0
-        elif func == 'get_klines':
-            err = str(error).lower()
-            if "invalid asset pair" in err:
-                return self.skip_message
-        elif func == 'place_order':
-            if "Insufficient funds" in str(error):
-                return self.skip_message
-            if "Invalid arguments" in str(error):
-                return self.skip_message
-            if "Invalid nonce" in str(error):
-                # Nonce collision is transient — sleep briefly then return
-                # error_message so retry loops (open_buy/open_sell) re-fire
-                # with a fresh monotonic nonce instead of silently skipping.
-                sleep(0.25)
-                return self.error_message
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            if "Invalid nonce" in str(error):
-                sleep(0.25)
-                return self.error_message
-            if "Unknown order" in str(error):
-                return self.skip_message
-        
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0,0
+#         elif func == 'get_klines':
+#             err = str(error).lower()
+#             if "invalid asset pair" in err:
+#                 return self.skip_message
+#         elif func == 'place_order':
+#             if "Insufficient funds" in str(error):
+#                 return self.skip_message
+#             if "Invalid arguments" in str(error):
+#                 return self.skip_message
+#             if "Invalid nonce" in str(error):
+#                 # Nonce collision is transient — sleep briefly then return
+#                 # error_message so retry loops (open_buy/open_sell) re-fire
+#                 # with a fresh monotonic nonce instead of silently skipping.
+#                 sleep(0.25)
+#                 return self.error_message
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             if "Invalid nonce" in str(error):
+#                 sleep(0.25)
+#                 return self.error_message
+#             if "Unknown order" in str(error):
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
 
         if symbol==None:
@@ -569,7 +619,7 @@ class KrakenSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -854,7 +904,7 @@ self._user_key(''),
           
             symbol = self.reformat_symbol(symbol)
             # if not isinstance(order_list, str):
-            #     order_list = json.dumps(order_list, separators=(',', ':'))
+            #     order_list = orjson.dumps(order_list)
             response = self.session_auth.batch_order({'orders': order_list,'pair':symbol})
             
             if not self.is_success(response):
@@ -1103,7 +1153,8 @@ if __name__ == "__main__":
     import numpy as np
     
     import json
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['KRAKEN_MAIN']
+    import orjson
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['KRAKEN_MAIN']
    
     spot_client =KrakenSpotSdk({
         'api_key':  account_api['API_KEY'],
@@ -1122,3 +1173,5 @@ if __name__ == "__main__":
     print (spot_client.get_account_wallet())
     print (orderbook)
     print (spot_client.session_auth.get_withdrawal_methods({}))
+
+KrakenSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -24,31 +24,31 @@ class Supertrend:
         self.multiplier = multiplier
 
     def _calculate_atr(self, klines, start_idx):
-        """Calculate ATR up to given index"""
+        """Return the Wilder-smoothed ATR up to ``start_idx``.
+
+        O(1) when ``calculate()`` has precomputed the ATR series (the
+        normal path); falls back to the O(n) recompute only when called
+        standalone. The series is cached on the instance so repeated calls
+        during a single ``calculate()`` are free.
+        """
+        cached = getattr(self, '_atr_series', None)
+        if cached is not None and 0 <= start_idx < len(cached):
+            return cached[start_idx]
+        # Standalone fallback (original O(n) behaviour).
         if start_idx < self.period:
             return 0
-
         true_ranges = []
         for i in range(1, start_idx + 1):
             high = float(klines[i][2])
             low = float(klines[i][3])
             prev_close = float(klines[i - 1][4])
-
-            tr = max(
-                high - low,
-                abs(high - prev_close),
-                abs(low - prev_close)
-            )
+            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
             true_ranges.append(tr)
-
         if len(true_ranges) < self.period:
             return 0
-
-        # Calculate smoothed ATR
         atr = sum(true_ranges[:self.period]) / self.period
         for i in range(self.period, len(true_ranges)):
             atr = ((atr * (self.period - 1)) + true_ranges[i]) / self.period
-
         return atr
 
     def calculate(self, klines):
@@ -63,6 +63,26 @@ class Supertrend:
         """
         if not klines or len(klines) < self.period + 1:
             return []
+
+        # Precompute the Wilder-smoothed ATR for every bar in O(n) so the
+        # main loop (and ``_calculate_atr``) are O(1) per bar instead of
+        # O(n) -- the previous implementation was O(n^2) overall.
+        n = len(klines)
+        true_ranges = [0.0] * n
+        for i in range(1, n):
+            high = float(klines[i][2])
+            low = float(klines[i][3])
+            prev_close = float(klines[i - 1][4])
+            true_ranges[i] = max(high - low, abs(high - prev_close),
+                                 abs(low - prev_close))
+        atr_series = [0.0] * n
+        if n - 1 >= self.period:
+            atr = sum(true_ranges[1:self.period + 1]) / self.period
+            atr_series[self.period] = atr
+            for i in range(self.period + 1, n):
+                atr = ((atr * (self.period - 1)) + true_ranges[i]) / self.period
+                atr_series[i] = atr
+        self._atr_series = atr_series
 
         result = []
         supertrend = 0

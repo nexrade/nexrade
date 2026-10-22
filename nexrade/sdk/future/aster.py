@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 import random
 import re
@@ -34,6 +36,61 @@ _ACTIVE_STATUSES = ('NEW', 'PARTIALLY_FILLED', 'FILLED')
 _TERMINAL_STATUSES = ('REJECTED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH')
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'DEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'false',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'min_notional': (OPERATION_FAILED, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'position is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'position size': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'precision is over': (OPERATION_FAILED, TRADE_ERROR),
+        'reduce only': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        'reduceonly': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        'unknown order': (ORDER_NOT_FOUND, TRADE_ERROR),
+        '-1013': (OPERATION_FAILED, TRADE_ERROR),
+        '-1106': (OPERATION_FAILED, TRADE_ERROR),
+        '-1111': (OPERATION_FAILED, TRADE_ERROR),
+        '-2011': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2013': (OPERATION_FAILED, TRADE_ERROR),
+        '-2018': (OPERATION_FAILED, TRADE_ERROR),
+        '-2019': (OPERATION_FAILED, TRADE_ERROR),
+        '-2022': (OPERATION_FAILED, TRADE_ERROR),
+        '-2029': (OPERATION_FAILED, TRADE_ERROR),
+        '-4001': (AUTHENTICATION, TRADE_ERROR),
+        '-4013': (AUTHENTICATION, TRADE_ERROR),
+        '-4014': (AUTHENTICATION, TRADE_ERROR),
+        '-4015': (AUTHENTICATION, TRADE_ERROR),
+        '-4061': (OPERATION_FAILED, TRADE_ERROR),
+        '-4062': (OPERATION_FAILED, TRADE_ERROR),
+        '-4131': (OPERATION_FAILED, TRADE_ERROR),
+        '-4164': (OPERATION_FAILED, TRADE_ERROR),
+        '-5018': (OPERATION_FAILED, TRADE_ERROR),
+        '-5050': (OPERATION_FAILED, TRADE_ERROR),
+        
+    },
+}
+
 class AsterFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -52,6 +109,13 @@ class AsterFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
 
@@ -108,86 +172,85 @@ class AsterFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        err = str(error).lower()
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            # Match on the numeric error CODE, not the message text: Aster
-            # rewords messages across API versions the same way Binance does,
-            # and a permanent rejection misclassified as retryable makes
-            # `loop_order_limit` / `loop_order_fill` spin forever.
-            #   -1013 filter failure (PRICE_FILTER / MIN_NOTIONAL / LOT_SIZE)
-            #   -1106 unexpected parameter (timeInForce on a MARKET order)
-            #   -1111 precision over the maximum for this asset
-            #   -2018 balance insufficient      -2019 margin insufficient
-            #   -2022 ReduceOnly order rejected
-            #   -4061 position side doesn't match user's setting
-            #   -4062 invalid or improper reduceOnly value
-            #   -4131 counterparty best price does not meet PERCENT_PRICE
-            #   -4164 order's notional below the minimum
-            #   -4013 order price exceeds the PRICE_FILTER ceiling
-            #   -4014 PRICE_NOT_INCREASED_BY_TICK_SIZE -- the price is not an
-            #     exact multiple of PRICE_FILTER.tickSize. Retrying the SAME
-            #     price cannot help; it is wrong by construction because the
-            #     caller rounded to `pricePrecision` (which disagrees with
-            #     tickSize on ~92% of Aster contracts) instead of the tick.
-            #   -4015 client order id too long
-            #   -5050 DEPOSIT_REQUIRED -- the account has never deposited; no
-            #     amount of retrying fixes it, it needs a human to fund the
-            #     account. Left out, a bot looped every 180s would sleep and
-            #     re-place the same doomed request indefinitely.
-            #   -2029 is NOT in Aster's published V3 error table (the table
-            #     jumps -2028 MIN_LEVERAGE_RATIO -> -2031
-            #     INVALID_BUILDER_PARAMETER); it was added as a defensive
-            #     entry for a rejection the venue has been seen to emit that
-            #     is not yet documented.
-            #     Keeping an undocumented code here is safe: the check below
-            #     is a substring match on the error text, and "-2029" does
-            #     not appear as a substring of any documented code ("-2028"
-            #     and "-2031" both differ from it) nor of a price/quantity.
-            for code in ('-1013', '-1106', '-1111', '-2013', '-2018', '-2019',
-                         '-2022', '-4013', '-4014', '-4015', '-4061', '-4062',
-                         '-4131', '-4164', '-5050', '-5018', '-2029'):
-                if code in err:
-                    return self.skip_message
-            # Message fallbacks for wording that has no stable code.
-            if 'insufficient' in err:
-                return self.skip_message
-            if 'position size' in err:
-                return self.skip_message
-            if 'reduceonly' in err or 'reduce only' in err:
-                return self.skip_message
-            if 'position is zero' in err or 'no position' in err:
-                return self.skip_message
-            if 'less than the minimum' in err or 'min_notional' in err:
-                return self.skip_message
-            if 'precision is over' in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders', 'cancel_all_orders'):
-            #   -2011 unknown order sent    -2013 order does not exist
-            for code in ('-2011', '-2013'):
-                if code in err:
-                    return self.skip_message
-            if 'not found' in err or 'unknown order' in err or 'does not exist' in err:
-                return self.skip_message
-
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         err = str(error).lower()
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             # Match on the numeric error CODE, not the message text: Aster
+#             # rewords messages across API versions the same way Binance does,
+#             # and a permanent rejection misclassified as retryable makes
+#             # `loop_order_limit` / `loop_order_fill` spin forever.
+#             #   -1013 filter failure (PRICE_FILTER / MIN_NOTIONAL / LOT_SIZE)
+#             #   -1106 unexpected parameter (timeInForce on a MARKET order)
+#             #   -1111 precision over the maximum for this asset
+#             #   -2018 balance insufficient      -2019 margin insufficient
+#             #   -2022 ReduceOnly order rejected
+#             #   -4061 position side doesn't match user's setting
+#             #   -4062 invalid or improper reduceOnly value
+#             #   -4131 counterparty best price does not meet PERCENT_PRICE
+#             #   -4164 order's notional below the minimum
+#             #   -4013 order price exceeds the PRICE_FILTER ceiling
+#             #   -4014 PRICE_NOT_INCREASED_BY_TICK_SIZE -- the price is not an
+#             #     exact multiple of PRICE_FILTER.tickSize. Retrying the SAME
+#             #     price cannot help; it is wrong by construction because the
+#             #     caller rounded to `pricePrecision` (which disagrees with
+#             #     tickSize on ~92% of Aster contracts) instead of the tick.
+#             #   -4015 client order id too long
+#             #   -5050 DEPOSIT_REQUIRED -- the account has never deposited; no
+#             #     amount of retrying fixes it, it needs a human to fund the
+#             #     account. Left out, a bot looped every 180s would sleep and
+#             #     re-place the same doomed request indefinitely.
+#             #   -2029 is NOT in Aster's published V3 error table (the table
+#             #     jumps -2028 MIN_LEVERAGE_RATIO -> -2031
+#             #     INVALID_BUILDER_PARAMETER); it was added as a defensive
+#             #     entry for a rejection the venue has been seen to emit that
+#             #     is not yet documented.
+#             #     Keeping an undocumented code here is safe: the check below
+#             #     is a substring match on the error text, and "-2029" does
+#             #     not appear as a substring of any documented code ("-2028"
+#             #     and "-2031" both differ from it) nor of a price/quantity.
+#             for code in ('-1013', '-1106', '-1111', '-2013', '-2018', '-2019',
+#                          '-2022', '-4013', '-4014', '-4015', '-4061', '-4062',
+#                          '-4131', '-4164', '-5050', '-5018', '-2029'):
+#                 if code in err:
+#                     return self.skip_message
+#             # Message fallbacks for wording that has no stable code.
+#             if 'insufficient' in err:
+#                 return self.skip_message
+#             if 'position size' in err:
+#                 return self.skip_message
+#             if 'reduceonly' in err or 'reduce only' in err:
+#                 return self.skip_message
+#             if 'position is zero' in err or 'no position' in err:
+#                 return self.skip_message
+#             if 'less than the minimum' in err or 'min_notional' in err:
+#                 return self.skip_message
+#             if 'precision is over' in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders', 'cancel_all_orders'):
+#             #   -2011 unknown order sent    -2013 order does not exist
+#             for code in ('-2011', '-2013'):
+#                 if code in err:
+#                     return self.skip_message
+#             if 'not found' in err or 'unknown order' in err or 'does not exist' in err:
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def get_symbol_details(self, delay=-1):
         """Get exchange information (all symbols)"""
         if delay > 0:
@@ -407,7 +470,7 @@ class AsterFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Get normalized tickers for all symbols"""
         try:
             raw = self.get_tickers(delay)
@@ -1111,3 +1174,5 @@ class AsterFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+AsterFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

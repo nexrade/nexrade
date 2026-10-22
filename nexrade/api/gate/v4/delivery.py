@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import requests
 import hmac
@@ -76,7 +77,7 @@ class GateDeliveryApi:
                 url_query_string = urlencode(params, safe='')
         else:
             # For other requests (POST, PUT), convert params to JSON string
-            payload_string = json.dumps(params, separators=(',', ':')) if params else ''
+            payload_string = orjson.dumps(params).decode('utf-8') if params else ''
 
         # Create hash of the payload (for any request method)
         m = hashlib.sha512()

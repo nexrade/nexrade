@@ -2,6 +2,8 @@ import time
 import requests
 from typing import Any, Dict
 
+import pyureq
+
 class GeckoTerminalApi:
     def __init__(self, api_key=None, timeout=20, scraping=requests, proxies=None):
         self.api_key = api_key
@@ -9,6 +11,9 @@ class GeckoTerminalApi:
         self.proxies = proxies or {}
         self.base_url = 'https://api.geckoterminal.com/api/v2'
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def public_request(self, method, path, params=None):
         """
@@ -22,7 +27,7 @@ class GeckoTerminalApi:
         }
         if self.api_key:
             headers['Authorization'] = f'Bearer {self.api_key}'
-            response = requests.request(method, url, headers=headers, params=params, timeout=self.timeout, proxies=self.proxies)
+            response = self.session.request(method, url, headers=headers, params=params, timeout=self.timeout, proxies=self.proxies)
         else:
             response = self.scraping.request(method, url, headers=headers, params=params, timeout=self.timeout)
             # self.scraping.close()

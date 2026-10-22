@@ -37,7 +37,10 @@ mcporter auth gate-mcp        # browser opens -> log in to Gate -> authorize
 
 """
 import json
+import orjson
 import requests
+
+import pyureq
 
 
 class GateAgentApi:
@@ -57,6 +60,9 @@ class GateAgentApi:
         self.save_header = save_header
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        # Every MCP call carries the OAuth bearer token, so authenticated
+        # traffic rides the pyureq session (repo-wide pattern).
+        self.session = pyureq.Session()
         self.session_id = None
         self.server_info = None
         self._req_id = 0
@@ -80,7 +86,7 @@ class GateAgentApi:
         return h
 
     def _post(self, message):
-        resp = self.scraping.post(
+        resp = self.session.post(
             self.base_url, json=message, headers=self._headers(),
             timeout=self.timeout, proxies=self.proxies,
         )
@@ -107,7 +113,7 @@ class GateAgentApi:
                 if not payload:
                     continue
                 try:
-                    msg = json.loads(payload)
+                    msg = orjson.loads(payload)
                 except Exception:
                     continue
                 if isinstance(msg, dict) and ("result" in msg or "error" in msg):
@@ -180,7 +186,7 @@ class GateAgentApi:
             if isinstance(block, dict) and block.get("type") == "text":
                 text += block.get("text", "")
         try:
-            return is_error, json.loads(text) if text else {}
+            return is_error, orjson.loads(text) if text else {}
         except Exception:
             return is_error, text
 

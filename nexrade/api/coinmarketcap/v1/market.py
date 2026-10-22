@@ -2,6 +2,8 @@ import time
 import requests
 from typing import Any, Dict
 
+import pyureq
+
 class CoinMarketCapApi:
     def __init__(self, api_key=None, timeout=20, scraping=requests, proxies=None):
         self.api_key = api_key
@@ -10,6 +12,9 @@ class CoinMarketCapApi:
         self.base_url = 'https://pro-api.coinmarketcap.com'
         self.private_url = 'https://api.coinmarketcap.com/data-api'
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def public_request(self, method, path, params=None, base_url=None):
         """
@@ -37,11 +42,11 @@ class CoinMarketCapApi:
             'Accept': 'application/json'
         }
         
-        response = requests.request(
-            method, 
-            url, 
+        response = self.session.request(
+            method,
+            url,
             headers=headers,
-            params=params, 
+            params=params,
             timeout=self.timeout,
             proxies=self.proxies
         )

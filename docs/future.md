@@ -195,7 +195,7 @@ these but may have minor signature differences.
 | `get_klines` | `(symbol, timeframe='1m', start=None, end=None, limit=1000)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw klines array from exchange |
 | `get_kline_normalize` | `(symbol, timeframe='1m', start_time=None, end_time=None, limit=200)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | 8-field canonical kline shape — see [indicators.md](indicators.md) |
 | `get_tickers` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw tickers list/dict from exchange |
-| `get_ticker_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Unified 24h ticker schema |
+| `get_tickers_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Unified 24h ticker schema |
 | `get_symbol_details` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw symbol info from exchange |
 | `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Per-symbol precision map (same shape as spot) |
 

@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from time import sleep
 from typing import Any, Dict
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.coinw import CoinWSpotApi
 from nexrade.utils import common
@@ -45,6 +47,49 @@ _TERMINAL_STATUSES = (_ORDER_FILLED, _ORDER_CANCELLED)
 # kline `date` is a plain UTC epoch-ms.
 _TRADE_TZ_OFFSET_MS = 8 * 3600 * 1000
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'open_buy': (OPERATION_FAILED, TRADE_ERROR),
+        'open_sell': (OPERATION_FAILED, TRADE_ERROR),
+            # venue-doc labels:
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'param': (INVALID_ORDER, TRADE_ERROR),
+        'too small': (INVALID_SIZE, TRADE_ERROR),
+        'too large': (INVALID_SIZE, TRADE_ERROR),
+        'below': (INVALID_PRICE, TRADE_ERROR),
+        'greater than': (INVALID_SIZE, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'must be': (OPERATION_FAILED, TRADE_ERROR),
+        'not support': (NOT_SUPPORTED, GENERAL_ERROR),
+        'not allow': (PERMISSION_DENIED, GENERAL_ERROR),
+        'frozen': (PERMISSION_DENIED, GENERAL_ERROR),
+        'closed': (OPERATION_FAILED, TRADE_ERROR),
+        'cancel': (OPERATION_FAILED, CANCEL_ERROR),
+        'exceed': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid': (INVALID_ORDER, TRADE_ERROR),
+},
+}
 
 class CoinwSpotSdk(Base):
     """CoinW spot SDK.
@@ -92,6 +137,13 @@ class CoinwSpotSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self._delays = {
@@ -190,30 +242,29 @@ class CoinwSpotSdk(Base):
         )
         return any(p in text for p in patterns)
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders', 'open_buy', 'open_sell'):
-            if self._is_non_retryable(error):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if self._is_non_retryable(error):
-                return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders', 'open_buy', 'open_sell'):
+#             if self._is_non_retryable(error):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if self._is_non_retryable(error):
+#                 return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     @staticmethod
     def _status(order):
         """Normalise the order status to a string ('1'..'4')."""
@@ -429,7 +480,7 @@ class CoinwSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """24h tickers in the unified schema (empty list on error).
 
         The feed has no open price, so it is derived from last + the 24h
@@ -1068,3 +1119,4 @@ class CoinwSpotSdk(Base):
 if __name__ == "__main__":
     import env
 
+CoinwSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

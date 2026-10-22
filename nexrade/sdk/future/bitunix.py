@@ -14,6 +14,8 @@ from datetime import datetime
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.bitunix import BitunixFutureApi
 from nexrade.utils import common
@@ -54,6 +56,81 @@ _NON_RETRYABLE_CODES = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    # Numeric keys = _NON_RETRYABLE_CODES (see above); meanings per the official
+    # open-api repo (Demo/Python/error_codes.py).
+    'exceptions': {
+        # General (1000x)
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),   # Forbidden (account/IP-level)
+        '10002': (INVALID_ORDER, GENERAL_ERROR),     # Parameter Error
+        '10003': (AUTHENTICATION, GENERAL_ERROR),    # api-key can't be empty
+        '10004': (PERMISSION_DENIED, GENERAL_ERROR), # ip not in the apikey whitelist
+        '10008': (INVALID_ORDER, GENERAL_ERROR),     # {value} does not comply with the rule
+        # Market (2000x)
+        '20001': (BAD_SYMBOL, GENERAL_ERROR),        # Market not exists
+        '20002': (RISK_LIMIT_EXCEEDED, TRADE_ERROR), # positions beyond the open limit
+        '20003': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # Insufficient balance
+        '20004': (PERMISSION_DENIED, GENERAL_ERROR), # Insufficient Trader
+        '20005': (INVALID_LEVERAGE, TRADE_ERROR),    # Invalid leverage
+        '20006': (INVALID_LEVERAGE, TRADE_ERROR),    # can't change leverage with open orders
+        '20007': (ORDER_NOT_FOUND, CANCEL_ERROR),    # Order not found
+        '20008': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # Insufficient amount
+        '20009': (OPERATION_FAILED, TRADE_ERROR),    # position mode locked by open positions
+        '20011': (PERMISSION_DENIED, GENERAL_ERROR), # Account not allowed to trade
+        '20012': (PERMISSION_DENIED, GENERAL_ERROR), # This futures does not allow trading
+        '20015': (PERMISSION_DENIED, GENERAL_ERROR), # This futures is not supported
+        '20016': (OPERATION_FAILED, GENERAL_ERROR),  # (no published meaning; kept from the set)
+        # Trading (300xx)
+        '30001': (INVALID_PRICE, TRADE_ERROR),       # order price may immediately liquidate
+        '30002': (INVALID_PRICE, TRADE_ERROR),       # Price below liquidated price
+        '30003': (INVALID_PRICE, TRADE_ERROR),       # Price above liquidated price
+        '30004': (POSITION_NOT_FOUND, TRADE_ERROR),  # Position not exist
+        '30013': (INVALID_SIZE, TRADE_ERROR),        # Exceeded max order quantity
+        '30014': (INVALID_PRICE, TRADE_ERROR),       # Max Buy Order Price
+        '30015': (INVALID_PRICE, TRADE_ERROR),       # Mini Sell Order Price
+        '30016': (INVALID_SIZE, TRADE_ERROR),        # qty should be larger than
+        '30017': (INVALID_SIZE, TRADE_ERROR),        # qty below the minimum
+        '30018': (REDUCE_ONLY_REJECTED, TRADE_ERROR), # no position for a reduce-only order
+        '30019': (REDUCE_ONLY_REJECTED, TRADE_ERROR), # reduce-only same direction as position
+        '30039': (INVALID_SIZE, TRADE_ERROR),        # qty greater than the max order qty
+        '30040': (PERMISSION_DENIED, TRADE_ERROR),   # Futures trading prohibited
+        '30042': (OPERATION_FAILED, TRADE_ERROR),    # Client ID duplicate
+        # Text keys — broad ones LAST so the numeric keys above match first.
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'balance is not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'exceed': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'position not exist': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'reduce-only': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+    },
+}
+
 class BitunixFutureSdk(Base):
     """Bitunix USDT-M perpetual futures SDK (fapi.bitunix.com).
 
@@ -91,6 +168,13 @@ class BitunixFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -162,44 +246,43 @@ class BitunixFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        err_str = str(error).lower()
-
-        # Non-retryable error patterns
-        if any(code in str(error) for code in (
-            'insufficient balance', 'balance is not enough', 'position not exist',
-            'no position', 'order not found', '20003', '20007', '30004', '30018'
-        )):
-            return self.skip_message
-
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            if any(s in err_str for s in (
-                'insufficient', 'balance', 'minimum', 'exceed', 'not exist',
-                'reduce-only', 'position'
-            )):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if 'not found' in err_str or 'canceled' in err_str or '20007' in str(error):
-                return self.skip_message
-
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         err_str = str(error).lower()
+#
+#         # Non-retryable error patterns
+#         if any(code in str(error) for code in (
+#             'insufficient balance', 'balance is not enough', 'position not exist',
+#             'no position', 'order not found', '20003', '20007', '30004', '30018'
+#         )):
+#             return self.skip_message
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             if any(s in err_str for s in (
+#                 'insufficient', 'balance', 'minimum', 'exceed', 'not exist',
+#                 'reduce-only', 'position'
+#             )):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if 'not found' in err_str or 'canceled' in err_str or '20007' in str(error):
+#                 return self.skip_message
+#
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def _clamp_depth_limit(self, limit):
         """Clamp caller limit to Bitunix's strict gear enum: 1, 5, 15, 50, or 'max'."""
         try:
@@ -479,7 +562,7 @@ class BitunixFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade schema."""
         try:
             raw = self.get_tickers(delay)
@@ -1208,3 +1291,5 @@ if __name__ == "__main__":
     sdk = BitunixFutureSdk({'enable_cache': False, 'is_show_error': True})
     print(sdk.get_price('BTCUSDT'))
     print(sdk.get_bid_ask('BTCUSDT'))
+
+BitunixFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

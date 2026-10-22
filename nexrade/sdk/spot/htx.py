@@ -11,6 +11,8 @@ from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -25,6 +27,96 @@ _TIMEFRAME_MAP = {
     '1d': '1day', '1w': '1week', '1M': '1mon',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'account balance insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'incorrect order state': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'order amount precision error': (INVALID_SIZE, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order total cannot be lower than': (OPERATION_FAILED, TRADE_ERROR),
+        'order total cannot be lower than: 10 usdt': (OPERATION_FAILED, TRADE_ERROR),
+        'order-limitorder-price-max-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-price-sell-max-error': (INVALID_ORDER, TRADE_ERROR),
+        'the price cannot be lower than': (INVALID_PRICE, TRADE_ERROR),
+        'trade account balance is not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+            # derived labels (skip on match):
+        '1003': (AUTHENTICATION, GENERAL_ERROR),
+        '1010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '1013': (BAD_SYMBOL, GENERAL_ERROR),
+        '1017': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '1034': (INVALID_ORDER, TRADE_ERROR),
+        '1036': (INVALID_ORDER, TRADE_ERROR),
+        '1039': (INVALID_ORDER, TRADE_ERROR),
+        '1041': (INVALID_ORDER, TRADE_ERROR),
+        '1047': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '1048': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '1051': (INVALID_ORDER, TRADE_ERROR),
+        '1061': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '1066': (BAD_SYMBOL, GENERAL_ERROR),
+        '1067': (INVALID_ORDER, TRADE_ERROR),
+        '1094': (INVALID_ORDER, TRADE_ERROR),
+        '1220': (PERMISSION_DENIED, GENERAL_ERROR),
+        '1303': (INVALID_ORDER, TRADE_ERROR),
+        '1461': (INVALID_ORDER, TRADE_ERROR),
+        '4007': (INVALID_ORDER, TRADE_ERROR),
+        '403': (AUTHENTICATION, GENERAL_ERROR),
+        'account-frozen-balance-insufficient-error': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'API key has no permission': (PERMISSION_DENIED, GENERAL_ERROR),
+        'api-not-support-temp-addr': (PERMISSION_DENIED, GENERAL_ERROR),
+        'api-signature-check-failed': (AUTHENTICATION, GENERAL_ERROR),
+        'api-signature-not-valid': (AUTHENTICATION, GENERAL_ERROR),
+        'bad-request': (INVALID_ORDER, TRADE_ERROR),
+        'base-currency-chain-error': (INVALID_ORDER, TRADE_ERROR),
+        'base-date-limit-error': (INVALID_ORDER, TRADE_ERROR),
+        'base-record-invalid': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'base-symbol-error': (BAD_SYMBOL, GENERAL_ERROR),
+        'base-symbol-trade-disabled': (BAD_SYMBOL, GENERAL_ERROR),
+        'base-withdraw-fee-error': (INVALID_ORDER, TRADE_ERROR),
+        'dw-insufficient-balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'dw-withdraw-min-limit': (INVALID_ORDER, TRADE_ERROR),
+        'invalid symbol': (BAD_SYMBOL, GENERAL_ERROR),
+        'invalid-address': (INVALID_ORDER, TRADE_ERROR),
+        'invalid-amount': (INVALID_ORDER, TRADE_ERROR),
+        'order-etp-nav-price-max-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-holding-limit-failed': (INVALID_ORDER, TRADE_ERROR),
+        'order-invalid-price': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-amount-max-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-amount-min-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-price-buy-max-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-price-buy-min-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-price-min-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-limitorder-price-sell-min-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-marketorder-amount-min-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-orderprice-precision-error': (INVALID_ORDER, TRADE_ERROR),
+        'order-orderstate-error': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order-queryorder-invalid': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order-stop-order-hit-trigger': (INVALID_ORDER, TRADE_ERROR),
+        'order-value-min-error': (INVALID_ORDER, TRADE_ERROR),
+        'require-symbol': (BAD_SYMBOL, GENERAL_ERROR),
+        'symbol trade not open now': (BAD_SYMBOL, GENERAL_ERROR),
+        'validation-constraints-required': (INVALID_ORDER, TRADE_ERROR),
+        'validation-format-error': (INVALID_ORDER, TRADE_ERROR),
+},
+}
 
 class HTXSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -42,6 +134,13 @@ class HTXSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -91,55 +190,54 @@ class HTXSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order' or func =='batch_place_orders':
-            err = str(error).lower()
-            if "account balance insufficient" in err:
-                return self.skip_message
-            if "invalid" in err:
-                return self.skip_message
-            if "order total cannot be lower than: 10 usdt" in err:
-                return self.skip_message
-            if "the price cannot be lower than" in err:
-                return self.skip_message
-            if "order total cannot be lower than" in err:
-                return self.skip_message
-            if "order amount precision error" in err:
-                return self.skip_message
-            if "trade account balance is not enough" in err:
-                return self.skip_message
-            if "order-limitorder-price-sell-max-error" in err:
-                return self.skip_message
-            if "order-limitorder-price-max-error" in err:
-                return self.skip_message
-        # elif func in ['get_my_trades', 'get_market_trades', 'get_klines',
-        #              'get_symbol_details', 'get_tickers', 'get_account_wallet',
-        #              'get_balance', 'get_order', 'get_open_orders', 'get_history_orders']:
-        #     return None
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            err = str(error).lower()
-            if "order not found" in err or "incorrect order state" in err:
-                return self.skip_message
-            
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order' or func =='batch_place_orders':
+#             err = str(error).lower()
+#             if "account balance insufficient" in err:
+#                 return self.skip_message
+#             if "invalid" in err:
+#                 return self.skip_message
+#             if "order total cannot be lower than: 10 usdt" in err:
+#                 return self.skip_message
+#             if "the price cannot be lower than" in err:
+#                 return self.skip_message
+#             if "order total cannot be lower than" in err:
+#                 return self.skip_message
+#             if "order amount precision error" in err:
+#                 return self.skip_message
+#             if "trade account balance is not enough" in err:
+#                 return self.skip_message
+#             if "order-limitorder-price-sell-max-error" in err:
+#                 return self.skip_message
+#             if "order-limitorder-price-max-error" in err:
+#                 return self.skip_message
+#         # elif func in ['get_my_trades', 'get_market_trades', 'get_klines',
+#         #              'get_symbol_details', 'get_tickers', 'get_account_wallet',
+#         #              'get_balance', 'get_order', 'get_open_orders', 'get_history_orders']:
+#         #     return None
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             err = str(error).lower()
+#             if "order not found" in err or "incorrect order state" in err:
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         return symbol.lower()
 
@@ -706,7 +804,16 @@ self._user_key(''),
                 return response
             raise Exception(response)
         except Exception as e:
-            return self.log_error(e)
+            out = self.log_error(e)
+            if out == self.skip_message:
+                # Transfers are harvest-loop calls: a refused move (e.g.
+                # dw-insufficient-balance) is retryable because funds may
+                # appear later. The old handler only skipped insufficient
+                # balances for order funcs, so remap the global-dict skip
+                # verdict back to the retry sentinel here; classify_error
+                # still records last_error_class for the caller.
+                return self.error_message
+            return out
 
     def create_client_oid(self,symbol,is_custom=False,name_strategy="LOCKTR"):
         '''IMPORTANT classify strategy by name_strategy'''
@@ -867,7 +974,7 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1148,7 +1255,8 @@ if __name__ == "__main__":
     import numpy as np
     
     import json
-    # account_api = json.loads(os.environ['BOT_ACCOUNT'])['HTX_MAIN']
+    import orjson
+    # account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['HTX_MAIN']
     spot_client =HTXSpotSdk({
         # 'api_key':  account_api['API_KEY'],
         # 'secret': account_api['API_SECRET'],
@@ -1178,3 +1286,5 @@ if __name__ == "__main__":
     # orderbook=spot_client.get_orderbook("BTCUSDT",5)
     # orderbook=spot_client.get_price("BTCUSDT",5)
     # print (orderbook)
+
+HTXSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

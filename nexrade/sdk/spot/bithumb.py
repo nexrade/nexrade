@@ -13,6 +13,8 @@ from typing import Dict, Any, Tuple
 import requests
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.bithumb import BithumbSpotApi
 
@@ -20,6 +22,42 @@ _TIMEFRAME_MAP = {
     '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m',
     '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '8h': '8h', '12h': '12h',
     '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
+}
+
+EXCHANGE = "bithumb"
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        # (none extracted — fill in manually)
+            # derived labels (skip on match):
+        '400': (INVALID_ORDER, TRADE_ERROR),
+        'Bad Request(Bad Method)': (INVALID_ORDER, TRADE_ERROR),
+        'Bad Request(SSL)': (INVALID_ORDER, TRADE_ERROR),
+        'Bad Request.(Auth Data)': (AUTHENTICATION, GENERAL_ERROR),
+        'Invalid Apikey': (AUTHENTICATION, GENERAL_ERROR),
+        'Invalid Parameter': (INVALID_ORDER, TRADE_ERROR),
+        'Method Not Allowed.(Access IP)': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Method Not Allowed.(Access)': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Missing request parameter error. Check the required parameters!': (INVALID_ORDER, TRADE_ERROR),
+        'Not Member': (AUTHENTICATION, GENERAL_ERROR),
+},
 }
 
 class BithumbSpotSdk(Base):
@@ -35,6 +73,13 @@ class BithumbSpotSdk(Base):
         self.scraping = config.get('scraping', requests)
         self.is_show_error = config.get('is_show_error', True)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -679,7 +724,7 @@ class BithumbSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay: int = 0):
+    def get_tickers_normalize(self, delay: int = 0):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1062,86 +1107,85 @@ self._user_key(''),
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        """Default error handler for API calls.
-
-        Maps common Bithumb failure modes to sentinel returns so bots in
-        tight retry loops can distinguish "permanent failure, give up"
-        (``skip_message``) from "transient failure, sleep and retry"
-        (``error_message``). Matches are substring scans against the
-        full error string — Bithumb wraps the API envelope in the
-        exception so both the numeric status code (e.g. ``"status": "5600"``)
-        and the human message (Korean by default, sometimes English) end
-        up in ``str(error)``.
-        """
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        err_str = str(error).lower()
-
-        # Hard-fail numeric codes — these mean "no amount of retrying
-        # will fix it" (bad credentials, bad params). Returning
-        # ``error_message`` lets the bot sleep + retry once; if it keeps
-        # happening the operator will see a clear signal in logs.
-        if func in ('place_order', 'cancel_order', 'cancel_orders',
-                    'batch_place_orders', 'create_order', 'get_balance',
-                    'get_account_wallet', 'get_order', 'get_open_orders'):
-            if any(code in err_str for code in (
-                '"status": "5100"', "invalid api key",          # bad creds
-                '"status": "5200"', "signature mismatch",       # bad sig
-                '"status": "5500"', "unauthorized ip",          # IP not whitelisted
-                '"status": "5600"',                              # service down
-            )):
-                # fall through to the default sleep+retry below
-                pass
-
-        # Soft-fail patterns — these mean "this specific call should be
-        # skipped, but the connection/auth is fine; keep trading other pairs".
-        # Korean and English variants are both listed because Bithumb's
-        # server-side messages have been observed in either language.
-        skip_patterns = (
-            "잔액이 부족합니다",      # Insufficient balance
-            "insufficient",            # English fallback (insufficient funds, etc.)
-        )
-        order_not_found_patterns = (
-            "주문이 존재하지 않습니다",    # Order not found
-            "주문을 찾을 수 없습니다",      # Cannot find order
-            "already canceled",
-            "이미 취소된",
-            "이미 체결",                # Already executed (so cancel is moot)
-            "already executed",
-        )
-        below_min_patterns = (
-            "최소 주문",                # Below minimum order amount
-            "below min",
-        )
-
-        if func in ('place_order', 'batch_place_orders'):
-            if any(p in err_str for p in skip_patterns):
-                return self.skip_message
-            if any(p in err_str for p in below_min_patterns):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if any(p in err_str for p in order_not_found_patterns):
-                return self.skip_message
-
-        # Numeric sentinels for single-value getters.
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-
-        if not self.debug:
-            time.sleep(self.error_waiting)
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         """Default error handler for API calls.
+#
+#         Maps common Bithumb failure modes to sentinel returns so bots in
+#         tight retry loops can distinguish "permanent failure, give up"
+#         (``skip_message``) from "transient failure, sleep and retry"
+#         (``error_message``). Matches are substring scans against the
+#         full error string — Bithumb wraps the API envelope in the
+#         exception so both the numeric status code (e.g. ``"status": "5600"``)
+#         and the human message (Korean by default, sometimes English) end
+#         up in ``str(error)``.
+#         """
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         err_str = str(error).lower()
+#
+#         # Hard-fail numeric codes — these mean "no amount of retrying
+#         # will fix it" (bad credentials, bad params). Returning
+#         # ``error_message`` lets the bot sleep + retry once; if it keeps
+#         # happening the operator will see a clear signal in logs.
+#         if func in ('place_order', 'cancel_order', 'cancel_orders',
+#                     'batch_place_orders', 'create_order', 'get_balance',
+#                     'get_account_wallet', 'get_order', 'get_open_orders'):
+#             if any(code in err_str for code in (
+#                 '"status": "5100"', "invalid api key",          # bad creds
+#                 '"status": "5200"', "signature mismatch",       # bad sig
+#                 '"status": "5500"', "unauthorized ip",          # IP not whitelisted
+#                 '"status": "5600"',                              # service down
+#             )):
+#                 # fall through to the default sleep+retry below
+#                 pass
+#
+#         # Soft-fail patterns — these mean "this specific call should be
+#         # skipped, but the connection/auth is fine; keep trading other pairs".
+#         # Korean and English variants are both listed because Bithumb's
+#         # server-side messages have been observed in either language.
+#         skip_patterns = (
+#             "잔액이 부족합니다",      # Insufficient balance
+#             "insufficient",            # English fallback (insufficient funds, etc.)
+#         )
+#         order_not_found_patterns = (
+#             "주문이 존재하지 않습니다",    # Order not found
+#             "주문을 찾을 수 없습니다",      # Cannot find order
+#             "already canceled",
+#             "이미 취소된",
+#             "이미 체결",                # Already executed (so cancel is moot)
+#             "already executed",
+#         )
+#         below_min_patterns = (
+#             "최소 주문",                # Below minimum order amount
+#             "below min",
+#         )
+#
+#         if func in ('place_order', 'batch_place_orders'):
+#             if any(p in err_str for p in skip_patterns):
+#                 return self.skip_message
+#             if any(p in err_str for p in below_min_patterns):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if any(p in err_str for p in order_not_found_patterns):
+#                 return self.skip_message
+#
+#         # Numeric sentinels for single-value getters.
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#
+#         if not self.debug:
+#             time.sleep(self.error_waiting)
+#         return self.error_message
     def get_my_trades(self, symbol: str, limit: int = 100, delay: int = 0) -> Dict:
         """Get user's trade history"""
         current_function = inspect.currentframe().f_code.co_name
@@ -1284,3 +1328,5 @@ if __name__ == "__main__":
     tickers=spot_client.get_tickers()
     print(tickers)
     # orderbook=spot_client.get_orderbook("BTCUSDT","100")
+
+BithumbSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

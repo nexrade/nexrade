@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.mexc import MexcFutureApi
@@ -34,6 +36,41 @@ _STATE_MAP = {1: 'pending', 2: 'unfilled', 3: 'filled',
 def _state_str(val):
     return _STATE_MAP.get(val, val)
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'cannot be less than the minimum order amount 5 usdt': (INVALID_COST, TRADE_ERROR),
+        'due to risk control measures, your account has reached the maximum position limit and cannot open additional positions': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'exceeded the maximum number of contracts': (INVALID_SIZE, TRADE_ERROR),
+        'insufficient number of positions can be closed': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum amount': (INVALID_COST, TRADE_ERROR),
+        'no position to close': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not enough position is available': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'order amount exceeds the balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'order leverage is inconsistent with the existing position leverage': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'order price error': (INVALID_PRICE, TRADE_ERROR),
+        'order quantity error': (INVALID_SIZE, TRADE_ERROR),
+        'position is nonexistent or closed': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'price or quantity precision error, please enter again': (INVALID_PRICE, TRADE_ERROR),
+        'this futures pair will be delisted': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
+
 class MexcFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -50,6 +87,13 @@ class MexcFutureSdk(Base):
         self.redis_index=  config.get('redis_index', 0)
         self.save_header = config.get('save_header',False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         # MEXC contract accounts default to one-way (positionMode 2). The
@@ -120,52 +164,51 @@ class MexcFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            if "order amount exceeds the balance" in err:
-                return self.skip_message
-            if "not enough position is available" in err:
-                return self.skip_message
-            if "no position to close" in err:
-                return self.skip_message
-            if "less than the minimum amount" in err:
-                return self.skip_message
-            if "order quantity error" in err:
-                return self.skip_message
-            if "order leverage is inconsistent with the existing position leverage" in err:
-                return self.skip_message
-            if "exceeded the maximum number of contracts" in err:
-                return self.skip_message
-            if "position is nonexistent or closed" in err:
-                return self.skip_message
-            if "no position to close" in err:
-                return self.skip_message
-            if "insufficient number of positions can be closed" in err:
-                return self.skip_message
-            if "order price error" in err:
-                return self.skip_message
-            if "price or quantity precision error, please enter again" in err:
-                return self.skip_message
-            if "this futures pair will be delisted" in err:
-                return self.skip_message
-            if "due to risk control measures, your account has reached the maximum position limit and cannot open additional positions" in err:
-                return self.skip_message
-            if "cannot be less than the minimum order amount 5 usdt" in err:
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             if "order amount exceeds the balance" in err:
+#                 return self.skip_message
+#             if "not enough position is available" in err:
+#                 return self.skip_message
+#             if "no position to close" in err:
+#                 return self.skip_message
+#             if "less than the minimum amount" in err:
+#                 return self.skip_message
+#             if "order quantity error" in err:
+#                 return self.skip_message
+#             if "order leverage is inconsistent with the existing position leverage" in err:
+#                 return self.skip_message
+#             if "exceeded the maximum number of contracts" in err:
+#                 return self.skip_message
+#             if "position is nonexistent or closed" in err:
+#                 return self.skip_message
+#             if "no position to close" in err:
+#                 return self.skip_message
+#             if "insufficient number of positions can be closed" in err:
+#                 return self.skip_message
+#             if "order price error" in err:
+#                 return self.skip_message
+#             if "price or quantity precision error, please enter again" in err:
+#                 return self.skip_message
+#             if "this futures pair will be delisted" in err:
+#                 return self.skip_message
+#             if "due to risk control measures, your account has reached the maximum position limit and cannot open additional positions" in err:
+#                 return self.skip_message
+#             if "cannot be less than the minimum order amount 5 usdt" in err:
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
@@ -615,7 +658,7 @@ class MexcFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1225,3 +1268,5 @@ if __name__ == "__main__":
     import time
     import pandas as pd
     import numpy as np
+
+MexcFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

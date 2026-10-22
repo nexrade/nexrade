@@ -24,6 +24,7 @@ Docs: https://github.com/Bitrue-exchange/USDT-M-Future-open-api-docs
 import hashlib
 import hmac
 import json
+import orjson
 import os
 import sys
 import time
@@ -92,7 +93,7 @@ class BitrueFutureApi:
                 query_string = urlencode(params)
         elif params:
             # Compact separators so the signed bytes equal the sent bytes.
-            body_string = json.dumps(params, separators=(',', ':'))
+            body_string = orjson.dumps(params).decode('utf-8')
 
         ts = self._timestamp()
         payload = f"{ts}{method}{path}"

@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.whitebit.v4.future import WhiteBitFutureApi
@@ -28,6 +30,38 @@ _TIMEFRAME_MAP = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'incorrect amount': (INVALID_SIZE, TRADE_ERROR),
+        'is less than': (OPERATION_FAILED, TRADE_ERROR),
+        'less than min amount': (INVALID_SIZE, TRADE_ERROR),
+        'Market is disabled': (NOT_SUPPORTED, TRADE_ERROR),
+        'Market is not available': (OPERATION_FAILED, TRADE_ERROR),
+        'Not enough balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'Null Id and Oid': (OPERATION_FAILED, TRADE_ERROR),
+        'Total': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
+
 class WhiteBitFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -42,6 +76,13 @@ class WhiteBitFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -108,44 +149,43 @@ class WhiteBitFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err_str = str(error)
-            if "Not enough balance" in err_str:
-                return self.skip_message
-            if "less than min amount" in err_str:
-                return self.skip_message
-            if "is less than" in err_str and "Total" in err_str:
-                return self.skip_message
-            if "Market is not available" in err_str:
-                return self.skip_message
-            if "Market is disabled" in err_str:
-                return self.skip_message
-            if "incorrect amount" in err_str.lower():
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if "not found" in err:
-                return self.skip_message
-            if "Null Id and Oid" in str(error):
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err_str = str(error)
+#             if "Not enough balance" in err_str:
+#                 return self.skip_message
+#             if "less than min amount" in err_str:
+#                 return self.skip_message
+#             if "is less than" in err_str and "Total" in err_str:
+#                 return self.skip_message
+#             if "Market is not available" in err_str:
+#                 return self.skip_message
+#             if "Market is disabled" in err_str:
+#                 return self.skip_message
+#             if "incorrect amount" in err_str.lower():
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if "not found" in err:
+#                 return self.skip_message
+#             if "Null Id and Oid" in str(error):
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
@@ -587,7 +627,7 @@ class WhiteBitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1081,3 +1121,5 @@ class WhiteBitFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+WhiteBitFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

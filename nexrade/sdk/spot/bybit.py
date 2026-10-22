@@ -12,6 +12,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -25,6 +27,429 @@ _TIMEFRAME_MAP = {
     '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30',
     '1h': '60', '2h': '120', '4h': '240', '6h': '360', '12h': '720',
     '1d': 'D', '1w': 'W', '1M': 'M',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'Amount less than minAmount': (INVALID_SIZE, TRADE_ERROR),
+        'Buy order price cannot be higher than': (INVALID_PRICE, TRADE_ERROR),
+        'Insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Low available balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'max available is less amount': (INVALID_SIZE, TRADE_ERROR),
+        'Order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'Order is already canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'Order quantity exceeded lower limit': (INVALID_SIZE, TRADE_ERROR),
+        'Order value exceeded lower limit': (OPERATION_FAILED, TRADE_ERROR),
+        'Request parameter error': (OPERATION_FAILED, TRADE_ERROR),
+        'Sell order price cannot be lower than': (INVALID_PRICE, TRADE_ERROR),
+            # derived labels (skip on match):
+        '-10009': (INVALID_ORDER, TRADE_ERROR),
+        '-1004': (INVALID_ORDER, TRADE_ERROR),
+        '-1021': (INVALID_ORDER, TRADE_ERROR),
+        '-1103': (INVALID_ORDER, TRADE_ERROR),
+        '-1140': (INVALID_ORDER, TRADE_ERROR),
+        '-1197': (INVALID_ORDER, TRADE_ERROR),
+        '-2013': (INVALID_ORDER, TRADE_ERROR),
+        '-2015': (AUTHENTICATION, GENERAL_ERROR),
+        '-6017': (INVALID_ORDER, TRADE_ERROR),
+        '-6025': (INVALID_ORDER, TRADE_ERROR),
+        '-6029': (INVALID_ORDER, TRADE_ERROR),
+        '10001': (INVALID_ORDER, TRADE_ERROR),
+        '100028': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10003': (AUTHENTICATION, GENERAL_ERROR),
+        '10004': (AUTHENTICATION, GENERAL_ERROR),
+        '10005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10007': (AUTHENTICATION, GENERAL_ERROR),
+        '10008': (AUTHENTICATION, GENERAL_ERROR),
+        '10009': (AUTHENTICATION, GENERAL_ERROR),
+        '10010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10014': (INVALID_ORDER, TRADE_ERROR),
+        '10017': (INVALID_ORDER, TRADE_ERROR),
+        '10020': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10024': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10027': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10028': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10029': (PERMISSION_DENIED, GENERAL_ERROR),
+        '110001': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '110003': (INVALID_ORDER, TRADE_ERROR),
+        '110004': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110005': (INVALID_ORDER, TRADE_ERROR),
+        '110006': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110007': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110008': (INVALID_ORDER, TRADE_ERROR),
+        '110009': (INVALID_ORDER, TRADE_ERROR),
+        '110010': (INVALID_ORDER, TRADE_ERROR),
+        '110011': (INVALID_ORDER, TRADE_ERROR),
+        '110012': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110013': (INVALID_ORDER, TRADE_ERROR),
+        '110014': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110015': (INVALID_ORDER, TRADE_ERROR),
+        '110016': (INVALID_ORDER, TRADE_ERROR),
+        '110017': (INVALID_ORDER, TRADE_ERROR),
+        '110018': (INVALID_ORDER, TRADE_ERROR),
+        '110019': (INVALID_ORDER, TRADE_ERROR),
+        '110020': (INVALID_ORDER, TRADE_ERROR),
+        '110021': (INVALID_ORDER, TRADE_ERROR),
+        '110022': (INVALID_ORDER, TRADE_ERROR),
+        '110023': (INVALID_ORDER, TRADE_ERROR),
+        '110024': (INVALID_ORDER, TRADE_ERROR),
+        '110028': (INVALID_ORDER, TRADE_ERROR),
+        '110029': (INVALID_ORDER, TRADE_ERROR),
+        '110030': (INVALID_ORDER, TRADE_ERROR),
+        '110031': (INVALID_ORDER, TRADE_ERROR),
+        '110032': (INVALID_ORDER, TRADE_ERROR),
+        '110033': (INVALID_ORDER, TRADE_ERROR),
+        '110034': (INVALID_ORDER, TRADE_ERROR),
+        '110035': (INVALID_ORDER, TRADE_ERROR),
+        '110036': (INVALID_ORDER, TRADE_ERROR),
+        '110037': (INVALID_ORDER, TRADE_ERROR),
+        '110038': (INVALID_ORDER, TRADE_ERROR),
+        '110039': (INVALID_ORDER, TRADE_ERROR),
+        '110040': (INVALID_ORDER, TRADE_ERROR),
+        '110041': (INVALID_ORDER, TRADE_ERROR),
+        '110042': (INVALID_ORDER, TRADE_ERROR),
+        '110043': (INVALID_ORDER, TRADE_ERROR),
+        '110044': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110045': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110046': (INVALID_ORDER, TRADE_ERROR),
+        '110047': (INVALID_ORDER, TRADE_ERROR),
+        '110048': (INVALID_ORDER, TRADE_ERROR),
+        '110049': (INVALID_ORDER, TRADE_ERROR),
+        '110050': (INVALID_ORDER, TRADE_ERROR),
+        '110051': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110052': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110053': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110054': (INVALID_ORDER, TRADE_ERROR),
+        '110055': (INVALID_ORDER, TRADE_ERROR),
+        '110056': (INVALID_ORDER, TRADE_ERROR),
+        '110057': (INVALID_ORDER, TRADE_ERROR),
+        '110058': (INVALID_ORDER, TRADE_ERROR),
+        '110059': (INVALID_ORDER, TRADE_ERROR),
+        '110060': (INVALID_ORDER, TRADE_ERROR),
+        '110061': (INVALID_ORDER, TRADE_ERROR),
+        '110062': (INVALID_ORDER, TRADE_ERROR),
+        '110064': (INVALID_ORDER, TRADE_ERROR),
+        '110065': (PERMISSION_DENIED, GENERAL_ERROR),
+        '110067': (PERMISSION_DENIED, GENERAL_ERROR),
+        '110068': (PERMISSION_DENIED, GENERAL_ERROR),
+        '110069': (PERMISSION_DENIED, GENERAL_ERROR),
+        '110070': (INVALID_ORDER, TRADE_ERROR),
+        '110072': (INVALID_ORDER, TRADE_ERROR),
+        '110092': (INVALID_ORDER, TRADE_ERROR),
+        '110093': (INVALID_ORDER, TRADE_ERROR),
+        '110094': (INVALID_ORDER, TRADE_ERROR),
+        '12137': (INVALID_ORDER, TRADE_ERROR),
+        '12141': (INVALID_ORDER, TRADE_ERROR),
+        '12201': (INVALID_ORDER, TRADE_ERROR),
+        '130006': (INVALID_ORDER, TRADE_ERROR),
+        '130021': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '130074': (INVALID_ORDER, TRADE_ERROR),
+        '131001': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '131002': (INVALID_ORDER, TRADE_ERROR),
+        '131004': (AUTHENTICATION, GENERAL_ERROR),
+        '131085': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '131086': (INVALID_ORDER, TRADE_ERROR),
+        '131088': (INVALID_ORDER, TRADE_ERROR),
+        '131089': (INVALID_ORDER, TRADE_ERROR),
+        '131094': (INVALID_ORDER, TRADE_ERROR),
+        '131095': (INVALID_ORDER, TRADE_ERROR),
+        '131096': (INVALID_ORDER, TRADE_ERROR),
+        '131202': (INVALID_ORDER, TRADE_ERROR),
+        '131203': (INVALID_ORDER, TRADE_ERROR),
+        '131204': (INVALID_ORDER, TRADE_ERROR),
+        '131205': (INVALID_ORDER, TRADE_ERROR),
+        '131207': (INVALID_ORDER, TRADE_ERROR),
+        '131209': (INVALID_ORDER, TRADE_ERROR),
+        '131210': (INVALID_ORDER, TRADE_ERROR),
+        '131211': (INVALID_ORDER, TRADE_ERROR),
+        '131212': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '131213': (INVALID_ORDER, TRADE_ERROR),
+        '131214': (INVALID_ORDER, TRADE_ERROR),
+        '131215': (INVALID_ORDER, TRADE_ERROR),
+        '131231': (NOT_SUPPORTED, GENERAL_ERROR),
+        '131232': (NOT_SUPPORTED, GENERAL_ERROR),
+        '140001': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '140003': (INVALID_ORDER, TRADE_ERROR),
+        '140004': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140005': (INVALID_ORDER, TRADE_ERROR),
+        '140006': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140007': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140008': (INVALID_ORDER, TRADE_ERROR),
+        '140009': (INVALID_ORDER, TRADE_ERROR),
+        '140010': (INVALID_ORDER, TRADE_ERROR),
+        '140011': (INVALID_ORDER, TRADE_ERROR),
+        '140012': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140013': (INVALID_ORDER, TRADE_ERROR),
+        '140014': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140015': (INVALID_ORDER, TRADE_ERROR),
+        '140016': (INVALID_ORDER, TRADE_ERROR),
+        '140017': (INVALID_ORDER, TRADE_ERROR),
+        '140018': (INVALID_ORDER, TRADE_ERROR),
+        '140019': (INVALID_ORDER, TRADE_ERROR),
+        '140020': (INVALID_ORDER, TRADE_ERROR),
+        '140021': (INVALID_ORDER, TRADE_ERROR),
+        '140022': (INVALID_ORDER, TRADE_ERROR),
+        '140023': (INVALID_ORDER, TRADE_ERROR),
+        '140024': (INVALID_ORDER, TRADE_ERROR),
+        '140025': (INVALID_ORDER, TRADE_ERROR),
+        '140026': (INVALID_ORDER, TRADE_ERROR),
+        '140027': (INVALID_ORDER, TRADE_ERROR),
+        '140028': (INVALID_ORDER, TRADE_ERROR),
+        '140029': (INVALID_ORDER, TRADE_ERROR),
+        '140030': (INVALID_ORDER, TRADE_ERROR),
+        '140031': (INVALID_ORDER, TRADE_ERROR),
+        '140032': (INVALID_ORDER, TRADE_ERROR),
+        '140033': (INVALID_ORDER, TRADE_ERROR),
+        '140034': (INVALID_ORDER, TRADE_ERROR),
+        '140035': (INVALID_ORDER, TRADE_ERROR),
+        '140036': (INVALID_ORDER, TRADE_ERROR),
+        '140037': (INVALID_ORDER, TRADE_ERROR),
+        '140038': (INVALID_ORDER, TRADE_ERROR),
+        '140039': (INVALID_ORDER, TRADE_ERROR),
+        '140040': (INVALID_ORDER, TRADE_ERROR),
+        '140041': (INVALID_ORDER, TRADE_ERROR),
+        '140042': (INVALID_ORDER, TRADE_ERROR),
+        '140043': (INVALID_ORDER, TRADE_ERROR),
+        '140044': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140045': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140046': (INVALID_ORDER, TRADE_ERROR),
+        '140047': (INVALID_ORDER, TRADE_ERROR),
+        '140048': (INVALID_ORDER, TRADE_ERROR),
+        '140049': (INVALID_ORDER, TRADE_ERROR),
+        '140050': (INVALID_ORDER, TRADE_ERROR),
+        '140051': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140052': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140053': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '140054': (INVALID_ORDER, TRADE_ERROR),
+        '140055': (INVALID_ORDER, TRADE_ERROR),
+        '140056': (INVALID_ORDER, TRADE_ERROR),
+        '140057': (INVALID_ORDER, TRADE_ERROR),
+        '140058': (INVALID_ORDER, TRADE_ERROR),
+        '140059': (INVALID_ORDER, TRADE_ERROR),
+        '140060': (INVALID_ORDER, TRADE_ERROR),
+        '140061': (INVALID_ORDER, TRADE_ERROR),
+        '140062': (INVALID_ORDER, TRADE_ERROR),
+        '140064': (INVALID_ORDER, TRADE_ERROR),
+        '140065': (PERMISSION_DENIED, GENERAL_ERROR),
+        '140067': (PERMISSION_DENIED, GENERAL_ERROR),
+        '140068': (PERMISSION_DENIED, GENERAL_ERROR),
+        '140069': (PERMISSION_DENIED, GENERAL_ERROR),
+        '140070': (INVALID_ORDER, TRADE_ERROR),
+        '170005': (INVALID_ORDER, TRADE_ERROR),
+        '170010': (INVALID_ORDER, TRADE_ERROR),
+        '170011': (INVALID_ORDER, TRADE_ERROR),
+        '170019': (INVALID_ORDER, TRADE_ERROR),
+        '170033': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '170034': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '170035': (INVALID_ORDER, TRADE_ERROR),
+        '170036': (INVALID_ORDER, TRADE_ERROR),
+        '170037': (INVALID_ORDER, TRADE_ERROR),
+        '170105': (INVALID_ORDER, TRADE_ERROR),
+        '170115': (INVALID_ORDER, TRADE_ERROR),
+        '170116': (INVALID_ORDER, TRADE_ERROR),
+        '170117': (INVALID_ORDER, TRADE_ERROR),
+        '170121': (INVALID_ORDER, TRADE_ERROR),
+        '170124': (INVALID_ORDER, TRADE_ERROR),
+        '170130': (INVALID_ORDER, TRADE_ERROR),
+        '170131': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '170132': (INVALID_ORDER, TRADE_ERROR),
+        '170133': (INVALID_ORDER, TRADE_ERROR),
+        '170134': (INVALID_ORDER, TRADE_ERROR),
+        '170135': (INVALID_ORDER, TRADE_ERROR),
+        '170136': (INVALID_ORDER, TRADE_ERROR),
+        '170137': (INVALID_ORDER, TRADE_ERROR),
+        '170139': (INVALID_ORDER, TRADE_ERROR),
+        '170140': (INVALID_ORDER, TRADE_ERROR),
+        '170141': (INVALID_ORDER, TRADE_ERROR),
+        '170142': (INVALID_ORDER, TRADE_ERROR),
+        '170143': (INVALID_ORDER, TRADE_ERROR),
+        '170144': (INVALID_ORDER, TRADE_ERROR),
+        '170145': (INVALID_ORDER, TRADE_ERROR),
+        '170146': (INVALID_ORDER, TRADE_ERROR),
+        '170147': (INVALID_ORDER, TRADE_ERROR),
+        '170148': (INVALID_ORDER, TRADE_ERROR),
+        '170151': (INVALID_ORDER, TRADE_ERROR),
+        '170157': (INVALID_ORDER, TRADE_ERROR),
+        '170159': (INVALID_ORDER, TRADE_ERROR),
+        '170190': (INVALID_ORDER, TRADE_ERROR),
+        '170191': (INVALID_ORDER, TRADE_ERROR),
+        '170192': (INVALID_ORDER, TRADE_ERROR),
+        '170193': (INVALID_ORDER, TRADE_ERROR),
+        '170194': (INVALID_ORDER, TRADE_ERROR),
+        '170195': (INVALID_ORDER, TRADE_ERROR),
+        '170196': (INVALID_ORDER, TRADE_ERROR),
+        '170197': (INVALID_ORDER, TRADE_ERROR),
+        '170198': (INVALID_ORDER, TRADE_ERROR),
+        '170199': (INVALID_ORDER, TRADE_ERROR),
+        '170200': (INVALID_ORDER, TRADE_ERROR),
+        '170201': (PERMISSION_DENIED, GENERAL_ERROR),
+        '170202': (INVALID_ORDER, TRADE_ERROR),
+        '170203': (INVALID_ORDER, TRADE_ERROR),
+        '170204': (INVALID_ORDER, TRADE_ERROR),
+        '170206': (INVALID_ORDER, TRADE_ERROR),
+        '170210': (INVALID_ORDER, TRADE_ERROR),
+        '170213': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '170217': (INVALID_ORDER, TRADE_ERROR),
+        '170218': (INVALID_ORDER, TRADE_ERROR),
+        '170221': (INVALID_ORDER, TRADE_ERROR),
+        '170223': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '170224': (PERMISSION_DENIED, GENERAL_ERROR),
+        '170226': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '170228': (INVALID_ORDER, TRADE_ERROR),
+        '170229': (INVALID_ORDER, TRADE_ERROR),
+        '170371': (INVALID_ORDER, TRADE_ERROR),
+        '170372': (INVALID_ORDER, TRADE_ERROR),
+        '175000': (INVALID_ORDER, TRADE_ERROR),
+        '175001': (INVALID_ORDER, TRADE_ERROR),
+        '175002': (INVALID_ORDER, TRADE_ERROR),
+        '175003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '175004': (INVALID_ORDER, TRADE_ERROR),
+        '175005': (INVALID_ORDER, TRADE_ERROR),
+        '175006': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '175007': (INVALID_ORDER, TRADE_ERROR),
+        '175008': (INVALID_ORDER, TRADE_ERROR),
+        '175009': (INVALID_ORDER, TRADE_ERROR),
+        '175010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '175012': (INVALID_ORDER, TRADE_ERROR),
+        '175013': (INVALID_ORDER, TRADE_ERROR),
+        '175014': (INVALID_ORDER, TRADE_ERROR),
+        '175015': (INVALID_ORDER, TRADE_ERROR),
+        '175016': (INVALID_ORDER, TRADE_ERROR),
+        '175017': (INVALID_ORDER, TRADE_ERROR),
+        '176002': (INVALID_ORDER, TRADE_ERROR),
+        '176003': (INVALID_ORDER, TRADE_ERROR),
+        '176004': (INVALID_ORDER, TRADE_ERROR),
+        '176005': (INVALID_ORDER, TRADE_ERROR),
+        '176006': (INVALID_ORDER, TRADE_ERROR),
+        '176007': (INVALID_ORDER, TRADE_ERROR),
+        '176008': (INVALID_ORDER, TRADE_ERROR),
+        '176009': (INVALID_ORDER, TRADE_ERROR),
+        '176010': (INVALID_ORDER, TRADE_ERROR),
+        '176011': (INVALID_ORDER, TRADE_ERROR),
+        '176012': (INVALID_ORDER, TRADE_ERROR),
+        '176013': (INVALID_ORDER, TRADE_ERROR),
+        '176014': (INVALID_ORDER, TRADE_ERROR),
+        '176015': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '176016': (INVALID_ORDER, TRADE_ERROR),
+        '176017': (INVALID_ORDER, TRADE_ERROR),
+        '176018': (INVALID_ORDER, TRADE_ERROR),
+        '176019': (INVALID_ORDER, TRADE_ERROR),
+        '176020': (INVALID_ORDER, TRADE_ERROR),
+        '176021': (INVALID_ORDER, TRADE_ERROR),
+        '176022': (INVALID_ORDER, TRADE_ERROR),
+        '176023': (INVALID_ORDER, TRADE_ERROR),
+        '176024': (INVALID_ORDER, TRADE_ERROR),
+        '176025': (INVALID_ORDER, TRADE_ERROR),
+        '176026': (INVALID_ORDER, TRADE_ERROR),
+        '176027': (INVALID_ORDER, TRADE_ERROR),
+        '176028': (INVALID_ORDER, TRADE_ERROR),
+        '176029': (INVALID_ORDER, TRADE_ERROR),
+        '176030': (INVALID_ORDER, TRADE_ERROR),
+        '176031': (INVALID_ORDER, TRADE_ERROR),
+        '176034': (INVALID_ORDER, TRADE_ERROR),
+        '176035': (PERMISSION_DENIED, GENERAL_ERROR),
+        '176036': (PERMISSION_DENIED, GENERAL_ERROR),
+        '176037': (PERMISSION_DENIED, GENERAL_ERROR),
+        '176038': (INVALID_ORDER, TRADE_ERROR),
+        '176039': (INVALID_ORDER, TRADE_ERROR),
+        '176040': (INVALID_ORDER, TRADE_ERROR),
+        '181000': (INVALID_ORDER, TRADE_ERROR),
+        '181001': (INVALID_ORDER, TRADE_ERROR),
+        '181002': (INVALID_ORDER, TRADE_ERROR),
+        '181003': (INVALID_ORDER, TRADE_ERROR),
+        '181004': (INVALID_ORDER, TRADE_ERROR),
+        '181017': (INVALID_ORDER, TRADE_ERROR),
+        '182000': (INVALID_ORDER, TRADE_ERROR),
+        '20001': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '20003': (INVALID_ORDER, TRADE_ERROR),
+        '20004': (INVALID_ORDER, TRADE_ERROR),
+        '20005': (INVALID_ORDER, TRADE_ERROR),
+        '20006': (INVALID_ORDER, TRADE_ERROR),
+        '20007': (INVALID_ORDER, TRADE_ERROR),
+        '20008': (INVALID_ORDER, TRADE_ERROR),
+        '20009': (INVALID_ORDER, TRADE_ERROR),
+        '20010': (INVALID_ORDER, TRADE_ERROR),
+        '20011': (INVALID_ORDER, TRADE_ERROR),
+        '20012': (INVALID_ORDER, TRADE_ERROR),
+        '20013': (INVALID_ORDER, TRADE_ERROR),
+        '20014': (INVALID_ORDER, TRADE_ERROR),
+        '20015': (INVALID_ORDER, TRADE_ERROR),
+        '20016': (INVALID_ORDER, TRADE_ERROR),
+        '20017': (INVALID_ORDER, TRADE_ERROR),
+        '20018': (INVALID_ORDER, TRADE_ERROR),
+        '20019': (INVALID_ORDER, TRADE_ERROR),
+        '20020': (INVALID_ORDER, TRADE_ERROR),
+        '20021': (INVALID_ORDER, TRADE_ERROR),
+        '20022': (INVALID_ORDER, TRADE_ERROR),
+        '20023': (INVALID_ORDER, TRADE_ERROR),
+        '20031': (INVALID_ORDER, TRADE_ERROR),
+        '20070': (INVALID_ORDER, TRADE_ERROR),
+        '20071': (INVALID_ORDER, TRADE_ERROR),
+        '20084': (INVALID_ORDER, TRADE_ERROR),
+        '30001': (INVALID_ORDER, TRADE_ERROR),
+        '30003': (INVALID_ORDER, TRADE_ERROR),
+        '30004': (INVALID_ORDER, TRADE_ERROR),
+        '30005': (INVALID_ORDER, TRADE_ERROR),
+        '30007': (INVALID_ORDER, TRADE_ERROR),
+        '30008': (INVALID_ORDER, TRADE_ERROR),
+        '30010': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '30011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30012': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30013': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30014': (INVALID_ORDER, TRADE_ERROR),
+        '30015': (INVALID_ORDER, TRADE_ERROR),
+        '30017': (INVALID_ORDER, TRADE_ERROR),
+        '30018': (INVALID_ORDER, TRADE_ERROR),
+        '30019': (INVALID_ORDER, TRADE_ERROR),
+        '30020': (INVALID_ORDER, TRADE_ERROR),
+        '30021': (INVALID_ORDER, TRADE_ERROR),
+        '30022': (INVALID_ORDER, TRADE_ERROR),
+        '30023': (INVALID_ORDER, TRADE_ERROR),
+        '30024': (INVALID_ORDER, TRADE_ERROR),
+        '30025': (INVALID_ORDER, TRADE_ERROR),
+        '30026': (INVALID_ORDER, TRADE_ERROR),
+        '30027': (INVALID_ORDER, TRADE_ERROR),
+        '30028': (INVALID_ORDER, TRADE_ERROR),
+        '30029': (INVALID_ORDER, TRADE_ERROR),
+        '30030': (INVALID_ORDER, TRADE_ERROR),
+        '30031': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '30032': (INVALID_ORDER, TRADE_ERROR),
+        '30034': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '30037': (INVALID_ORDER, TRADE_ERROR),
+        '30042': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '30043': (INVALID_ORDER, TRADE_ERROR),
+        '30044': (INVALID_ORDER, TRADE_ERROR),
+        '30045': (INVALID_ORDER, TRADE_ERROR),
+        '30049': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '30067': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '30074': (INVALID_ORDER, TRADE_ERROR),
+        '30075': (INVALID_ORDER, TRADE_ERROR),
+        '30084': (INVALID_ORDER, TRADE_ERROR),
+        '3100116': (INVALID_ORDER, TRADE_ERROR),
+        '3100198': (INVALID_ORDER, TRADE_ERROR),
+        '3200300': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '33004': (AUTHENTICATION, GENERAL_ERROR),
+        '34036': (INVALID_ORDER, TRADE_ERROR),
+        '35015': (INVALID_ORDER, TRADE_ERROR),
+        '7001': (INVALID_ORDER, TRADE_ERROR),
+},
 }
 
 class BybitSpotSdk(Base):
@@ -42,6 +467,13 @@ class BybitSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -94,56 +526,55 @@ class BybitSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order' or func =='batch_place_orders':
-            if "Order value exceeded lower limit" in str(error):
-                return self.skip_message
-            if "Sell order price cannot be lower than" in str(error):
-                return self.skip_message
-            if "Buy order price cannot be higher than" in str(error):
-                return self.skip_message
-            if "Insufficient balance" in str(error):
-                return self.skip_message
-            if "Low available balance" in str(error):
-                return self.skip_message
-            if "Order quantity exceeded lower limit" in str(error):
-                return self.skip_message
-            if "Amount less than minAmount" in str(error):
-                return self.skip_message
-            if "max available is less amount" in str(error):
-                return self.skip_message
-        elif func=='cancel_order':
-            if "Order does not exist" in str(error):
-                return self.skip_message
-            if "Request parameter error" in str(error):
-                return self.skip_message
-            if "Order is already canceled" in str(error):
-                return self.skip_message
-        elif func=='cancel_orders':
-            if "Order does not exist" in str(error):
-                return self.skip_message
-            if "Request parameter error" in str(error):
-                return self.skip_message
-            if "Order is already canceled" in str(error):
-                return self.skip_message
-        
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, (self.error_waiting+10)*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order' or func =='batch_place_orders':
+#             if "Order value exceeded lower limit" in str(error):
+#                 return self.skip_message
+#             if "Sell order price cannot be lower than" in str(error):
+#                 return self.skip_message
+#             if "Buy order price cannot be higher than" in str(error):
+#                 return self.skip_message
+#             if "Insufficient balance" in str(error):
+#                 return self.skip_message
+#             if "Low available balance" in str(error):
+#                 return self.skip_message
+#             if "Order quantity exceeded lower limit" in str(error):
+#                 return self.skip_message
+#             if "Amount less than minAmount" in str(error):
+#                 return self.skip_message
+#             if "max available is less amount" in str(error):
+#                 return self.skip_message
+#         elif func=='cancel_order':
+#             if "Order does not exist" in str(error):
+#                 return self.skip_message
+#             if "Request parameter error" in str(error):
+#                 return self.skip_message
+#             if "Order is already canceled" in str(error):
+#                 return self.skip_message
+#         elif func=='cancel_orders':
+#             if "Order does not exist" in str(error):
+#                 return self.skip_message
+#             if "Request parameter error" in str(error):
+#                 return self.skip_message
+#             if "Order is already canceled" in str(error):
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, (self.error_waiting+10)*2))
+#         return self.error_message
     def get_bid_ask(self, symbol, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -744,7 +1175,7 @@ class BybitSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1083,7 +1514,4 @@ if __name__ == "__main__":
 
     print("\n=== Done ===")
 
-  
-
-
-
+BybitSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

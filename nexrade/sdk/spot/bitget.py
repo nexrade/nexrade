@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime,timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.bitget import BitgetSpotApi
@@ -21,6 +23,315 @@ _TIMEFRAME_MAP = {
     '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min',
     '1h': '1h', '4h': '4h', '6h': '6h', '12h': '12h',
     '1d': '1day', '3d': '3day', '1w': '1week', '1M': '1M',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        '40034': (OPERATION_FAILED, TRADE_ERROR),
+        '40309': (BAD_SYMBOL, GENERAL_ERROR),
+        '40808': (INVALID_ORDER, TRADE_ERROR),
+        '41103': (INVALID_ORDER, TRADE_ERROR),
+        '41113': (OPERATION_FAILED, TRADE_ERROR),
+        '41114': (OPERATION_FAILED, TRADE_ERROR),
+        '43001': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '43008': (OPERATION_FAILED, TRADE_ERROR),
+        '43009': (OPERATION_FAILED, TRADE_ERROR),
+        '43012': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '43113': (OPERATION_FAILED, TRADE_ERROR),
+        '43115': (OPERATION_FAILED, TRADE_ERROR),
+        '43119': (OPERATION_FAILED, TRADE_ERROR),
+        '45110': (INVALID_ORDER, TRADE_ERROR),
+        'Connection broken': (OPERATION_FAILED, TRADE_ERROR),
+        'get_history_fills': (OPERATION_FAILED, TRADE_ERROR),
+            # derived labels (skip on match):
+        '00001': (INVALID_ORDER, TRADE_ERROR),
+        '30001': (AUTHENTICATION, GENERAL_ERROR),
+        '30002': (AUTHENTICATION, GENERAL_ERROR),
+        '30003': (AUTHENTICATION, GENERAL_ERROR),
+        '30004': (AUTHENTICATION, GENERAL_ERROR),
+        '30006': (AUTHENTICATION, GENERAL_ERROR),
+        '30007': (INVALID_ORDER, TRADE_ERROR),
+        '30010': (AUTHENTICATION, GENERAL_ERROR),
+        '30011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30012': (AUTHENTICATION, GENERAL_ERROR),
+        '30013': (AUTHENTICATION, GENERAL_ERROR),
+        '30015': (AUTHENTICATION, GENERAL_ERROR),
+        '30020': (INVALID_ORDER, TRADE_ERROR),
+        '30021': (INVALID_ORDER, TRADE_ERROR),
+        '30022': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30023': (INVALID_ORDER, TRADE_ERROR),
+        '30024': (BAD_SYMBOL, GENERAL_ERROR),
+        '30025': (INVALID_ORDER, TRADE_ERROR),
+        '30027': (AUTHENTICATION, GENERAL_ERROR),
+        '30028': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30029': (AUTHENTICATION, GENERAL_ERROR),
+        '30031': (INVALID_ORDER, TRADE_ERROR),
+        '30032': (BAD_SYMBOL, GENERAL_ERROR),
+        '30033': (INVALID_ORDER, TRADE_ERROR),
+        '30038': (AUTHENTICATION, GENERAL_ERROR),
+        '32001': (AUTHENTICATION, GENERAL_ERROR),
+        '32002': (PERMISSION_DENIED, GENERAL_ERROR),
+        '32005': (INVALID_ORDER, TRADE_ERROR),
+        '32006': (INVALID_ORDER, TRADE_ERROR),
+        '32007': (INVALID_ORDER, TRADE_ERROR),
+        '32008': (INVALID_ORDER, TRADE_ERROR),
+        '32009': (INVALID_ORDER, TRADE_ERROR),
+        '32028': (AUTHENTICATION, GENERAL_ERROR),
+        '32030': (INVALID_ORDER, TRADE_ERROR),
+        '32031': (INVALID_ORDER, TRADE_ERROR),
+        '32038': (AUTHENTICATION, GENERAL_ERROR),
+        '32048': (INVALID_ORDER, TRADE_ERROR),
+        '32050': (INVALID_ORDER, TRADE_ERROR),
+        '32051': (INVALID_ORDER, TRADE_ERROR),
+        '32055': (INVALID_ORDER, TRADE_ERROR),
+        '32059': (INVALID_ORDER, TRADE_ERROR),
+        '32060': (INVALID_ORDER, TRADE_ERROR),
+        '32061': (INVALID_ORDER, TRADE_ERROR),
+        '32062': (INVALID_ORDER, TRADE_ERROR),
+        '32063': (INVALID_ORDER, TRADE_ERROR),
+        '33001': (PERMISSION_DENIED, GENERAL_ERROR),
+        '33002': (AUTHENTICATION, GENERAL_ERROR),
+        '33003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '33008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '33013': (INVALID_ORDER, TRADE_ERROR),
+        '33014': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '33015': (INVALID_ORDER, TRADE_ERROR),
+        '33017': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '33021': (INVALID_ORDER, TRADE_ERROR),
+        '33022': (INVALID_ORDER, TRADE_ERROR),
+        '33024': (INVALID_ORDER, TRADE_ERROR),
+        '33025': (INVALID_ORDER, TRADE_ERROR),
+        '33027': (INVALID_ORDER, TRADE_ERROR),
+        '33028': (INVALID_ORDER, TRADE_ERROR),
+        '33029': (INVALID_ORDER, TRADE_ERROR),
+        '33059': (INVALID_ORDER, TRADE_ERROR),
+        '33060': (INVALID_ORDER, TRADE_ERROR),
+        '34001': (PERMISSION_DENIED, GENERAL_ERROR),
+        '34008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '34016': (PERMISSION_DENIED, GENERAL_ERROR),
+        '34017': (AUTHENTICATION, GENERAL_ERROR),
+        '34018': (AUTHENTICATION, GENERAL_ERROR),
+        '34019': (PERMISSION_DENIED, GENERAL_ERROR),
+        '34020': (PERMISSION_DENIED, GENERAL_ERROR),
+        '34023': (PERMISSION_DENIED, GENERAL_ERROR),
+        '35005': (AUTHENTICATION, GENERAL_ERROR),
+        '35008': (INVALID_ORDER, TRADE_ERROR),
+        '35010': (INVALID_ORDER, TRADE_ERROR),
+        '35012': (INVALID_ORDER, TRADE_ERROR),
+        '35014': (INVALID_ORDER, TRADE_ERROR),
+        '35015': (INVALID_ORDER, TRADE_ERROR),
+        '35019': (INVALID_ORDER, TRADE_ERROR),
+        '35020': (INVALID_ORDER, TRADE_ERROR),
+        '35021': (INVALID_ORDER, TRADE_ERROR),
+        '35025': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '35029': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '35030': (INVALID_ORDER, TRADE_ERROR),
+        '35031': (INVALID_ORDER, TRADE_ERROR),
+        '35040': (INVALID_ORDER, TRADE_ERROR),
+        '35046': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '35047': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '35049': (INVALID_ORDER, TRADE_ERROR),
+        '35050': (INVALID_ORDER, TRADE_ERROR),
+        '35052': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '35055': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '35059': (INVALID_ORDER, TRADE_ERROR),
+        '35060': (INVALID_ORDER, TRADE_ERROR),
+        '35061': (INVALID_ORDER, TRADE_ERROR),
+        '35062': (INVALID_ORDER, TRADE_ERROR),
+        '35063': (INVALID_ORDER, TRADE_ERROR),
+        '35064': (INVALID_ORDER, TRADE_ERROR),
+        '35066': (INVALID_ORDER, TRADE_ERROR),
+        '35067': (INVALID_ORDER, TRADE_ERROR),
+        '35068': (INVALID_ORDER, TRADE_ERROR),
+        '35069': (INVALID_ORDER, TRADE_ERROR),
+        '35070': (INVALID_ORDER, TRADE_ERROR),
+        '35071': (INVALID_ORDER, TRADE_ERROR),
+        '35072': (INVALID_ORDER, TRADE_ERROR),
+        '35073': (INVALID_ORDER, TRADE_ERROR),
+        '35074': (INVALID_ORDER, TRADE_ERROR),
+        '35075': (INVALID_ORDER, TRADE_ERROR),
+        '35076': (INVALID_ORDER, TRADE_ERROR),
+        '35077': (INVALID_ORDER, TRADE_ERROR),
+        '35078': (INVALID_ORDER, TRADE_ERROR),
+        '35079': (INVALID_ORDER, TRADE_ERROR),
+        '35080': (INVALID_ORDER, TRADE_ERROR),
+        '35081': (INVALID_ORDER, TRADE_ERROR),
+        '35082': (INVALID_ORDER, TRADE_ERROR),
+        '35083': (INVALID_ORDER, TRADE_ERROR),
+        '35084': (INVALID_ORDER, TRADE_ERROR),
+        '35085': (INVALID_ORDER, TRADE_ERROR),
+        '35086': (INVALID_ORDER, TRADE_ERROR),
+        '35087': (INVALID_ORDER, TRADE_ERROR),
+        '35088': (INVALID_ORDER, TRADE_ERROR),
+        '35089': (INVALID_ORDER, TRADE_ERROR),
+        '35095': (INVALID_ORDER, TRADE_ERROR),
+        '36001': (INVALID_ORDER, TRADE_ERROR),
+        '36002': (INVALID_ORDER, TRADE_ERROR),
+        '36101': (AUTHENTICATION, GENERAL_ERROR),
+        '36102': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36103': (AUTHENTICATION, GENERAL_ERROR),
+        '36104': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36105': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36106': (AUTHENTICATION, GENERAL_ERROR),
+        '36107': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36108': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '36109': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36201': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36202': (PERMISSION_DENIED, GENERAL_ERROR),
+        '36203': (INVALID_ORDER, TRADE_ERROR),
+        '36205': (INVALID_ORDER, TRADE_ERROR),
+        '36206': (INVALID_ORDER, TRADE_ERROR),
+        '36207': (INVALID_ORDER, TRADE_ERROR),
+        '36208': (INVALID_ORDER, TRADE_ERROR),
+        '36209': (INVALID_ORDER, TRADE_ERROR),
+        '36210': (INVALID_ORDER, TRADE_ERROR),
+        '36211': (INVALID_ORDER, TRADE_ERROR),
+        '36212': (INVALID_ORDER, TRADE_ERROR),
+        '36213': (INVALID_ORDER, TRADE_ERROR),
+        '36216': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '36217': (INVALID_ORDER, TRADE_ERROR),
+        '36218': (INVALID_ORDER, TRADE_ERROR),
+        '36219': (INVALID_ORDER, TRADE_ERROR),
+        '36220': (INVALID_ORDER, TRADE_ERROR),
+        '36221': (INVALID_ORDER, TRADE_ERROR),
+        '36222': (INVALID_ORDER, TRADE_ERROR),
+        '36223': (INVALID_ORDER, TRADE_ERROR),
+        '36224': (INVALID_ORDER, TRADE_ERROR),
+        '36225': (INVALID_ORDER, TRADE_ERROR),
+        '36226': (INVALID_ORDER, TRADE_ERROR),
+        '36227': (INVALID_ORDER, TRADE_ERROR),
+        '36228': (INVALID_ORDER, TRADE_ERROR),
+        '36229': (INVALID_ORDER, TRADE_ERROR),
+        '36230': (INVALID_ORDER, TRADE_ERROR),
+        '400': (INVALID_ORDER, TRADE_ERROR),
+        '40001': (AUTHENTICATION, GENERAL_ERROR),
+        '40002': (AUTHENTICATION, GENERAL_ERROR),
+        '40003': (AUTHENTICATION, GENERAL_ERROR),
+        '40006': (AUTHENTICATION, GENERAL_ERROR),
+        '40007': (INVALID_ORDER, TRADE_ERROR),
+        '40009': (AUTHENTICATION, GENERAL_ERROR),
+        '40010': (AUTHENTICATION, GENERAL_ERROR),
+        '40011': (AUTHENTICATION, GENERAL_ERROR),
+        '40012': (AUTHENTICATION, GENERAL_ERROR),
+        '40014': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40016': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40017': (INVALID_ORDER, TRADE_ERROR),
+        '400172': (INVALID_ORDER, TRADE_ERROR),
+        '40018': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40019': (INVALID_ORDER, TRADE_ERROR),
+        '40020': (INVALID_ORDER, TRADE_ERROR),
+        '40031': (AUTHENTICATION, GENERAL_ERROR),
+        '40037': (AUTHENTICATION, GENERAL_ERROR),
+        '40085': (PERMISSION_DENIED, GENERAL_ERROR),
+        '401': (AUTHENTICATION, GENERAL_ERROR),
+        '4010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40102': (INVALID_ORDER, TRADE_ERROR),
+        '40103': (INVALID_ORDER, TRADE_ERROR),
+        '40108': (INVALID_ORDER, TRADE_ERROR),
+        '40109': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '40201': (INVALID_ORDER, TRADE_ERROR),
+        '40203': (INVALID_ORDER, TRADE_ERROR),
+        '40204': (INVALID_ORDER, TRADE_ERROR),
+        '40205': (INVALID_ORDER, TRADE_ERROR),
+        '40206': (INVALID_ORDER, TRADE_ERROR),
+        '40207': (INVALID_ORDER, TRADE_ERROR),
+        '40208': (INVALID_ORDER, TRADE_ERROR),
+        '40209': (INVALID_ORDER, TRADE_ERROR),
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40301': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40302': (INVALID_ORDER, TRADE_ERROR),
+        '40303': (INVALID_ORDER, TRADE_ERROR),
+        '40304': (INVALID_ORDER, TRADE_ERROR),
+        '40305': (INVALID_ORDER, TRADE_ERROR),
+        '404': (INVALID_ORDER, TRADE_ERROR),
+        '40402': (INVALID_ORDER, TRADE_ERROR),
+        '40403': (INVALID_ORDER, TRADE_ERROR),
+        '40404': (INVALID_ORDER, TRADE_ERROR),
+        '40405': (INVALID_ORDER, TRADE_ERROR),
+        '40406': (INVALID_ORDER, TRADE_ERROR),
+        '405': (INVALID_ORDER, TRADE_ERROR),
+        '40500': (INVALID_ORDER, TRADE_ERROR),
+        '40506': (AUTHENTICATION, GENERAL_ERROR),
+        '40507': (AUTHENTICATION, GENERAL_ERROR),
+        '40700': (INVALID_ORDER, TRADE_ERROR),
+        '40705': (INVALID_ORDER, TRADE_ERROR),
+        '40706': (INVALID_ORDER, TRADE_ERROR),
+        '40707': (INVALID_ORDER, TRADE_ERROR),
+        '40708': (INVALID_ORDER, TRADE_ERROR),
+        '40711': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '40712': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '40762': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '40768': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '40774': (INVALID_ORDER, TRADE_ERROR),
+        '40917': (INVALID_ORDER, TRADE_ERROR),
+        '41117': (INVALID_ORDER, TRADE_ERROR),
+        '415': (INVALID_ORDER, TRADE_ERROR),
+        '43011': (INVALID_ORDER, TRADE_ERROR),
+        '43025': (INVALID_ORDER, TRADE_ERROR),
+        '43111': (PERMISSION_DENIED, GENERAL_ERROR),
+        '45113': (INVALID_ORDER, TRADE_ERROR),
+        '45122': (INVALID_ORDER, TRADE_ERROR),
+        '50004': (BAD_SYMBOL, GENERAL_ERROR),
+        '50006': (PERMISSION_DENIED, GENERAL_ERROR),
+        '50007': (PERMISSION_DENIED, GENERAL_ERROR),
+        '50014': (INVALID_ORDER, TRADE_ERROR),
+        '50015': (INVALID_ORDER, TRADE_ERROR),
+        '50016': (INVALID_ORDER, TRADE_ERROR),
+        '50017': (INVALID_ORDER, TRADE_ERROR),
+        '50018': (INVALID_ORDER, TRADE_ERROR),
+        '50019': (INVALID_ORDER, TRADE_ERROR),
+        '50020': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '50021': (INVALID_ORDER, TRADE_ERROR),
+        '50026': (INVALID_ORDER, TRADE_ERROR),
+        'accesskey not null': (AUTHENTICATION, GENERAL_ERROR),
+        'api signature not valid': (AUTHENTICATION, GENERAL_ERROR),
+        'base symbol error': (BAD_SYMBOL, GENERAL_ERROR),
+        'Cash Withdrawal Is Less Than The Minimum Value': (INVALID_ORDER, TRADE_ERROR),
+        'Cash Withdrawal Is More Than The Maximum Value': (INVALID_ORDER, TRADE_ERROR),
+        'illegal accesskey': (AUTHENTICATION, GENERAL_ERROR),
+        'illegal sign invalid': (AUTHENTICATION, GENERAL_ERROR),
+        'invalid accountId': (INVALID_ORDER, TRADE_ERROR),
+        'invalid address': (INVALID_ORDER, TRADE_ERROR),
+        'invalid amount': (INVALID_ORDER, TRADE_ERROR),
+        'invalid currency': (BAD_SYMBOL, GENERAL_ERROR),
+        'invalid end time': (INVALID_ORDER, TRADE_ERROR),
+        'invalid orderId': (INVALID_ORDER, TRADE_ERROR),
+        'invalid period': (INVALID_ORDER, TRADE_ERROR),
+        'invalid sign': (AUTHENTICATION, GENERAL_ERROR),
+        'invalid start time': (INVALID_ORDER, TRADE_ERROR),
+        'invalid symbol': (BAD_SYMBOL, GENERAL_ERROR),
+        'invalid type': (INVALID_ORDER, TRADE_ERROR),
+        'limit need price': (INVALID_ORDER, TRADE_ERROR),
+        'market no need price': (INVALID_ORDER, TRADE_ERROR),
+        'more than a daily rate of cash': (INVALID_ORDER, TRADE_ERROR),
+        'more than the maximum daily withdrawal amount': (INVALID_ORDER, TRADE_ERROR),
+        'order cancel fail': (INVALID_ORDER, TRADE_ERROR),
+        'order queryorder invalid': (INVALID_ORDER, TRADE_ERROR),
+        'permissions not right': (PERMISSION_DENIED, GENERAL_ERROR),
+        'sign not null': (AUTHENTICATION, GENERAL_ERROR),
+        'the account with in 24 hours ban coin': (PERMISSION_DENIED, GENERAL_ERROR),
+        'user forbid': (PERMISSION_DENIED, GENERAL_ERROR),
+        'user locked': (AUTHENTICATION, GENERAL_ERROR),
+        'User Prohibited Cash Withdrawal': (PERMISSION_DENIED, GENERAL_ERROR),
+        'your balance is low': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+},
 }
 
 class BitgetSpotSdk(Base):
@@ -39,6 +350,13 @@ class BitgetSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error',None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -83,87 +401,86 @@ class BitgetSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func=='get_price':
-            return 0
-        elif func=='get_bid_ask':
-            return 0,0
-        elif func=='place_order':
-            
-            if "43009" in str(error):
-                return self.skip_message
-            if "43001" in str(error):
-                return self.skip_message
-            if "41114" in str(error):
-                return self.skip_message
-            if "41113" in str(error):
-                return self.skip_message
-            if "43115" in str(error):
-                return self.skip_message
-            if "45110" in str(error):
-                return self.skip_message
-            if "43012" in str(error):
-                return self.skip_message
-            if "40808" in str(error):
-                return self.skip_message
-            if "41103" in str(error):
-                return self.skip_message
-            if "43119" in str(error):
-                return self.skip_message
-            if "43113" in str(error):
-                return self.skip_message
-            if "43008" in str(error):
-                return self.skip_message
-         
-        elif func=='get_my_trades':
-            None
-        elif func=='get_market_trades':
-            None
-        elif func=='get_klines':
-            if "40309" in str(error):
-                return self.skip_message
-        elif func=='get_history_fills':
-            if "40309" in str(error):
-                return self.skip_message
-            if "40034" in str(error):
-                return self.skip_message
-        elif func=='get_symbol_details':
-            None
-        elif func=='get_tickers':
-            if 'Connection broken' in str(error):
-                return self.skip_message
-            None
-        elif func=='get_account_wallet':
-            None
-        elif func=='get_balance':
-            return 0,0
-        elif func=='cancel_order':
-            if "43001" in str(error):
-                return self.skip_message
-        elif func=='cancel_orders':
-            if "43001" in str(error):
-                return self.skip_message
-
-        elif func=='get_order':
-            None
-        elif func=='get_open_orders':
-            None
-        elif func=='get_history_orders':
-            None
-        elif func=='batch_place_orders':
-            if "43001" in str(error):
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-    
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func=='get_price':
+#             return 0
+#         elif func=='get_bid_ask':
+#             return 0,0
+#         elif func=='place_order':
+#
+#             if "43009" in str(error):
+#                 return self.skip_message
+#             if "43001" in str(error):
+#                 return self.skip_message
+#             if "41114" in str(error):
+#                 return self.skip_message
+#             if "41113" in str(error):
+#                 return self.skip_message
+#             if "43115" in str(error):
+#                 return self.skip_message
+#             if "45110" in str(error):
+#                 return self.skip_message
+#             if "43012" in str(error):
+#                 return self.skip_message
+#             if "40808" in str(error):
+#                 return self.skip_message
+#             if "41103" in str(error):
+#                 return self.skip_message
+#             if "43119" in str(error):
+#                 return self.skip_message
+#             if "43113" in str(error):
+#                 return self.skip_message
+#             if "43008" in str(error):
+#                 return self.skip_message
+#
+#         elif func=='get_my_trades':
+#             None
+#         elif func=='get_market_trades':
+#             None
+#         elif func=='get_klines':
+#             if "40309" in str(error):
+#                 return self.skip_message
+#         elif func=='get_history_fills':
+#             if "40309" in str(error):
+#                 return self.skip_message
+#             if "40034" in str(error):
+#                 return self.skip_message
+#         elif func=='get_symbol_details':
+#             None
+#         elif func=='get_tickers':
+#             if 'Connection broken' in str(error):
+#                 return self.skip_message
+#             None
+#         elif func=='get_account_wallet':
+#             None
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func=='cancel_order':
+#             if "43001" in str(error):
+#                 return self.skip_message
+#         elif func=='cancel_orders':
+#             if "43001" in str(error):
+#                 return self.skip_message
+#
+#         elif func=='get_order':
+#             None
+#         elif func=='get_open_orders':
+#             None
+#         elif func=='get_history_orders':
+#             None
+#         elif func=='batch_place_orders':
+#             if "43001" in str(error):
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message    
     def get_bid_ask(self,symbol,delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -487,7 +804,7 @@ class BitgetSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -972,7 +1289,8 @@ if __name__ == "__main__":
             print("-" * 60)
     print ("SUB ACCOUNT")
     import json
-    account_api=json.loads(os.environ['BOT_ACCOUNT'])['BITGET_MAIN']
+    import orjson
+    account_api=orjson.loads(os.environ['BOT_ACCOUNT'])['BITGET_MAIN']
     spot=BitgetSpotSdk(
         {
             'api_key': account_api['API_KEY'],
@@ -1039,7 +1357,7 @@ if __name__ == "__main__":
         print (f'{item['clientOid']} price: {float(item['priceAvg'])} amount:{float(item['priceAvg'])*float(item['size'])} at {datetime.fromtimestamp(float(item['uTime']) / 1000)}')
     
     print ("MAIN ACCOUNT")
-    account_api=json.loads(os.environ['BOT_ACCOUNT'])['BITGET_MAIN_TEST']
+    account_api=orjson.loads(os.environ['BOT_ACCOUNT'])['BITGET_MAIN_TEST']
     spot=BitgetSpotSdk(
         {
             'api_key': account_api['API_KEY'],
@@ -1059,3 +1377,5 @@ if __name__ == "__main__":
     # orderStatus = bitget_future.get_order("MOCAUSDT", "1255449554497187850")
     # print(orderStatus)
     raise
+
+BitgetSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

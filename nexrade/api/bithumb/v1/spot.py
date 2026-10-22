@@ -6,6 +6,8 @@ import requests
 from typing import Dict, Any
 from urllib.parse import urlencode
 
+import pyureq
+
 class BithumbSpotApi:
     MAINNET_URL = "https://api.bithumb.com"
     TESTNET_URL = "https://api.bithumb.com"
@@ -17,6 +19,9 @@ class BithumbSpotApi:
         self.proxies = proxies or {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def _get_nonce(self):
         """Generate nonce using current timestamp in milliseconds"""
@@ -77,7 +82,7 @@ class BithumbSpotApi:
             'Content-Type': 'application/x-www-form-urlencoded',
         }
 
-        response = requests.request(
+        response = self.session.request(
             method,
             url,
             headers=headers,

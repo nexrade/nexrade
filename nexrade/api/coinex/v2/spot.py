@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -76,7 +77,7 @@ class CoinexSpotApi:
             # Include body for POST/PUT - ensure consistent JSON serialization
             if isinstance(data, dict):
                 # Use consistent JSON serialization with sorted keys and no spaces
-                body_str = json.dumps(data, separators=(',', ':'), sort_keys=True)
+                body_str = orjson.dumps(data, option=orjson.OPT_SORT_KEYS).decode('utf-8')
             else:
                 body_str = data
             prepared_str = method + request_path + body_str + timestamp

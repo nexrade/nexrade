@@ -11,6 +11,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 import re
 import random
@@ -61,6 +63,173 @@ def  _clamp_depth_level(limit):
     return _BINGX_DEPTH_LEVELS[0]
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    # Sources cross-checked 2026-10-22: the official BingX docs-v3 error
+    # reference (https://bingx-api.github.io/docs-v3/#/en/info — the SPA bundle
+    # renders five separate tables: http / gateway / futures / spot / account;
+    # the HTTP, GATEWAY and FUTURES tables are the ones that apply here),
+    # bingx exception map (which still carries the legacy v2 800xx
+    # codes), and this file's pre-migration _default_handle_error skip
+    # vocabulary (kept verbatim below, nothing removed).
+    'exceptions': {
+        # Official HTTP-level codes (4xx/5xx families the docs tabulate)
+        '400': (INVALID_ORDER, GENERAL_ERROR),          # Bad Request — invalid request format
+        '401': (AUTHENTICATION, GENERAL_ERROR),         # Unauthorized — invalid API Key
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),      # Forbidden
+        '404': (OPERATION_FAILED, GENERAL_ERROR),       # Not Found
+        # Auth / request-validity (100001-1004xx)
+        '100001': (AUTHENTICATION, GENERAL_ERROR),      # signature verification failed
+        '100004': (PERMISSION_DENIED, GENERAL_ERROR),   # API key lacks trading permission
+        '100205': (OPERATION_FAILED, GENERAL_ERROR),    # REPEAT_REQUEST (legacy v2 universal code)
+        '100400': (INVALID_ORDER, GENERAL_ERROR),       # request parameter error / resource not found
+        '100401': (AUTHENTICATION, GENERAL_ERROR),      # AUTHENTICATION_FAIL (legacy v2 universal code)
+        '100404': (OPERATION_FAILED, GENERAL_ERROR),    # API path does not exist / wrong method
+        #   (the docs-v3 SPOT table reuses 100404 for "order does not exist";
+        #   the futures error reference routes order-level misses to 109421/80016,
+        #   so the generic reading — path/method — is the one mapped here)
+        '100412': (AUTHENTICATION, GENERAL_ERROR),      # request missing the signature parameter
+        '100413': (AUTHENTICATION, GENERAL_ERROR),      # API key incorrect or missing
+        '100414': (AUTHENTICATION, GENERAL_ERROR),      # risk-control check fail (: AccountSuspended)
+        '100419': (PERMISSION_DENIED, GENERAL_ERROR),   # IP not in the API key whitelist
+        '100421': (AUTHENTICATION, GENERAL_ERROR),      # null timestamp / clock skew (persistent — skip)
+        #   (the docs-v3 SPOT table reuses 100421 for "request rejected / pair
+        #   restricted from API trading"; the futures reading — timestamp — is
+        #   the one mapped here)
+        '100204': (OPERATION_FAILED, GENERAL_ERROR),    # requested data not found (symbol/data missing)
+        '100440': (INVALID_PRICE, TRADE_ERROR),         # order price deviates too far from market (price protection)
+        # Balance / margin / position (1002xx-101xxx)
+        '100202': (INSUFFICIENT_FUNDS, TRADE_ERROR),    # account balance insufficient
+        '101201': (INVALID_LEVERAGE, TRADE_ERROR),      # position too large for the requested leverage
+        '101202': (INVALID_COST, TRADE_ERROR),          # order value below contract minimum
+        '101204': (INSUFFICIENT_MARGIN, TRADE_ERROR),   # insufficient margin to place the order
+        '101205': (POSITION_NOT_FOUND, TRADE_ERROR),    # no position to close
+        '101206': (INSUFFICIENT_FUNDS, TRADE_ERROR),    # available balance insufficient
+        '101209': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),   # max position value for the current leverage reached
+        '101210': (PERMISSION_DENIED, GENERAL_ERROR),   # restricted region / account abnormal
+        '101211': (INVALID_PRICE, TRADE_ERROR),         # order price outside allowed range
+        '101212': (INSUFFICIENT_FUNDS, TRADE_ERROR),    # balance insufficient for this order
+        '101215': (POST_ONLY_REJECTED, TRADE_ERROR),    # post-only cancelled (would have crossed)
+        '101222': (INVALID_LEVERAGE, TRADE_ERROR),      # current leverage risk too high
+        '101253': (INSUFFICIENT_MARGIN, TRADE_ERROR),   # insufficient margin (incl. adjustable)
+        '101290': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only exceeds current position size
+        '101400': (INVALID_ORDER, TRADE_ERROR),         # order parameter validation failed
+        # Trade-gating (leverage limits, suspended pairs, order/position caps)
+        '101414': (INVALID_LEVERAGE, TRADE_ERROR),      # leverage exceeds limit
+        '101415': (BAD_SYMBOL, GENERAL_ERROR),          # pair suspended from opening positions
+        '101419': (INVALID_ORDER, TRADE_ERROR),         # pending orders reached the upper limit
+        '101429': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),   # order exceeds the position limit
+        '101434': (INVALID_ORDER, TRADE_ERROR),         # trial-fund account: both-side positions not allowed
+        '101460': (INVALID_PRICE, TRADE_ERROR),         # long price must exceed est. liquidation price
+        '101461': (INVALID_PRICE, TRADE_ERROR),         # short price must be below est. liquidation price
+        '101479': (INVALID_ORDER, TRADE_ERROR),         # position not in isolated margin mode
+        '101481': (OPERATION_FAILED, TRADE_ERROR),      # clientOrderID already used
+        '101483': (PERMISSION_DENIED, GENERAL_ERROR),   # advanced KYC required
+        '101484': (PERMISSION_DENIED, GENERAL_ERROR),   # restricted region / advanced KYC required
+        '101485': (INVALID_SIZE, TRADE_ERROR),          # closing size below minimum
+        '102201': (INSUFFICIENT_MARGIN, TRADE_ERROR),   # fill would push assets negative
+        # Account-mode switches (position mode etc.)
+        '104103': (OPERATION_FAILED, GENERAL_ERROR),    # cannot switch position mode with positions/open orders
+        '104108': (OPERATION_FAILED, GENERAL_ERROR),    # one-way mode has no separate isolated margin
+        '104414': (PERMISSION_DENIED, GENERAL_ERROR),   # feature unavailable to copy-trading lead traders
+        # Request-parameter family (109xxx)
+        '109201': (OPERATION_FAILED, TRADE_ERROR),      # same order number submitted twice in a short period
+        '109400': (INVALID_ORDER, GENERAL_ERROR),       # invalid request params (symbol format, depth limit...)
+        '109417': (BAD_SYMBOL, GENERAL_ERROR),          # pair in pre-launch status
+        '109418': (BAD_SYMBOL, GENERAL_ERROR),          # pair offline (order via OpenAPI impossible)
+        '109420': (POSITION_NOT_FOUND, TRADE_ERROR),    # no position for the symbol
+        '109421': (ORDER_NOT_FOUND, CANCEL_ERROR),      # order does not exist (filled/cancelled/wrong id)
+        '109425': (BAD_SYMBOL, GENERAL_ERROR),          # trading pair does not exist / unsupported
+        '109430': (OPERATION_FAILED, GENERAL_ERROR),    # pending TWAP orders block the request
+        '110203': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # available amount to close insufficient
+        '110206': (INVALID_ORDER, TRADE_ERROR),         # TP/SL order count at maximum
+        '110280': (BAD_SYMBOL, GENERAL_ERROR),          # pair suspended from opening positions
+        '110284': (NOT_SUPPORTED, TRADE_ERROR),         # guaranteed stop loss unsupported for this pair/account
+        '110287': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),   # max position value for the current leverage reached
+        # Order/TP-SL parameter family (1104xx-1105xx)
+        '110400': (INVALID_ORDER, TRADE_ERROR),         # order params invalid (price/quantity ...)
+        '110402': (INVALID_PRICE, TRADE_ERROR),         # price below minimum
+        '110406': (OPERATION_FAILED, TRADE_ERROR),      # SL order already exists for the position
+        '110407': (OPERATION_FAILED, TRADE_ERROR),      # TP order already exists for the position
+        '110411': (INVALID_PRICE, TRADE_ERROR),         # long SL price must be below current price
+        '110412': (INVALID_PRICE, TRADE_ERROR),         # short SL price must be above current price
+        '110413': (INVALID_PRICE, TRADE_ERROR),         # long TP price must be above current price
+        '110414': (INVALID_PRICE, TRADE_ERROR),         # short TP price must be below current price
+        '110415': (INVALID_PRICE, TRADE_ERROR),         # trailing-stop callback rate below minimum
+        '110418': (INVALID_PRICE, TRADE_ERROR),         # trailing-stop distance exceeds maximum
+        '110419': (INVALID_PRICE, TRADE_ERROR),         # short trailing activation vs Last/Mark
+        '110420': (INVALID_PRICE, TRADE_ERROR),         # long trailing activation vs Last/Mark
+        '110422': (INVALID_SIZE, TRADE_ERROR),          # order size below per-order minimum
+        '110424': (INSUFFICIENT_FUNDS, TRADE_ERROR),    # order size exceeds available balance
+        '110425': (INVALID_SIZE, TRADE_ERROR),          # size violates contract precision / step size
+        '110426': (INVALID_ORDER, TRADE_ERROR),         # submitted order params invalid
+        '110427': (INVALID_PRICE, TRADE_ERROR),         # SL limit price below allowed minimum
+        '110428': (INVALID_PRICE, TRADE_ERROR),         # SL limit price above allowed maximum
+        '112414': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),   # total position amount at platform limit
+        # Account-scope / spot-leaked codes (kept for hot-portfolio coverage)
+        '100403': (PERMISSION_DENIED, GENERAL_ERROR),   # endpoint restricted to main accounts
+        '100437': (BAD_SYMBOL, GENERAL_ERROR),          # coin does not exist (deposit-address queries)
+        '100441': (PERMISSION_DENIED, GENERAL_ERROR),   # account abnormal / advanced KYC required
+        '100450': (OPERATION_FAILED, GENERAL_ERROR),    # account info incorrect (invalid sub-account UID)
+        '100490': (BAD_SYMBOL, GENERAL_ERROR),          # spot trading pair offline
+        '101402': (PERMISSION_DENIED, GENERAL_ERROR),   # account not permitted for this pair
+        # Legacy v2 business codes (still seen live;  keeps mapping them)
+        '80001': (OPERATION_FAILED, GENERAL_ERROR),     # request failed
+        '80012': (INSUFFICIENT_MARGIN, TRADE_ERROR),    # margin is not enough (nested Code:101253)
+        '80014': (INVALID_ORDER, GENERAL_ERROR),        # invalid parameter
+        '80016': (ORDER_NOT_FOUND, CANCEL_ERROR),       # order does not exist
+        '80017': (POSITION_NOT_FOUND, TRADE_ERROR),     # position does not exist
+        #  text keys (transfer-family errors the venue returns as free
+        # text). 'Insufficient assets' must come BEFORE the broad 'insufficient'
+        # key below, or the broad one would swallow it.
+        'transfertype': (INVALID_ORDER, GENERAL_ERROR),  # "illegal transferType"
+        'illegal transferType': (INVALID_ORDER, GENERAL_ERROR),
+        'Insufficient assets': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        # Pre-existing text keys from the old _default_handle_error (kept verbatim);
+        # broad text keys stay LAST so the specific keys above are matched first.
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'leverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'min ': (OPERATION_FAILED, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order does not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'zero': (OPERATION_FAILED, TRADE_ERROR),
+    },
+    # Deliberately omitted -> retry (the venue asks the caller to back off and
+    # retry, or the fault is transient):
+    #   http    — 418 (IP auto-banned after 429 — hammering it makes the ban
+    #             worse), 429, 500, 504;
+    #   gateway — 100410 (rate limit, "retry after the cooldown period"),
+    #             100500 (system busy);
+    #   futures — 101214 (funding-fee settlement in progress), 101219 (assets
+    #             being processed), 101412 (account info changed — refresh and
+    #             retry), 101413/104424 (non-trading hours — "retry during
+    #             trading hours"), 109403/109429 (temporary risk-control
+    #             throttle — fix the root cause, retry later), 109500 (internal
+    #             server error), 109701 (network exception), 110500 (order
+    #             system busy);
+    #   legacy  — 100503 (SERVER_BUSY, per the v2 universal-status list).
+}
 class BingXFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -79,6 +248,13 @@ class BingXFutureSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -130,38 +306,37 @@ class BingXFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            if 'insufficient' in err or 'balance' in err:
-                return self.skip_message
-            if 'no position' in err or ('position' in err and 'zero' in err):
-                return self.skip_message
-            if 'minimum' in err or 'min ' in err:
-                return self.skip_message
-            if 'leverage' in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if "order does not exist" in err or "not found" in err:
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             if 'insufficient' in err or 'balance' in err:
+#                 return self.skip_message
+#             if 'no position' in err or ('position' in err and 'zero' in err):
+#                 return self.skip_message
+#             if 'minimum' in err or 'min ' in err:
+#                 return self.skip_message
+#             if 'leverage' in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if "order does not exist" in err or "not found" in err:
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── symbol format ───────────────────────────────────────────────────
     def reformat_symbol(self, symbol):
         """``BTCUSDT`` -> ``BTC-USDT`` (BingX swap uses a hyphenated symbol).
@@ -411,7 +586,7 @@ class BingXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade schema (empty list on error).
 
         BingX swap ``quote/ticker`` returns ``{'code':0,'data':[...]}``; each
@@ -1101,3 +1276,5 @@ class BingXFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+BingXFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

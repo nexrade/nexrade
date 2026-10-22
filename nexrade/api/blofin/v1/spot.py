@@ -27,6 +27,7 @@ import base64
 import hashlib
 import hmac
 import json
+import orjson
 import time
 import uuid
 
@@ -88,7 +89,7 @@ class BlofinSpotApi:
     def _body_string(params):
         if params is None or params == {} or params == []:
             return ''
-        return json.dumps(params, separators=(',', ':'))
+        return orjson.dumps(params).decode('utf-8')
 
     def _path(self, endpoint):
         if not endpoint.startswith('/'):

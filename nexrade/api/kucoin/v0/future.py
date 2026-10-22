@@ -1,10 +1,13 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
 import base64
 import requests
 from urllib.parse import urlencode
+
+import pyureq
 
 class KuCoinFutureApi:
     MAINNET_URL = "https://api-futures.kucoin.com"
@@ -20,7 +23,9 @@ class KuCoinFutureApi:
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
-        self.session = requests.Session() if hasattr(requests, 'Session') else None
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         
   
         
@@ -53,7 +58,7 @@ class KuCoinFutureApi:
             request_body = None
         else:
             if params:
-                json_params = json.dumps(params, separators=(',', ':'), sort_keys=True)
+                json_params = orjson.dumps(params, option=orjson.OPT_SORT_KEYS).decode('utf-8')
                 str_to_sign = timestamp + method + path + json_params
                 request_body = json_params
             else:
@@ -85,16 +90,12 @@ class KuCoinFutureApi:
             'Content-Type': 'application/json'
         }
         
-        if self.session:
-            if method == 'GET':
-                response = self.session.get(url, headers=headers, timeout=self.timeout, proxies=self.proxies)
-            else:
-                response = self.session.request(method, url, headers=headers, data=request_body, timeout=self.timeout, proxies=self.proxies)
+        # The signed payload for GET rides in the query string, for POST it
+        # rides in the body — both are sent verbatim.
+        if method == 'GET':
+            response = self.session.get(url, headers=headers, timeout=self.timeout, proxies=self.proxies)
         else:
-            if method == 'GET':
-                response = requests.get(url, headers=headers, timeout=self.timeout, proxies=self.proxies)
-            else:
-                response = requests.request(method, url, headers=headers, data=request_body, timeout=self.timeout, proxies=self.proxies)
+            response = self.session.request(method, url, headers=headers, data=request_body, timeout=self.timeout, proxies=self.proxies)
         
         if self.save_header:
             self.header = dict(response.headers)

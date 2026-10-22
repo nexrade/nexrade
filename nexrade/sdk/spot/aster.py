@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -59,6 +61,166 @@ _SKIP_ERROR_TEXT = (
 )
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'open_buy': (OPERATION_FAILED, TRADE_ERROR),
+        'open_buy_skip_existing': (OPERATION_FAILED, TRADE_ERROR),
+        'open_sell': (OPERATION_FAILED, TRADE_ERROR),
+        'open_sell_skip_existing': (OPERATION_FAILED, TRADE_ERROR),
+            # derived labels (skip on match):
+        '-1002': (AUTHENTICATION, GENERAL_ERROR),
+        '-1005': (INVALID_ORDER, TRADE_ERROR),
+        '-1011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1013': (INVALID_ORDER, TRADE_ERROR),
+        '-1020': (NOT_SUPPORTED, GENERAL_ERROR),
+        '-1022': (AUTHENTICATION, GENERAL_ERROR),
+        '-1023': (INVALID_ORDER, TRADE_ERROR),
+        '-1100': (INVALID_ORDER, TRADE_ERROR),
+        '-1101': (INVALID_ORDER, TRADE_ERROR),
+        '-1102': (INVALID_ORDER, TRADE_ERROR),
+        '-1103': (INVALID_ORDER, TRADE_ERROR),
+        '-1104': (INVALID_ORDER, TRADE_ERROR),
+        '-1105': (INVALID_ORDER, TRADE_ERROR),
+        '-1106': (INVALID_ORDER, TRADE_ERROR),
+        '-1108': (INVALID_ORDER, TRADE_ERROR),
+        '-1109': (INVALID_ORDER, TRADE_ERROR),
+        '-1110': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1111': (INVALID_ORDER, TRADE_ERROR),
+        '-1112': (INVALID_ORDER, TRADE_ERROR),
+        '-1113': (INVALID_ORDER, TRADE_ERROR),
+        '-1114': (INVALID_ORDER, TRADE_ERROR),
+        '-1115': (INVALID_ORDER, TRADE_ERROR),
+        '-1116': (INVALID_ORDER, TRADE_ERROR),
+        '-1117': (INVALID_ORDER, TRADE_ERROR),
+        '-1118': (INVALID_ORDER, TRADE_ERROR),
+        '-1119': (INVALID_ORDER, TRADE_ERROR),
+        '-1120': (INVALID_ORDER, TRADE_ERROR),
+        '-1121': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1125': (AUTHENTICATION, GENERAL_ERROR),
+        '-1127': (INVALID_ORDER, TRADE_ERROR),
+        '-1128': (INVALID_ORDER, TRADE_ERROR),
+        '-1130': (INVALID_ORDER, TRADE_ERROR),
+        '-1136': (INVALID_ORDER, TRADE_ERROR),
+        '-2010': (INVALID_ORDER, TRADE_ERROR),
+        '-2011': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2013': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2014': (AUTHENTICATION, GENERAL_ERROR),
+        '-2015': (AUTHENTICATION, GENERAL_ERROR),
+        '-2018': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-2019': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-2023': (AUTHENTICATION, GENERAL_ERROR),
+        '-2024': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-2026': (NOT_SUPPORTED, GENERAL_ERROR),
+        '-2027': (INVALID_ORDER, TRADE_ERROR),
+        '-2028': (INVALID_ORDER, TRADE_ERROR),
+        '-4000': (INVALID_ORDER, TRADE_ERROR),
+        '-4001': (INVALID_ORDER, TRADE_ERROR),
+        '-4002': (INVALID_ORDER, TRADE_ERROR),
+        '-4003': (INVALID_ORDER, TRADE_ERROR),
+        '-4004': (INVALID_ORDER, TRADE_ERROR),
+        '-4005': (INVALID_ORDER, TRADE_ERROR),
+        '-4006': (INVALID_ORDER, TRADE_ERROR),
+        '-4007': (INVALID_ORDER, TRADE_ERROR),
+        '-4008': (INVALID_ORDER, TRADE_ERROR),
+        '-4009': (INVALID_ORDER, TRADE_ERROR),
+        '-4010': (INVALID_ORDER, TRADE_ERROR),
+        '-4011': (INVALID_ORDER, TRADE_ERROR),
+        '-4013': (INVALID_ORDER, TRADE_ERROR),
+        '-4014': (INVALID_ORDER, TRADE_ERROR),
+        '-4015': (INVALID_ORDER, TRADE_ERROR),
+        '-4016': (INVALID_ORDER, TRADE_ERROR),
+        '-4017': (INVALID_ORDER, TRADE_ERROR),
+        '-4018': (INVALID_ORDER, TRADE_ERROR),
+        '-4019': (INVALID_ORDER, TRADE_ERROR),
+        '-4020': (INVALID_ORDER, TRADE_ERROR),
+        '-4021': (INVALID_ORDER, TRADE_ERROR),
+        '-4023': (INVALID_ORDER, TRADE_ERROR),
+        '-4024': (INVALID_ORDER, TRADE_ERROR),
+        '-4025': (INVALID_ORDER, TRADE_ERROR),
+        '-4026': (INVALID_ORDER, TRADE_ERROR),
+        '-4027': (INVALID_ORDER, TRADE_ERROR),
+        '-4028': (INVALID_ORDER, TRADE_ERROR),
+        '-4029': (INVALID_ORDER, TRADE_ERROR),
+        '-4030': (INVALID_ORDER, TRADE_ERROR),
+        '-4031': (INVALID_ORDER, TRADE_ERROR),
+        '-4033': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4044': (INVALID_ORDER, TRADE_ERROR),
+        '-4050': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-4051': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-4055': (INVALID_ORDER, TRADE_ERROR),
+        '-4056': (AUTHENTICATION, GENERAL_ERROR),
+        '-4057': (AUTHENTICATION, GENERAL_ERROR),
+        '-4058': (INVALID_ORDER, TRADE_ERROR),
+        '-4060': (INVALID_ORDER, TRADE_ERROR),
+        '-4061': (INVALID_ORDER, TRADE_ERROR),
+        '-4063': (INVALID_ORDER, TRADE_ERROR),
+        '-4064': (INVALID_ORDER, TRADE_ERROR),
+        '-4065': (INVALID_ORDER, TRADE_ERROR),
+        '-4066': (INVALID_ORDER, TRADE_ERROR),
+        '-4069': (INVALID_ORDER, TRADE_ERROR),
+        '-4070': (INVALID_ORDER, TRADE_ERROR),
+        '-4071': (INVALID_ORDER, TRADE_ERROR),
+        '-4073': (INVALID_ORDER, TRADE_ERROR),
+        '-4074': (INVALID_ORDER, TRADE_ERROR),
+        '-4078': (INVALID_ORDER, TRADE_ERROR),
+        '-4079': (INVALID_ORDER, TRADE_ERROR),
+        '-4080': (INVALID_ORDER, TRADE_ERROR),
+        '-4081': (INVALID_ORDER, TRADE_ERROR),
+        '-4083': (OPERATION_FAILED, TRADE_ERROR),
+        '-4084': (NOT_SUPPORTED, GENERAL_ERROR),
+        '-4085': (INVALID_ORDER, TRADE_ERROR),
+        '-4086': (INVALID_ORDER, TRADE_ERROR),
+        '-4087': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4088': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4104': (BAD_SYMBOL, GENERAL_ERROR),
+        '-4114': (INVALID_ORDER, TRADE_ERROR),
+        '-4118': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-4131': (INVALID_ORDER, TRADE_ERROR),
+        '-4135': (INVALID_ORDER, TRADE_ERROR),
+        '-4137': (INVALID_ORDER, TRADE_ERROR),
+        '-4139': (INVALID_ORDER, TRADE_ERROR),
+        '-4142': (INVALID_ORDER, TRADE_ERROR),
+        '-4144': (BAD_SYMBOL, GENERAL_ERROR),
+        '-4164': (INVALID_ORDER, TRADE_ERROR),
+        '-4165': (INVALID_ORDER, TRADE_ERROR),
+        '-4183': (INVALID_ORDER, TRADE_ERROR),
+        '-4184': (INVALID_ORDER, TRADE_ERROR),
+        # DEPOSIT_REQUIRED — the wallet-transfer endpoint answers this when the
+        # account has no deposit history. Permanent until a human funds the
+        # account, so retrying the same transfer cannot succeed.
+        '-5050': (OPERATION_FAILED, GENERAL_ERROR),
+        # Wording fallbacks for messages that carry no stable code
+        # (_SKIP_ERROR_TEXT). Broad text keys stay LAST so the numeric keys
+        # above are matched first.
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'unknown order': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid symbol': (BAD_SYMBOL, GENERAL_ERROR),
+        'precision is over': (INVALID_SIZE, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'filter failure': (INVALID_ORDER, TRADE_ERROR),
+        'invalid tif': (INVALID_ORDER_TYPE, TRADE_ERROR),
+},
+}
+
 class AsterSpotSdk(Base):
     """Aster spot SDK — https://sapi.asterdex.com
 
@@ -104,6 +266,13 @@ class AsterSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.testnet = config.get('testnet', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
 
@@ -164,42 +333,41 @@ class AsterSpotSdk(Base):
         else:
             print(f"{self.title}:{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        err = str(error).lower()
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders', 'open_buy', 'open_sell',
-                      'open_buy_skip_existing', 'open_sell_skip_existing'):
-            for code in _SKIP_ERROR_CODES:
-                if code in err:
-                    return self.skip_message
-            for text in _SKIP_ERROR_TEXT:
-                if text in err:
-                    return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            for code in ('-2011', '-2013'):
-                if code in err:
-                    return self.skip_message
-            for text in ('order not found', 'unknown order', 'does not exist'):
-                if text in err:
-                    return self.skip_message
-
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         err = str(error).lower()
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders', 'open_buy', 'open_sell',
+#                       'open_buy_skip_existing', 'open_sell_skip_existing'):
+#             for code in _SKIP_ERROR_CODES:
+#                 if code in err:
+#                     return self.skip_message
+#             for text in _SKIP_ERROR_TEXT:
+#                 if text in err:
+#                     return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             for code in ('-2011', '-2013'):
+#                 if code in err:
+#                     return self.skip_message
+#             for text in ('order not found', 'unknown order', 'does not exist'):
+#                 if text in err:
+#                     return self.skip_message
+#
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Aster spot uses the unified form natively (BTCUSDT)."""
         return str(symbol or '').upper()
@@ -336,7 +504,7 @@ class AsterSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade schema.
 
         Rows are filtered to the pairs exchangeInfo actually lists for spot.
@@ -1144,3 +1312,4 @@ class AsterSpotSdk(Base):
 if __name__ == "__main__":
     import env
 
+AsterSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

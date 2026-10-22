@@ -15,6 +15,8 @@ from time import sleep
 from typing import Any, Dict
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.hotcoin import HotcoinSpotApi
 from nexrade.utils import common
@@ -40,6 +42,44 @@ _QUOTES = ('USDT', 'USDC', 'HAI', 'BTC')
 # 8 partial-filled-then-cancelled.
 _TERMINAL_STATUS = (3, 5, 8)
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'cancelled': (ORDER_CLOSED, CANCEL_ERROR),
+        'completed': (OPERATION_FAILED, TRADE_ERROR),
+        'disable': (OPERATION_FAILED, TRADE_ERROR),
+        'exceed': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid amount': (INVALID_SIZE, TRADE_ERROR),
+        'invalid price': (INVALID_PRICE, TRADE_ERROR),
+        'invalid symbol': (BAD_SYMBOL, TRADE_ERROR),
+        'min order': (OPERATION_FAILED, TRADE_ERROR),
+        'minorder': (OPERATION_FAILED, TRADE_ERROR),
+        'no such order': (OPERATION_FAILED, TRADE_ERROR),
+        'not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+    },
+}
 
 class HotcoinSpotSdk(Base):
     """Hotcoin spot SDK (https://www.hotcoin.com).
@@ -74,6 +114,13 @@ class HotcoinSpotSdk(Base):
         self.redis_cache: RedisCache = resolve_cache(
             {**config, "redis_index": self.redis_index})
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
 
@@ -134,39 +181,38 @@ class HotcoinSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            err = str(error).lower()
-            # Non-retryable order rejections (insufficient funds, limits,
-            # disabled pair) — retrying in a loop would just spin.
-            if any(t in err for t in ('insufficient', 'not enough', 'balance',
-                                      'min order', 'minorder', 'invalid price',
-                                      'invalid amount', 'invalid symbol',
-                                      'disable', 'exceed')):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if any(t in err for t in ('order not found', 'not found',
-                                      'not exist', 'no such order',
-                                      'cancelled', 'completed')):
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             err = str(error).lower()
+#             # Non-retryable order rejections (insufficient funds, limits,
+#             # disabled pair) — retrying in a loop would just spin.
+#             if any(t in err for t in ('insufficient', 'not enough', 'balance',
+#                                       'min order', 'minorder', 'invalid price',
+#                                       'invalid amount', 'invalid symbol',
+#                                       'disable', 'exceed')):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if any(t in err for t in ('order not found', 'not found',
+#                                       'not exist', 'no such order',
+#                                       'cancelled', 'completed')):
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Unified ``BTCUSDT`` → Hotcoin native ``btc_usdt``.
 
@@ -506,7 +552,7 @@ class HotcoinSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade schema.
 
         Hotcoin row fields: {symbol,high,vol,amount,last,low,buy,sell,
@@ -1189,3 +1235,5 @@ class HotcoinSpotSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+HotcoinSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

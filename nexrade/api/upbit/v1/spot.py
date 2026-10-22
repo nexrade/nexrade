@@ -6,6 +6,8 @@ import requests
 from typing import Dict, Any
 from urllib.parse import urlencode
 
+import pyureq
+
 class UpbitSpotApi:
     MAINNET_URL = "https://api.upbit.com"
     TESTNET_URL = "https://api.upbit.com"
@@ -17,6 +19,9 @@ class UpbitSpotApi:
         self.proxies = proxies or {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def public_request(self, method: str, path: str, params: Dict[str, Any] = None) -> Dict:
         """Make public API request using configured scraping method"""
@@ -67,19 +72,22 @@ class UpbitSpotApi:
             'Accept': 'application/json',
         }
 
+        # The canonical string is already url-encoded, so it is appended to the
+        # URL by hand — pyureq's ``params=`` cannot take a pre-encoded string.
+        if canonical:
+            url = f'{url}?{canonical}'
+
         if method == 'GET':
-            response = requests.get(
+            response = self.session.get(
                 url,
                 headers=headers,
-                params=canonical if canonical else None,
                 timeout=self.timeout,
                 proxies=self.proxies,
             )
         elif method == 'DELETE':
-            response = requests.delete(
+            response = self.session.delete(
                 url,
                 headers=headers,
-                params=canonical if canonical else None,
                 timeout=self.timeout,
                 proxies=self.proxies,
             )
@@ -87,7 +95,7 @@ class UpbitSpotApi:
             # Upbit private POSTs accept form-urlencoded bodies; sending
             # JSON here would break both the hash and the wire format.
             headers['Content-Type'] = 'application/x-www-form-urlencoded'
-            response = requests.post(
+            response = self.session.post(
                 url,
                 headers=headers,
                 data=canonical,

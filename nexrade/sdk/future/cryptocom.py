@@ -11,6 +11,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.cryptocom import CryptocomFutureApi
@@ -29,6 +31,44 @@ _TIMEFRAME_MAP = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'amount': (INVALID_SIZE, TRADE_ERROR),
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'exceed': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'leverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'no order': (OPERATION_FAILED, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'null id and oid': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position size is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'post_only': (POST_ONLY_REJECTED, TRADE_ERROR),
+        'quantity': (INVALID_SIZE, TRADE_ERROR),
+        'size': (INVALID_SIZE, TRADE_ERROR),
+        'would': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
+
 class CryptocomFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -44,6 +84,13 @@ class CryptocomFutureSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -88,49 +135,48 @@ class CryptocomFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            if "insufficient" in err and "balance" in err:
-                return self.skip_message
-            if "no position" in err:
-                return self.skip_message
-            if "position size is zero" in err:
-                return self.skip_message
-            if "minimum" in err and ("amount" in err or "quantity" in err or "size" in err):
-                return self.skip_message
-            if "exceed" in err and "leverage" in err:
-                return self.skip_message
-            if "post_only" in err and "would" in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if "not found" in err or "no order" in err:
-                return self.skip_message
-            if "null id and oid" in err:
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             if "insufficient" in err and "balance" in err:
+#                 return self.skip_message
+#             if "no position" in err:
+#                 return self.skip_message
+#             if "position size is zero" in err:
+#                 return self.skip_message
+#             if "minimum" in err and ("amount" in err or "quantity" in err or "size" in err):
+#                 return self.skip_message
+#             if "exceed" in err and "leverage" in err:
+#                 return self.skip_message
+#             if "post_only" in err and "would" in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if "not found" in err or "no order" in err:
+#                 return self.skip_message
+#             if "null id and oid" in err:
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── Symbol formatting ────────────────────────────────────────────────────
     def reformat_symbol(self, symbol):
         """Map canonical 'BTCUSDT' → crypto.com 'BTCUSD-PERP'.
 
-        Also accepts the bare unified form that get_ticker_normalize()
+        Also accepts the bare unified form that get_tickers_normalize()
         hands back — that helper runs symbols through clean_symbol, which
         strips the '-' and leaves 'BTCUSD-PERP' as 'BTCUSDPERP'. Without
         the PERP tail branch below that fell through to the generic
@@ -550,7 +596,7 @@ class CryptocomFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1069,3 +1115,5 @@ class CryptocomFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+CryptocomFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

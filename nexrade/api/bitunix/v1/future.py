@@ -1,5 +1,6 @@
 import hashlib
 import json
+import orjson
 import random
 import string
 import time
@@ -119,7 +120,7 @@ class BitunixFutureApi:
         """Compact JSON body with all spaces removed ('' when there is none)."""
         if params is None or params == {} or params == []:
             return ''
-        return json.dumps(params, separators=(',', ':'))
+        return orjson.dumps(params).decode('utf-8')
 
     def _sign(self, nonce, timestamp, query_string, body_string):
         """Two-pass SHA-256: SHA256(SHA256(nonce+ts+key+query+body) + secret)."""

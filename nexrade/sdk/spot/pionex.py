@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -24,6 +26,44 @@ _TIMEFRAME_MAP = {
     '1d': '1D',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'TRADE_ORDER_NOT_FOUND': (ORDER_NOT_FOUND, CANCEL_ERROR),
+            # venue-doc labels:
+        'APIKEY_LOST': (AUTHENTICATION, GENERAL_ERROR),
+        'SIGNATURE_LOST': (AUTHENTICATION, GENERAL_ERROR),
+        'IP_NOT_WHITELISTED': (PERMISSION_DENIED, GENERAL_ERROR),
+        'INVALID_APIKEY': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_SIGNATURE': (AUTHENTICATION, GENERAL_ERROR),
+        'APIKEY_EXPIRED': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_TIMESTAMP': (AUTHENTICATION, GENERAL_ERROR),
+        'PERMISSION_DENIED': (PERMISSION_DENIED, GENERAL_ERROR),
+        'TRADE_INVAILD_SYMBOL': (BAD_SYMBOL, GENERAL_ERROR),
+        'INVALID_SYMBOL': (BAD_SYMBOL, GENERAL_ERROR),
+        'PARAMETER_ERROR': (INVALID_ORDER, TRADE_ERROR),
+        'DUAL_PARAMETER_ERROR': (INVALID_ORDER, TRADE_ERROR),
+        'TRADE_VALIDATION_LIMIT_EXCEED': (INVALID_ORDER, TRADE_ERROR),
+},
+}
 
 class PionexSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -40,6 +80,13 @@ class PionexSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -98,36 +145,35 @@ class PionexSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            err = str(error).upper()
-            for keyword in ('BALANCE_NOT_ENOUGH', 'INSUFFICIENT', 'MIN_NOTIONAL',
-                            'LOT_SIZE', 'PRICE_FILTER', 'INVALID_PARAM'):
-                if keyword in err:
-                    return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if 'order not found' in err:
-                return self.skip_message
-            if 'TRADE_ORDER_NOT_FOUND' in str(error):
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             err = str(error).upper()
+#             for keyword in ('BALANCE_NOT_ENOUGH', 'INSUFFICIENT', 'MIN_NOTIONAL',
+#                             'LOT_SIZE', 'PRICE_FILTER', 'INVALID_PARAM'):
+#                 if keyword in err:
+#                     return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if 'order not found' in err:
+#                 return self.skip_message
+#             if 'TRADE_ORDER_NOT_FOUND' in str(error):
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Pionex uses underscore-separated uppercase: BTC_USDT"""
         if '_' not in symbol:
@@ -272,7 +318,7 @@ class PionexSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -903,8 +949,9 @@ self._user_key(''),
 
 if __name__ == "__main__":
     import json
+    import orjson
     import os
-    # account_api = json.loads(os.environ['BOT_ACCOUNT'])['PIONEX_MAIN']
+    # account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['PIONEX_MAIN']
     client = PionexSpotSdk({
         # 'api_key': account_api['API_KEY'],
         # 'secret': account_api['API_SECRET'],
@@ -914,3 +961,5 @@ if __name__ == "__main__":
     # print(client.get_balance("USDT"))
     print(client.get_price("BTCUSDT"))
     # print(client.total_assets())
+
+PionexSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -336,11 +336,11 @@ def main():
                                        # surfaces failure via placeholder cells
         "max_workers":   MAX_WORKERS,
         # Disable all caches that the dashboard touches, so every refresh
-        # hits the live API. Note: get_ticker_normalize() internally calls
+        # hits the live API. Note: get_tickers_normalize() internally calls
         # get_tickers(delay=-1), which independently looks up 'get_tickers'
         # — so we must zero BOTH keys.
         "delays": {
-            "get_ticker_normalize": 0,
+            "get_tickers_normalize": 0,
             "get_tickers":          0,
             "get_bid_ask":          0,
         },

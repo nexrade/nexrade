@@ -70,6 +70,8 @@ import re
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.gateperpdex import GateperpdexFutureApi
 from nexrade.utils import common
@@ -111,7 +113,10 @@ _FINISH_GONE = ('cancelled', 'ioc', 'poc', 'stp', 'liq')
 
 # Error labels that will not fix themselves on retry. Returning skip_message
 # keeps bots out of the error_waiting sleep for conditions that are the
-# strategy's problem, not a transient outage.
+# strategy's problem, not a transient outage. Globalised into
+# EXCHANGE_INFO['exceptions'] below (every label here is a key or covered by a
+# broad key there); this tuple remains only for the commented-out
+# pre-migration handler.
 _SKIP_LABELS = (
     'INSUFFICIENT_AVAILABLE', 'SIZE_TOO_SMALL', 'SIZE_TOO_LARGE',
     'POSITION_EMPTY', 'POSITION_NOT_FOUND', 'POSITION_IN_CLOSE',
@@ -138,6 +143,115 @@ _SKIP_LABELS = (
     'INCREASE_POSITION', 'REDUCE_ONLY_FAIL',
 )
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'DEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'false',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys
+    # (IP_FORBIDDEN before FORBIDDEN, INSUFFICIENT_AVAILABLE before the broad
+    # 'insufficient', and so on).
+    #
+    # The full label set of the venue's error-label table — the same vocabulary
+    # Gate.io publishes, GateDEX being a Gate-lineage gateway. Precise classes
+    # follow  gate.ts label map (BadRequest/InvalidOrder -> InvalidOrder,
+    # InsufficientFunds -> InsufficientFunds, BadSymbol -> BadSymbol,
+    # AuthenticationError -> AuthenticationError, PermissionDenied ->
+    # PermissionDenied, ExchangeError -> OperationFailed), refined by the
+    # repo's own choices already in sdk/future/gate.py (size_* -> InvalidSize,
+    # position_* -> PositionNotFound, liquidate_immediately ->
+    # InsufficientMargin, reduce_exceeded -> ReduceOnlyRejected).
+    'exceptions': {
+        # Auth / account blocks (IP_FORBIDDEN first: it contains FORBIDDEN)
+        'IP_FORBIDDEN': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_CREDENTIALS': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_KEY': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_SIGNATURE': (AUTHENTICATION, GENERAL_ERROR),
+        'ACCOUNT_LOCKED': (AUTHENTICATION, GENERAL_ERROR),
+        'MISSING_REQUIRED_HEADER': (AUTHENTICATION, GENERAL_ERROR),
+        'READ_ONLY': (PERMISSION_DENIED, GENERAL_ERROR),
+        'FORBIDDEN': (PERMISSION_DENIED, GENERAL_ERROR),
+        # Funds
+        'INSUFFICIENT_AVAILABLE': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        # Sizing
+        'SIZE_TOO_SMALL': (INVALID_SIZE, TRADE_ERROR),
+        'SIZE_TOO_LARGE': (INVALID_SIZE, TRADE_ERROR),
+        # Position state
+        'POSITION_EMPTY': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'POSITION_NOT_FOUND': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'POSITION_IN_CLOSE': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'POSITION_IN_LIQUIDATION': (OPERATION_FAILED, TRADE_ERROR),
+        'POSITION_CROSS_MARGIN': (INVALID_ORDER, TRADE_ERROR),
+        'POSITION_DUAL_MODE': (INVALID_ORDER, TRADE_ERROR),
+        'POSITION_HOLDING': (INVALID_ORDER, TRADE_ERROR),
+        'REMOVE_TOO_MUCH': (OPERATION_FAILED, TRADE_ERROR),
+        # Reduce-only
+        'REDUCE_EXCEEDED': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        # REDUCE_ONLY_FAIL is the Gate.io spelling of the same condition; it is
+        # NOT in GateDEX's own published label table, but GateDEX is a Gate
+        # lineage fork, so keeping it costs nothing (the match is a plain
+        # substring test) and covers the label if the venue inherits it.
+        'REDUCE_ONLY_FAIL': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        # INCREASE_POSITION is documented by the venue ("POC order will increase
+        # position") and  maps it to InvalidOrder -- an order that can never
+        # succeed on retry, which is exactly what a skip label is for.
+        'INCREASE_POSITION': (INVALID_ORDER, TRADE_ERROR),
+        # Contracts
+        'CONTRACT_NOT_FOUND': (BAD_SYMBOL, GENERAL_ERROR),
+        'CONTRACT_IN_DELISTING': (BAD_SYMBOL, GENERAL_ERROR),
+        'CONTRACT_NO_COUNTER': (OPERATION_FAILED, GENERAL_ERROR),
+        # Order lifecycle
+        'ORDER_NOT_FOUND': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'ORDER_FINISHED': (OPERATION_FAILED, TRADE_ERROR),
+        'ORDER_NOT_OWNED': (OPERATION_FAILED, TRADE_ERROR),
+        'ORDER_FOK': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_PENDING': (OPERATION_FAILED, TRADE_ERROR),
+        'AMEND_WITH_STOP': (OPERATION_FAILED, TRADE_ERROR),
+        'NO_CHANGE': (OPERATION_FAILED, TRADE_ERROR),
+        # Pricing
+        'PRICE_OVER_LIQUIDATION': (INVALID_PRICE, TRADE_ERROR),
+        'PRICE_OVER_BANKRUPT': (INVALID_PRICE, TRADE_ERROR),
+        'PRICE_TOO_DEVIATED': (INVALID_PRICE, TRADE_ERROR),
+        # Leverage / margin
+        'LEVERAGE_TOO_HIGH': (INVALID_LEVERAGE, TRADE_ERROR),
+        'LEVERAGE_TOO_LOW': (INVALID_LEVERAGE, TRADE_ERROR),
+        'LIQUIDATE_IMMEDIATELY': (INSUFFICIENT_MARGIN, TRADE_ERROR),
+        # Broad key — covers RISK_LIMIT_EXCEEDED / _TOO_HIGH / _TOO_lOW (the
+        # venue's own spelling) / _NOT_MULTIPLE in one entry.
+        'risk_limit': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        # Throttling / overbooking
+        'TOO_MANY_ORDERS': (INVALID_ORDER, TRADE_ERROR),
+        # Request shape
+        'INVALID_PARAM_VALUE': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_ARGUMENT': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_REQUEST_BODY': (INVALID_ORDER, TRADE_ERROR),
+        'MISSING_REQUIRED_PARAM': (INVALID_ORDER, TRADE_ERROR),
+        'BAD_REQUEST': (INVALID_ORDER, TRADE_ERROR),
+        # Broad text keys (last — they substring-match everything above)
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+    },
+    # Deliberately omitted -> retry (re-price loops & transient states):
+    # ORDER_POC_IMMEDIATE / POC_FILL_IMMEDIATELY (post-only would cross — the
+    # chasing loops must re-price, not give up), TOO_MANY_REQUESTS / TOO_FAST
+    # (rate limit), TOO_BUSY / SERVER_ERROR / INTERNAL / NOT_FOUND (server
+    # faults), INVALID_PROTOCOL / INVALID_CONTENT_TYPE / NOT_ACCEPTABLE /
+    # METHOD_NOT_ALLOWED (transport-level faults).
+}
 
 class GateperpdexFutureSdk(Base):
     """GateDEX DEX USDT-margined perpetual futures.
@@ -167,6 +281,13 @@ class GateperpdexFutureSdk(Base):
         self.testnet = config.get('testnet', False)
         self.settle = config.get('settle', 'usdt')
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self._delays = {
@@ -252,47 +373,46 @@ class GateperpdexFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        err = str(error)
-
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            # POC that would cross is retryable at a different price — keep it
-            # as error_message so the chasing loops re-price instead of giving
-            # up on the order.
-            if 'ORDER_POC_IMMEDIATE' in err:
-                return self.error_message
-            if any(label in err for label in _SKIP_LABELS):
-                return self.skip_message
-            if 'insufficient' in err.lower() or 'balance' in err.lower():
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders', 'cancel_all_orders',
-                      'modify_order'):
-            # Nothing left to cancel/amend is a normal end state, not a fault.
-            if any(label in err for label in
-                   ('ORDER_NOT_FOUND', 'ORDER_FINISHED', 'ORDER_NOT_OWNED',
-                    'NO_CHANGE', 'AMEND_WITH_STOP')):
-                return self.skip_message
-            if any(label in err for label in _SKIP_LABELS):
-                return self.skip_message
-
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         err = str(error)
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             # POC that would cross is retryable at a different price — keep it
+#             # as error_message so the chasing loops re-price instead of giving
+#             # up on the order.
+#             if 'ORDER_POC_IMMEDIATE' in err:
+#                 return self.error_message
+#             if any(label in err for label in _SKIP_LABELS):
+#                 return self.skip_message
+#             if 'insufficient' in err.lower() or 'balance' in err.lower():
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders', 'cancel_all_orders',
+#                       'modify_order'):
+#             # Nothing left to cancel/amend is a normal end state, not a fault.
+#             if any(label in err for label in
+#                    ('ORDER_NOT_FOUND', 'ORDER_FINISHED', 'ORDER_NOT_OWNED',
+#                     'NO_CHANGE', 'AMEND_WITH_STOP')):
+#                 return self.skip_message
+#             if any(label in err for label in _SKIP_LABELS):
+#                 return self.skip_message
+#
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ------------------------------------------------------------------
     # Order-state helpers
     # ------------------------------------------------------------------
@@ -648,7 +768,7 @@ class GateperpdexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """All 24h tickers in the unified nexrade schema (``[]`` on error).
 
         GateDEX's ticker list is a bare array keyed by ``contract``.
@@ -1754,3 +1874,5 @@ class GateperpdexFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+GateperpdexFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -40,6 +40,7 @@ matching the repo-wide convention.
 import hashlib
 import hmac
 import json
+import orjson
 import time
 from urllib.parse import quote
 
@@ -151,7 +152,7 @@ class GateperpdexFutureApi:
         """JSON payload exactly as it will be sent (and therefore hashed)."""
         if params is None or params == {} or params == []:
             return ''
-        return json.dumps(params, separators=(',', ':'))
+        return orjson.dumps(params).decode('utf-8')
 
     def _sign(self, method, path, query_string='', payload_string='',
               timestamp=None):

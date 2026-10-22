@@ -801,7 +801,7 @@ class RedisCache:
                 for k, v in data.items():
                     try:
                         # FIX: Wrap JSON parsing to handle corrupted data
-                        decoded_data[k.decode()] = json.loads(v.decode())
+                        decoded_data[k.decode()] = orjson.loads(v.decode())
                     except (json.JSONDecodeError, UnicodeDecodeError) as e:
                         # Skip corrupted entries, log warning if logger available
                         print(f"Warning: Skipping corrupted Redis entry: {k} - {e}")
@@ -1049,7 +1049,7 @@ class RedisCache:
             profits = []
             for timestamp, data in profit_data.items():
                 if int(timestamp.decode()) >= start_time_ms:
-                    profit = json.loads(data.decode())['value']
+                    profit = orjson.loads(data.decode())['value']
                     profits.append(profit)
 
             return profits

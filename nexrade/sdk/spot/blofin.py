@@ -50,6 +50,8 @@ import re
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.blofin import BlofinSpotApi
 from nexrade.utils import common
@@ -77,6 +79,110 @@ _DONE_STATES = ('filled', 'effective')
 _GONE_STATES = ('canceled', 'order_failed')
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        '401': (AUTHENTICATION, GENERAL_ERROR),
+        'bad request': (OPERATION_FAILED, TRADE_ERROR),
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient available balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid parameter': (OPERATION_FAILED, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'unauthorized': (AUTHENTICATION, TRADE_ERROR),
+            # derived labels (skip on match):
+        '102002': (INVALID_ORDER, TRADE_ERROR),
+        '102005': (INVALID_ORDER, TRADE_ERROR),
+        '102014': (INVALID_ORDER, TRADE_ERROR),
+        '102015': (INVALID_ORDER, TRADE_ERROR),
+        '102022': (INVALID_ORDER, TRADE_ERROR),
+        '102037': (INVALID_ORDER, TRADE_ERROR),
+        '102038': (INVALID_ORDER, TRADE_ERROR),
+        '102039': (INVALID_ORDER, TRADE_ERROR),
+        '102040': (INVALID_ORDER, TRADE_ERROR),
+        '102047': (INVALID_ORDER, TRADE_ERROR),
+        '102048': (INVALID_ORDER, TRADE_ERROR),
+        '102049': (INVALID_ORDER, TRADE_ERROR),
+        '102050': (INVALID_ORDER, TRADE_ERROR),
+        '102051': (INVALID_ORDER, TRADE_ERROR),
+        '102052': (INVALID_ORDER, TRADE_ERROR),
+        '102053': (INVALID_ORDER, TRADE_ERROR),
+        '102054': (INVALID_ORDER, TRADE_ERROR),
+        '102055': (INVALID_ORDER, TRADE_ERROR),
+        '102064': (INVALID_ORDER, TRADE_ERROR),
+        '102065': (INVALID_ORDER, TRADE_ERROR),
+        '102067': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '102068': (INVALID_ORDER, TRADE_ERROR),
+        '102089': (INVALID_ORDER, TRADE_ERROR),
+        '103003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '110006': (INVALID_ORDER, TRADE_ERROR),
+        '110019': (INVALID_ORDER, TRADE_ERROR),
+        '148082': (INVALID_ORDER, TRADE_ERROR),
+        '148083': (INVALID_ORDER, TRADE_ERROR),
+        '150003': (INVALID_ORDER, TRADE_ERROR),
+        '150004': (INVALID_ORDER, TRADE_ERROR),
+        '152001': (INVALID_ORDER, TRADE_ERROR),
+        '152002': (INVALID_ORDER, TRADE_ERROR),
+        '152003': (INVALID_ORDER, TRADE_ERROR),
+        '152004': (INVALID_ORDER, TRADE_ERROR),
+        '152005': (INVALID_ORDER, TRADE_ERROR),
+        '152006': (INVALID_ORDER, TRADE_ERROR),
+        '152007': (INVALID_ORDER, TRADE_ERROR),
+        '152008': (INVALID_ORDER, TRADE_ERROR),
+        '152009': (INVALID_ORDER, TRADE_ERROR),
+        '152011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152012': (INVALID_ORDER, TRADE_ERROR),
+        '152013': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152014': (INVALID_ORDER, TRADE_ERROR),
+        '152015': (INVALID_ORDER, TRADE_ERROR),
+        '152022': (INVALID_ORDER, TRADE_ERROR),
+        '152023': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152024': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152025': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152026': (INVALID_ORDER, TRADE_ERROR),
+        '152027': (INVALID_ORDER, TRADE_ERROR),
+        '152028': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '152029': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152032': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152401': (AUTHENTICATION, GENERAL_ERROR),
+        '152402': (AUTHENTICATION, GENERAL_ERROR),
+        '152404': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152406': (PERMISSION_DENIED, GENERAL_ERROR),
+        '152408': (AUTHENTICATION, GENERAL_ERROR),
+        '152409': (AUTHENTICATION, GENERAL_ERROR),
+        '152422': (INVALID_ORDER, TRADE_ERROR),
+        '152423': (INVALID_ORDER, TRADE_ERROR),
+        '152428': (INVALID_ORDER, TRADE_ERROR),
+        '152429': (INVALID_ORDER, TRADE_ERROR),
+        '400': (INVALID_ORDER, TRADE_ERROR),
+        '404': (INVALID_ORDER, TRADE_ERROR),
+        '405': (INVALID_ORDER, TRADE_ERROR),
+        '406': (INVALID_ORDER, TRADE_ERROR),
+        '542': (INVALID_ORDER, TRADE_ERROR),
+        'Order failed. Insufficient USDT margin in account': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+},
+}
+
 class BlofinSpotSdk(Base):
     """Blofin spot SDK. Config keys follow the repo-wide spot convention."""
 
@@ -98,6 +204,13 @@ class BlofinSpotSdk(Base):
         self.testnet = config.get('testnet', False)
         self.redis_cache: RedisCache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self._delays = {
@@ -162,36 +275,35 @@ class BlofinSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = "*ERROR* " + str(func) + " | " + str(error)
-            if html_error := self.extract_html_error(error):
-                mess += " | html_error=" + str(html_error)
-            if params:
-                mess += " | params=" + str(params)
-            self.log(mess)
-        err_str = str(error).lower()
-        if any(k in err_str for k in (
-            'insufficient balance', 'order does not exist', 'bad request',
-            'invalid parameter', '401', 'unauthorized', 'insufficient available balance',
-        )):
-            return self.skip_message
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            if any(k in err_str for k in ('insufficient', 'balance', 'minimum', 'invalid')):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if 'order does not exist' in err_str or 'canceled' in err_str:
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = "*ERROR* " + str(func) + " | " + str(error)
+#             if html_error := self.extract_html_error(error):
+#                 mess += " | html_error=" + str(html_error)
+#             if params:
+#                 mess += " | params=" + str(params)
+#             self.log(mess)
+#         err_str = str(error).lower()
+#         if any(k in err_str for k in (
+#             'insufficient balance', 'order does not exist', 'bad request',
+#             'invalid parameter', '401', 'unauthorized', 'insufficient available balance',
+#         )):
+#             return self.skip_message
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             if any(k in err_str for k in ('insufficient', 'balance', 'minimum', 'invalid')):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if 'order does not exist' in err_str or 'canceled' in err_str:
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ------------------------------------------------------------------
     # Market data
     # ------------------------------------------------------------------
@@ -422,7 +534,7 @@ class BlofinSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         try:
             raw = self.get_tickers(delay)
             records = raw.get('data') if self.is_success(raw) else []
@@ -956,3 +1068,5 @@ class BlofinSpotSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+BlofinSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

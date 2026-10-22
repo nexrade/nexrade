@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.bybit import BybitSpotApi, BybitFutureApi
@@ -24,6 +26,40 @@ _INTERVAL_MAP = {
     '1d': 'D', '1w': 'W', '1M': 'M',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _INTERVAL_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'current position is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'No new positions during delisting': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'Order does not meet minimum order value ': (INVALID_COST, TRADE_ERROR),
+        'orderQty will be truncated to zero': (OPERATION_FAILED, TRADE_ERROR),
+        'position size is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'Price invalid': (INVALID_PRICE, TRADE_ERROR),
+        'Qty invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'The number of contracts exceeds minimum limit allowed': (INVALID_COST, TRADE_ERROR),
+        'The order amount exceeds the balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'This contract is not live': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
 
 class BybitFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -41,6 +77,13 @@ class BybitFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -90,48 +133,47 @@ class BybitFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order':
-            if "The order amount exceeds the balance" in str(error):
-                return self.skip_message
-            if "Order does not meet minimum order value " in str(error):
-                return self.skip_message
-            if "insufficient balance" in str(error):
-                return self.skip_message
-            if "position size is zero" in str(error):
-                return self.skip_message
-            if "This contract is not live" in str(error):
-                return self.skip_message
-            if "No new positions during delisting" in str(error):
-                return self.skip_message
-            if "Qty invalid" in str(error):
-                return self.skip_message 
-            if "current position is zero" in str(error):
-                return self.skip_message
-            if "The number of contracts exceeds minimum limit allowed" in str(error):
-                return self.skip_message
-            if "Price invalid" in str(error):
-                return self.skip_message
-            if "orderQty will be truncated to zero" in str(error):
-                return self.skip_message
-        # if 'Order does not meet minimum order value 5USDT':
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order':
+#             if "The order amount exceeds the balance" in str(error):
+#                 return self.skip_message
+#             if "Order does not meet minimum order value " in str(error):
+#                 return self.skip_message
+#             if "insufficient balance" in str(error):
+#                 return self.skip_message
+#             if "position size is zero" in str(error):
+#                 return self.skip_message
+#             if "This contract is not live" in str(error):
+#                 return self.skip_message
+#             if "No new positions during delisting" in str(error):
+#                 return self.skip_message
+#             if "Qty invalid" in str(error):
+#                 return self.skip_message 
+#             if "current position is zero" in str(error):
+#                 return self.skip_message
+#             if "The number of contracts exceeds minimum limit allowed" in str(error):
+#                 return self.skip_message
+#             if "Price invalid" in str(error):
+#                 return self.skip_message
+#             if "orderQty will be truncated to zero" in str(error):
+#                 return self.skip_message
+#         # if 'Order does not meet minimum order value 5USDT':
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
@@ -563,7 +605,7 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -937,3 +979,5 @@ class BybitFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+BybitFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -14,6 +14,8 @@ import requests
 
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.bingx import BingXSpotApi
 from nexrade.utils.normalize import clean_symbol
@@ -34,6 +36,96 @@ _TIMEFRAME_MAP = {
 _BINGX_MAX_BOOK_LEVEL = 1000
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    # Sources cross-checked 2026-10-22: the official BingX docs-v3 error
+    # reference (https://bingx-api.github.io/docs-v3/#/en/info — the SPA bundle
+    # renders five separate tables: http / gateway / futures / spot / account;
+    # the SPOT and ACCOUNT tables are the ones that apply here), bingx
+    # exception map (which still carries the legacy v2 800xx codes), and this
+    # file's pre-migration _default_handle_error skip vocabulary (kept
+    # verbatim, nothing removed).
+    'exceptions': {
+        # Official HTTP-level codes
+        '400': (INVALID_ORDER, GENERAL_ERROR),          # Bad Request — invalid request format
+        '401': (AUTHENTICATION, GENERAL_ERROR),         # Unauthorized — invalid API Key
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),      # Forbidden — no access to the resource
+        '404': (OPERATION_FAILED, GENERAL_ERROR),       # Not Found — the resource does not exist
+        # Gateway (shared by every product)
+        '100001': (AUTHENTICATION, GENERAL_ERROR),      # signature verification failed
+        '100004': (PERMISSION_DENIED, GENERAL_ERROR),   # API key lacks trading permission
+        '100205': (OPERATION_FAILED, GENERAL_ERROR),    # REPEAT_REQUEST (universal status code)
+        '100400': (INVALID_ORDER, GENERAL_ERROR),       # routing error / illegal argument
+        '100401': (AUTHENTICATION, GENERAL_ERROR),      # AUTHENTICATION_FAIL (universal status code)
+        '100404': (ORDER_NOT_FOUND, CANCEL_ERROR),      # spot table: order does not exist
+        '100412': (AUTHENTICATION, GENERAL_ERROR),      # request missing the signature parameter
+        '100413': (AUTHENTICATION, GENERAL_ERROR),      # API Key incorrect or missing
+        '100414': (AUTHENTICATION, GENERAL_ERROR),      # risk-control check fail (: AccountSuspended)
+        '100419': (PERMISSION_DENIED, GENERAL_ERROR),   # IP not in the API Key whitelist
+        # The gateway table reads 100421 as a clock-skew error, but the SPOT
+        # table (and  observed msg, "This pair is currently restricted
+        # from API trading") reads it as a pair-level rejection — the spot
+        # meaning is the one that applies here.
+        '100421': (BAD_SYMBOL, GENERAL_ERROR),
+        # Spot trading errors
+        '100202': (INSUFFICIENT_FUNDS, TRADE_ERROR),    # account balance / assets insufficient
+        '100204': (OPERATION_FAILED, GENERAL_ERROR),    # requested data not found
+        '100440': (INVALID_PRICE, TRADE_ERROR),         # order price deviates too far from market
+        '100441': (PERMISSION_DENIED, GENERAL_ERROR),   # account abnormal / advanced KYC required
+        '100490': (BAD_SYMBOL, GENERAL_ERROR),          # spot trading pair offline
+        '101402': (PERMISSION_DENIED, GENERAL_ERROR),   # account not permitted for this pair
+        # Account / wallet errors
+        '100403': (PERMISSION_DENIED, GENERAL_ERROR),   # endpoint restricted to main accounts
+        '100437': (BAD_SYMBOL, GENERAL_ERROR),          # coin does not exist / deposit-address query failed
+        '100450': (OPERATION_FAILED, GENERAL_ERROR),    # account info incorrect (invalid sub-account UID)
+        # Futures codes that a spot call can still surface ( map is
+        # shared across products); kept so the class stays right if they land.
+        '101204': (INSUFFICIENT_MARGIN, TRADE_ERROR),   # insufficient margin to place the order
+        '109400': (INVALID_ORDER, GENERAL_ERROR),       # invalid request parameters
+        '109418': (BAD_SYMBOL, GENERAL_ERROR),          # trading pair offline
+        '109421': (ORDER_NOT_FOUND, CANCEL_ERROR),      # the specified order does not exist
+        '109425': (BAD_SYMBOL, GENERAL_ERROR),          # trading pair does not exist / unsupported
+        '110425': (INVALID_SIZE, TRADE_ERROR),          # size violates the contract precision / step
+        # Legacy v2 business codes (still seen live;  keeps mapping them)
+        '80001': (OPERATION_FAILED, GENERAL_ERROR),     # request failed
+        '80012': (INSUFFICIENT_MARGIN, TRADE_ERROR),    # margin is not enough (nested Code:101253)
+        '80014': (INVALID_ORDER, GENERAL_ERROR),        # invalid parameter
+        '80016': (ORDER_NOT_FOUND, CANCEL_ERROR),       # order does not exist
+        '80017': (POSITION_NOT_FOUND, TRADE_ERROR),     # position does not exist
+        #  text keys (transfer-family errors the venue returns as free text)
+        'illegal transferType': (INVALID_ORDER, TRADE_ERROR),
+        'Insufficient assets': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        # Pre-existing text keys from the old _default_handle_error — kept
+        # verbatim. They stay LAST: 'Order does not exist' is a substring of
+        # several messages and would otherwise swallow the numeric codes
+        # above (the matcher returns the FIRST key that matches).
+        'INSUFFICIENT_BALANCE': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INVALID_PARAMETER': (OPERATION_FAILED, TRADE_ERROR),
+        'Order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+    },
+    # Deliberately omitted -> retry (the venue asks the caller to back off
+    # and retry, or the fault is transient): 418 (IP auto-banned after 429 —
+    # hammering it again makes the ban worse), 429, 500, 504, 100410 (rate
+    # limit — "retry after the cooldown period"), 100500/100503/109500/110500
+    # (server busy / internal server error), and the legacy 100503 SERVER_BUSY.
+}
+
 class BingXSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -46,6 +138,13 @@ class BingXSpotSdk(Base):
         self.scraping = config.get('scraping', requests)
         self.is_show_error = config.get('is_show_error', True)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self._delays = {
             'get_bid_ask': 1,
@@ -137,33 +236,32 @@ class BingXSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            if "INSUFFICIENT_BALANCE" in str(error):
-                return self.skip_message
-            if "INVALID_PARAMETER" in str(error):
-                return self.skip_message
-        elif func == 'cancel_order':
-            if "Order does not exist" in str(error):
-                return self.skip_message
-            
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             if "INSUFFICIENT_BALANCE" in str(error):
+#                 return self.skip_message
+#             if "INVALID_PARAMETER" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_order':
+#             if "Order does not exist" in str(error):
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         if not symbol:
             return symbol
@@ -399,7 +497,7 @@ class BingXSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1199,9 +1297,11 @@ if __name__ == "__main__":
     import numpy as np
     
     spot_client =BingXSpotSdk({})
-    print (spot_client.get_ticker_normalize())
+    print (spot_client.get_tickers_normalize())
     ticker=spot_client.get_tickers()
     # orderbook=spot_client.get_orderbook("BTCUSDT","100")
     b,a = spot_client.get_bid_ask("STOPUSDT")
 
     print (b,a)
+
+BingXSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

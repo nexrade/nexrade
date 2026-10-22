@@ -11,8 +11,11 @@ from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
+import orjson
 import random
 from nexrade.api.cryptocom import CryptocomSpotApi
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
@@ -23,6 +26,83 @@ _TIMEFRAME_MAP = {
     '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m',
     '1h': '1h', '2h': '2h', '4h': '4h', '12h': '12h',
     '1d': '1D', '7d': '7D', '1w': '7D', '2w': '14D', '1M': '1M',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'INSUFFICIENT_AVAILABLE_BALANCE': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INSUFFICIENT_BALANCE': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Invalid instrument_name': (OPERATION_FAILED, TRADE_ERROR),
+        'INVALID_PARAMETER': (OPERATION_FAILED, TRADE_ERROR),
+        'Order already cancelled': (ORDER_CLOSED, CANCEL_ERROR),
+        'Order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'The minimum notional': (INVALID_COST, TRADE_ERROR),
+            # derived labels (skip on match):
+        '10002': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10003': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10004': (INVALID_ORDER, TRADE_ERROR),
+        '10005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10008': (INVALID_ORDER, TRADE_ERROR),
+        '10009': (INVALID_ORDER, TRADE_ERROR),
+        '20001': (INVALID_ORDER, TRADE_ERROR),
+        '20002': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '20005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '213': (INVALID_ORDER, TRADE_ERROR),
+        '219': (INVALID_ORDER, TRADE_ERROR),
+        '30003': (BAD_SYMBOL, GENERAL_ERROR),
+        '30004': (INVALID_ORDER, TRADE_ERROR),
+        '30005': (INVALID_ORDER, TRADE_ERROR),
+        '30006': (INVALID_ORDER, TRADE_ERROR),
+        '30007': (INVALID_ORDER, TRADE_ERROR),
+        '30008': (INVALID_ORDER, TRADE_ERROR),
+        '30009': (INVALID_ORDER, TRADE_ERROR),
+        '30010': (INVALID_ORDER, TRADE_ERROR),
+        '30013': (INVALID_ORDER, TRADE_ERROR),
+        '30014': (INVALID_ORDER, TRADE_ERROR),
+        '30016': (INVALID_ORDER, TRADE_ERROR),
+        '30017': (INVALID_ORDER, TRADE_ERROR),
+        '30023': (INVALID_ORDER, TRADE_ERROR),
+        '30024': (INVALID_ORDER, TRADE_ERROR),
+        '30025': (INVALID_ORDER, TRADE_ERROR),
+        '306': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '314': (INVALID_ORDER, TRADE_ERROR),
+        '315': (INVALID_ORDER, TRADE_ERROR),
+        '325': (INVALID_ORDER, TRADE_ERROR),
+        '40001': (INVALID_ORDER, TRADE_ERROR),
+        '40002': (INVALID_ORDER, TRADE_ERROR),
+        '40003': (INVALID_ORDER, TRADE_ERROR),
+        '40004': (INVALID_ORDER, TRADE_ERROR),
+        '40005': (INVALID_ORDER, TRADE_ERROR),
+        '40006': (INVALID_ORDER, TRADE_ERROR),
+        '40007': (INVALID_ORDER, TRADE_ERROR),
+        '40101': (AUTHENTICATION, GENERAL_ERROR),
+        '40103': (AUTHENTICATION, GENERAL_ERROR),
+        '40104': (AUTHENTICATION, GENERAL_ERROR),
+        '40107': (INVALID_ORDER, TRADE_ERROR),
+        '40401': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '415': (INVALID_ORDER, TRADE_ERROR),
+        '43003': (INVALID_ORDER, TRADE_ERROR),
+        '43004': (INVALID_ORDER, TRADE_ERROR),
+        '43005': (INVALID_ORDER, TRADE_ERROR),
+        '43012': (INVALID_ORDER, TRADE_ERROR),
+},
 }
 
 class CryptocomSpotSdk(Base):
@@ -40,6 +120,13 @@ class CryptocomSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -564,63 +651,62 @@ self._user_key(''),
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'place_order':
-            if "INSUFFICIENT_BALANCE" in str(error):
-                return self.skip_message
-            if "INVALID_PARAMETER" in str(error):
-                return self.skip_message
-            if "INSUFFICIENT_AVAILABLE_BALANCE" in str(error):
-                return self.skip_message
-            if "The minimum notional" in str(error):
-                return self.skip_message
-        elif func == 'get_my_trades':
-            return None
-        elif func == 'get_market_trades':
-            return None
-        elif func == 'get_klines':
-            if "Invalid instrument_name" in str(error):
-                return self.skip_message
-        elif func == 'get_symbol_details':
-            return None
-        elif func == 'get_tickers':
-            return None
-        elif func == 'get_account_wallet':
-            return None
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'cancel_order':
-            if "Order does not exist" in str(error):
-                return self.skip_message
-        elif func == 'cancel_orders':
-            if "Order already cancelled" in str(error):
-                return self.skip_message
-            if "Order does not exist" in str(error):
-                return self.skip_message
-        elif func == 'get_order':
-            return None
-        elif func == 'get_open_orders':
-            return None
-        elif func == 'get_history_orders':
-            return None
-        elif func == 'batch_place_orders':
-            return None
-        
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'place_order':
+#             if "INSUFFICIENT_BALANCE" in str(error):
+#                 return self.skip_message
+#             if "INVALID_PARAMETER" in str(error):
+#                 return self.skip_message
+#             if "INSUFFICIENT_AVAILABLE_BALANCE" in str(error):
+#                 return self.skip_message
+#             if "The minimum notional" in str(error):
+#                 return self.skip_message
+#         elif func == 'get_my_trades':
+#             return None
+#         elif func == 'get_market_trades':
+#             return None
+#         elif func == 'get_klines':
+#             if "Invalid instrument_name" in str(error):
+#                 return self.skip_message
+#         elif func == 'get_symbol_details':
+#             return None
+#         elif func == 'get_tickers':
+#             return None
+#         elif func == 'get_account_wallet':
+#             return None
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'cancel_order':
+#             if "Order does not exist" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             if "Order already cancelled" in str(error):
+#                 return self.skip_message
+#             if "Order does not exist" in str(error):
+#                 return self.skip_message
+#         elif func == 'get_order':
+#             return None
+#         elif func == 'get_open_orders':
+#             return None
+#         elif func == 'get_history_orders':
+#             return None
+#         elif func == 'batch_place_orders':
+#             return None
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
     def get_price(self, symbol, is_ask=True, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -694,7 +780,7 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1105,7 +1191,7 @@ if __name__ == "__main__":
     import numpy as np
     
     import json 
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['CRYPTOCOM_MAIN']
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['CRYPTOCOM_MAIN']
     _proxy="192.168.1.100:3128"
     spot_client =CryptocomSpotSdk({
         'api_key':  account_api['API_KEY'],
@@ -1119,3 +1205,5 @@ if __name__ == "__main__":
     a=spot_client.get_open_orders()
     spot_client.get_open_orders()
     raise
+
+CryptocomSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

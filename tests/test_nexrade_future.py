@@ -367,10 +367,10 @@ def test_aster_symbol_details(futures_aster: nexrade.Futures) -> None:
 
 
 @pytest.mark.integration
-def test_aster_get_ticker_normalize() -> None:
+def test_aster_get_tickers_normalize() -> None:
     """Verify ticker normalization produces unified schema."""
     sdk = nexrade.future_exchange("aster")
-    normalized = sdk.get_ticker_normalize(delay=-1)
+    normalized = sdk.get_tickers_normalize(delay=-1)
     if isinstance(normalized, list) and len(normalized) > 0:
         first = normalized[0]
         assert "symbol" in first
@@ -1093,7 +1093,7 @@ def test_bitrue_ticker_normalize_reconciles() -> None:
     field and silently emit a volume where a price belongs.
     """
     sdk = nexrade.future_exchange("bitrue")
-    rows = sdk.get_ticker_normalize()
+    rows = sdk.get_tickers_normalize()
     assert rows, "no tickers"
     by_symbol = {r["symbol"]: r for r in rows}
     assert "BTCUSDT" in by_symbol
@@ -2332,6 +2332,9 @@ def test_kraken_request_sends_no_nonce_and_sets_content_type() -> None:
 
     cap = Capture()
     api = KrakenFutureApi('KEY', secret, scraping=cap)
+    # Signed calls route through the sticky pyureq session (repo-wide
+    # pattern); `scraping` is only used for public reads.
+    api.session = cap
     api.get_wallet_balance({})
     assert cap.headers is not None
     assert cap.headers.get('APIKey') == 'KEY'
@@ -2366,6 +2369,7 @@ def test_kraken_orderids_encoded_as_repeated_keys() -> None:
 
     cap = Capture()
     api2 = KrakenFutureApi('KEY', secret, scraping=cap)
+    api2.session = cap
     api2.get_order_status({'orderIds': ['aaa', 'bbb'], 'cliOrdIds': ['c1', 'c2']})
     q = cap.url.split('?', 1)[1]
     # Each id repeats its key; order preserved.
@@ -2432,7 +2436,7 @@ def test_kraken_ticker_maps_high_low_and_iso_timestamp() -> None:
          "vol24h": 4220.33, "volumeQuote": 271793531.31, "change24h": 0.75,
          "lastTime": "2026-08-06T03:30:28.691955Z"},
     ]})
-    rows = sdk.get_ticker_normalize()
+    rows = sdk.get_tickers_normalize()
     assert len(rows) == 1
     btc = rows[0]
     assert btc['symbol'] == 'BTCUSDT'
@@ -2450,7 +2454,7 @@ def test_kraken_ticker_maps_high_low_and_iso_timestamp() -> None:
 def test_kraken_ticker_high_low_populated_live() -> None:
     """Live guard: the high/low mapping must survive a real response."""
     sdk = nexrade.future_exchange("kraken")
-    rows = sdk.get_ticker_normalize()
+    rows = sdk.get_tickers_normalize()
     if not rows:
         pytest.skip("kraken tickers unavailable")
     with_high = [r for r in rows if r['highPrice'] > 0]
@@ -2586,7 +2590,7 @@ def test_okx_ticker_normalize_strips_native_to_canonical() -> None:
     exchange.
     """
     sdk = nexrade.future_exchange('okx')
-    rows = sdk.get_ticker_normalize()
+    rows = sdk.get_tickers_normalize()
     assert rows, "live ticker call returned nothing"
     bad = [r['symbol'] for r in rows if 'SWAP' in r['symbol']]
     assert not bad, f"{len(bad)} tickers still contain 'SWAP': {bad[:5]}"
@@ -2809,7 +2813,7 @@ def test_binance_ticker_bid_ask_absent_is_honest() -> None:
     bid/ask slots.
     """
     sdk = nexrade.future_exchange('binance')
-    rows = sdk.get_ticker_normalize()
+    rows = sdk.get_tickers_normalize()
     if not rows:
         pytest.skip('binance tickers unavailable')
     by_symbol = {r['symbol']: r for r in rows}
@@ -2917,6 +2921,9 @@ def test_coinex_signing_matches_documented_algorithm() -> None:
         def get(self, *a, **k): return FakeResp()
         def post(self, *a, **k): return FakeResp()
     api.scraping = FakeScraping()
+    # Signed calls route through the sticky pyureq session (repo-wide
+    # pattern); `scraping` is only used for public reads.
+    api.session = FakeScraping()
 
     real_time = time.time
     time.time = lambda: 1700490703.564
@@ -2995,7 +3002,7 @@ def test_coinex_ticker_derives_change_from_open() -> None:
          'volume': '970.118', 'value': '62617841.2658',
          'index_price': '64694.12', 'mark_price': '64646'},
     ]})
-    rows = sdk.get_ticker_normalize()
+    rows = sdk.get_tickers_normalize()
     assert len(rows) == 1
     btc = rows[0]
     assert btc['symbol'] == 'BTCUSDT'
@@ -3039,14 +3046,16 @@ def test_bingx_signature_goes_in_query_not_header() -> None:
         headers = {}
         status_code = 200
         def json(self): return {'code': 0}
-    class FakeScraping:
+    class FakeSession:
+        # Signed calls route through the sticky pyureq session (mirrors the
+        # spot client); `scraping` is only used for public reads.
         def request(self, method, url, headers=None, params=None,
                     timeout=None, proxies=None):
             captured['url'] = url
             captured['headers'] = headers
             captured['params'] = params
             return FakeResp()
-    api.scraping = FakeScraping()
+    api.session = FakeSession()
 
     real_time = time.time
     time.time = lambda: 1700000000.0
@@ -3064,6 +3073,57 @@ def test_bingx_signature_goes_in_query_not_header() -> None:
     assert 'X-BX-APIKEY' in captured['headers']
     # params must NOT be handed to requests, or it would rebuild the query.
     assert captured['params'] is None
+
+
+def test_bingx_and_htx_futures_use_pyureq_for_authenticated_calls() -> None:
+    """Authenticated calls must go through ``self.session`` (pyureq).
+
+    Both futures clients were the only ones still routing SIGNED traffic
+    through the public ``self.scraping`` library — no ``pyureq.Session`` at
+    all — while their own SPOT counterparts (and every other client in the
+    package) already split the two: configurable ``scraping`` for public
+    reads, sticky pyureq ``session`` for authenticated ones. That split is
+    the documented convention (see ``nexrade/api/mexc/v1/future.py``), so the
+    signed path must not fall back to the public transport.
+    """
+    import inspect
+    from nexrade.api.bingx import BingXFutureApi
+    from nexrade.api.htx.v1.future import HTXFutureApi
+
+    for cls in (BingXFutureApi, HTXFutureApi):
+        api = cls('KEY', 'SECRET') if cls is BingXFutureApi else cls('KEY', 'SECRET', '')
+        assert api.session is not None, f'{cls.__name__} has no pyureq session'
+
+        signed = inspect.getsource(cls.sign_request)
+        assert 'self.session' in signed, f'{cls.__name__}.sign_request must call self.session'
+        assert 'self.scraping' not in signed, \
+            f'{cls.__name__}.sign_request must NOT use self.scraping'
+
+        # Public reads keep the configurable transport.
+        public = inspect.getsource(cls.public_request)
+        assert 'self.scraping' in public, \
+            f'{cls.__name__}.public_request must keep using self.scraping'
+
+
+def test_bingx_signed_url_is_not_re_encoded_by_the_transport() -> None:
+    """The signed query string must reach the wire byte-for-byte.
+
+    BingX signs ``urlencode(params)`` and appends ``&signature=`` to it, so
+    the transport must NOT re-encode or re-order the query — a second
+    encoding pass (``params=``) would change the bytes and invalidate the
+    signature. The URL is therefore assembled by hand and the request goes
+    out with no ``params`` at all.
+    """
+    import inspect
+    from nexrade.api.bingx import BingXFutureApi
+
+    src = inspect.getsource(BingXFutureApi.sign_request)
+    # The REQUEST call must not hand the transport a params dict — that would
+    # make it rebuild (and re-encode) the query out from under the signature.
+    call = src.split('self.session.request(', 1)[1]
+    call = call.split(')', 1)[0]
+    assert 'params' not in call, f'signed BingX calls must not pass params: {call}'
+    assert '&signature=' in src, 'the signature must ride the query string'
 
 
 def test_bingx_endpoint_paths_exist() -> None:

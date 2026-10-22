@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -53,6 +55,179 @@ def normalize_bitmart_array(item: Any) -> dict:
     }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        ' size * price >= 5': (INVALID_PRICE, TRADE_ERROR),
+        'balance not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'minimum amount': (INVALID_COST, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+            # derived labels:
+        '30001': (AUTHENTICATION, GENERAL_ERROR),
+        '30002': (AUTHENTICATION, GENERAL_ERROR),
+        '30003': (AUTHENTICATION, GENERAL_ERROR),
+        '30004': (AUTHENTICATION, GENERAL_ERROR),
+        '30005': (AUTHENTICATION, GENERAL_ERROR),
+        '30006': (AUTHENTICATION, GENERAL_ERROR),
+        '30007': (AUTHENTICATION, GENERAL_ERROR),
+        '30008': (AUTHENTICATION, GENERAL_ERROR),
+        '30010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '30011': (AUTHENTICATION, GENERAL_ERROR),
+        '30012': (AUTHENTICATION, GENERAL_ERROR),
+        '30018': (INVALID_ORDER, TRADE_ERROR),
+        '30019': (PERMISSION_DENIED, GENERAL_ERROR),
+        '60000': (INVALID_ORDER, TRADE_ERROR),
+        '60001': (INVALID_ORDER, TRADE_ERROR),
+        '60002': (INVALID_ORDER, TRADE_ERROR),
+        '60008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '60020': (PERMISSION_DENIED, GENERAL_ERROR),
+        '60021': (PERMISSION_DENIED, GENERAL_ERROR),
+        '60022': (PERMISSION_DENIED, GENERAL_ERROR),
+        '60026': (PERMISSION_DENIED, GENERAL_ERROR),
+        '60027': (PERMISSION_DENIED, GENERAL_ERROR),
+        '60028': (AUTHENTICATION, GENERAL_ERROR),
+        '60029': (AUTHENTICATION, GENERAL_ERROR),
+        '60030': (INVALID_ORDER, TRADE_ERROR),
+        '60031': (INVALID_ORDER, TRADE_ERROR),
+        '61001': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '61003': (INVALID_ORDER, TRADE_ERROR),
+        '61004': (INVALID_ORDER, TRADE_ERROR),
+        '61005': (INVALID_ORDER, TRADE_ERROR),
+        '61006': (NOT_SUPPORTED, GENERAL_ERROR),
+        '70001': (INVALID_ORDER, TRADE_ERROR),
+        '70002': (BAD_SYMBOL, GENERAL_ERROR),
+        '71001': (INVALID_ORDER, TRADE_ERROR),
+        '71002': (INVALID_ORDER, TRADE_ERROR),
+        '71003': (INVALID_ORDER, TRADE_ERROR),
+        '71004': (INVALID_ORDER, TRADE_ERROR),
+        '71005': (INVALID_ORDER, TRADE_ERROR),
+        '50000': (INVALID_ORDER, TRADE_ERROR),
+        '50001': (BAD_SYMBOL, GENERAL_ERROR),
+        '50002': (INVALID_ORDER, TRADE_ERROR),
+        '50003': (INVALID_ORDER, TRADE_ERROR),
+        '50004': (INVALID_ORDER, TRADE_ERROR),
+        '50005': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '50006': (INVALID_ORDER, TRADE_ERROR),
+        '50007': (INVALID_ORDER, TRADE_ERROR),
+        '50008': (INVALID_ORDER, TRADE_ERROR),
+        '50009': (INVALID_ORDER, TRADE_ERROR),
+        '50010': (INVALID_ORDER, TRADE_ERROR),
+        '50011': (INVALID_ORDER, TRADE_ERROR),
+        '50012': (INVALID_ORDER, TRADE_ERROR),
+        '50013': (INVALID_ORDER, TRADE_ERROR),
+        '50014': (INVALID_ORDER, TRADE_ERROR),
+        '50015': (INVALID_ORDER, TRADE_ERROR),
+        '50016': (INVALID_ORDER, TRADE_ERROR),
+        '50017': (INVALID_ORDER, TRADE_ERROR),
+        '50018': (INVALID_ORDER, TRADE_ERROR),
+        '50020': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '50021': (INVALID_ORDER, TRADE_ERROR),
+        '50023': (BAD_SYMBOL, GENERAL_ERROR),
+        '50024': (INVALID_ORDER, TRADE_ERROR),
+        '50025': (INVALID_ORDER, TRADE_ERROR),
+        '50026': (INVALID_ORDER, TRADE_ERROR),
+        '50027': (INVALID_ORDER, TRADE_ERROR),
+        '50028': (INVALID_ORDER, TRADE_ERROR),
+        '50029': (INVALID_ORDER, TRADE_ERROR),
+        '50030': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '50031': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '50032': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '50033': (INVALID_ORDER, TRADE_ERROR),
+        '50034': (INVALID_ORDER, TRADE_ERROR),
+        '50035': (INVALID_ORDER, TRADE_ERROR),
+        '50037': (INVALID_ORDER, TRADE_ERROR),
+        '50038': (INVALID_ORDER, TRADE_ERROR),
+        '50039': (INVALID_ORDER, TRADE_ERROR),
+        '50040': (BAD_SYMBOL, GENERAL_ERROR),
+        '50042': (INVALID_ORDER, TRADE_ERROR),
+        '51000': (BAD_SYMBOL, GENERAL_ERROR),
+        '51004': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '51005': (INVALID_ORDER, TRADE_ERROR),
+        '51006': (INVALID_ORDER, TRADE_ERROR),
+        '51007': (INVALID_ORDER, TRADE_ERROR),
+        '51009': (INVALID_ORDER, TRADE_ERROR),
+        '51010': (INVALID_ORDER, TRADE_ERROR),
+        '51011': (INVALID_ORDER, TRADE_ERROR),
+        '51012': (INVALID_ORDER, TRADE_ERROR),
+        '51013': (INVALID_ORDER, TRADE_ERROR),
+        '51014': (INVALID_ORDER, TRADE_ERROR),
+        '51015': (INVALID_ORDER, TRADE_ERROR),
+        '52000': (INVALID_ORDER, TRADE_ERROR),
+        '52001': (INVALID_ORDER, TRADE_ERROR),
+        '52002': (INVALID_ORDER, TRADE_ERROR),
+        '52003': (INVALID_ORDER, TRADE_ERROR),
+        '52004': (INVALID_ORDER, TRADE_ERROR),
+        '53000': (AUTHENTICATION, GENERAL_ERROR),
+        '53001': (AUTHENTICATION, GENERAL_ERROR),
+        '53002': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53003': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53006': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53007': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53008': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53009': (PERMISSION_DENIED, GENERAL_ERROR),
+        '53010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '57001': (INVALID_ORDER, TRADE_ERROR),
+        '58001': (INVALID_ORDER, TRADE_ERROR),
+        '59005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '59010': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '40006': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40007': (INVALID_ORDER, TRADE_ERROR),
+        '40009': (INVALID_ORDER, TRADE_ERROR),
+        '40010': (INVALID_ORDER, TRADE_ERROR),
+        '40011': (INVALID_ORDER, TRADE_ERROR),
+        '40014': (BAD_SYMBOL, GENERAL_ERROR),
+        '40015': (BAD_SYMBOL, GENERAL_ERROR),
+        '40016': (INVALID_ORDER, TRADE_ERROR),
+        '40017': (INVALID_ORDER, TRADE_ERROR),
+        '40018': (INVALID_ORDER, TRADE_ERROR),
+        '40020': (INVALID_ORDER, TRADE_ERROR),
+        '40027': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '40028': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40029': (INVALID_ORDER, TRADE_ERROR),
+        '40030': (INVALID_ORDER, TRADE_ERROR),
+        '40031': (INVALID_ORDER, TRADE_ERROR),
+        '40032': (INVALID_ORDER, TRADE_ERROR),
+        '40033': (INVALID_ORDER, TRADE_ERROR),
+        '40034': (BAD_SYMBOL, GENERAL_ERROR),
+        '40035': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '40036': (INVALID_ORDER, TRADE_ERROR),
+        '40037': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '40038': (INVALID_ORDER, TRADE_ERROR),
+        '40039': (INVALID_ORDER, TRADE_ERROR),
+        '40040': (INVALID_ORDER, TRADE_ERROR),
+        '40041': (INVALID_ORDER, TRADE_ERROR),
+        '40042': (INVALID_ORDER, TRADE_ERROR),
+        '40043': (INVALID_ORDER, TRADE_ERROR),
+        '40044': (INVALID_ORDER, TRADE_ERROR),
+        '40045': (INVALID_ORDER, TRADE_ERROR),
+        '40046': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40047': (PERMISSION_DENIED, GENERAL_ERROR),
+        '40048': (INVALID_ORDER, TRADE_ERROR),
+        '40049': (INVALID_ORDER, TRADE_ERROR),
+        '40050': (INVALID_ORDER, TRADE_ERROR),
+        'You contract account available balance not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'you contract account available balance not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+},
+}
+
 class BitmartSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -69,6 +244,13 @@ class BitmartSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -105,60 +287,59 @@ class BitmartSpotSdk(Base):
             return False
         return json_response['code'] == 1000
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order' or func =='batch_place_orders':
-            err = str(error).lower()
-            if "insufficient balance" in err:
-                return self.skip_message
-            if "minimum amount" in err:
-                return self.skip_message
-            if "balance not enough" in err:
-                return self.skip_message
-            if " size * price >= 5" in err:
-                return self.skip_message
-        elif func == 'get_my_trades':
-            return None
-        elif func == 'get_market_trades':
-            return None
-        elif func == 'get_klines':
-            return None
-        elif func == 'get_symbol_details':
-            return None
-        elif func == 'get_tickers':
-            return None
-        elif func == 'get_account_wallet':
-            return None
-        elif func == 'cancel_order':
-            err = str(error).lower()
-            if "order not found" in err:
-                return self.skip_message
-        elif func == 'cancel_orders':
-            err = str(error).lower()
-            if "order not found" in err:
-                return self.skip_message
-        elif func == 'get_order':
-            return None
-        elif func == 'get_open_orders':
-            return None
-        elif func == 'get_history_orders':
-            return None
-        if self.debug== False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order' or func =='batch_place_orders':
+#             err = str(error).lower()
+#             if "insufficient balance" in err:
+#                 return self.skip_message
+#             if "minimum amount" in err:
+#                 return self.skip_message
+#             if "balance not enough" in err:
+#                 return self.skip_message
+#             if " size * price >= 5" in err:
+#                 return self.skip_message
+#         elif func == 'get_my_trades':
+#             return None
+#         elif func == 'get_market_trades':
+#             return None
+#         elif func == 'get_klines':
+#             return None
+#         elif func == 'get_symbol_details':
+#             return None
+#         elif func == 'get_tickers':
+#             return None
+#         elif func == 'get_account_wallet':
+#             return None
+#         elif func == 'cancel_order':
+#             err = str(error).lower()
+#             if "order not found" in err:
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             err = str(error).lower()
+#             if "order not found" in err:
+#                 return self.skip_message
+#         elif func == 'get_order':
+#             return None
+#         elif func == 'get_open_orders':
+#             return None
+#         elif func == 'get_history_orders':
+#             return None
+#         if self.debug== False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def log(self, message=""):
         if self.logger:
             self.logger.info(message)
@@ -1001,7 +1182,7 @@ class BitmartSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1170,7 +1351,8 @@ if __name__ == "__main__":
     import numpy as np
     
     import json
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['BITMART_MAIN']
+    import orjson
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['BITMART_MAIN']
     spot_client =BitmartSpotSdk({
         'api_key':  account_api['API_KEY'],
         'secret': account_api['API_SECRET'],
@@ -1195,3 +1377,5 @@ if __name__ == "__main__":
     # c=spot_client.open_sell_skip_existing(symbol,0.005,pricePrecision)
     print (c)
     raise
+
+BitmartSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

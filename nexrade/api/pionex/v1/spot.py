@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import orjson
 import time
 import requests
 from urllib.parse import urlencode
@@ -58,7 +59,7 @@ class PionexSpotApi:
         if method == "GET":
             sign_string = f"GET{path_url}"
         else:
-            body = json.dumps(params, separators=(',', ':'))
+            body = orjson.dumps(params).decode('utf-8')
             sign_string = f"{method}{path_url}{body}"
 
         signature = hmac.new(

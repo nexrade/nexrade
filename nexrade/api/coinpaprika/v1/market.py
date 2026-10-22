@@ -1,6 +1,8 @@
 import requests
 from typing import Any, Dict, List, Optional
 
+import pyureq
+
 
 class CoinPaprikaApi:
     """
@@ -53,6 +55,9 @@ class CoinPaprikaApi:
         self.timeout = timeout
         self.proxies = proxies or {}
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.base_url = base_url or (self.PRO_URL if api_key else self.MAINNET_URL)
 
     # ── Internal ──────────────────────────────────────────────────────────────
@@ -77,7 +82,10 @@ class CoinPaprikaApi:
         }
         if self.proxies:
             kwargs['proxies'] = self.proxies
-        response = self.scraping.request(method, url, **kwargs)
+        # Authenticated reads (API key present) ride the pyureq session;
+        # public reads stay on the configurable transport.
+        transport = self.session if self.api_key else self.scraping
+        response = transport.request(method, url, **kwargs)
         try:
             return response.json()
         except Exception:

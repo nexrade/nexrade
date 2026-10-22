@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -69,7 +70,7 @@ class KuCoinApi:
             # For POST/PUT/DELETE requests, ensure consistent JSON serialization
             if params:
                 # Use consistent JSON serialization with sorted keys and no spaces
-                json_params = json.dumps(params, separators=(',', ':'), sort_keys=True)
+                json_params = orjson.dumps(params, option=orjson.OPT_SORT_KEYS).decode('utf-8')
                 str_to_sign = timestamp + method + path + json_params
                 request_body = json_params
             else:

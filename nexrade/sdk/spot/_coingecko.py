@@ -1,3 +1,5 @@
+EXCHANGE = "coingecko"
+
 import inspect
 import os
 import sys
@@ -10,11 +12,34 @@ import random
 from time import sleep
 from typing import Any, Dict
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.api.coingecko.v3.market import CoinGeckoAPI
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 
 PROVIDER = os.path.splitext(os.path.basename(__file__))[0].lstrip('_')
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'DATA',
+    'supports_testnet': True,
+    'timeframes': {},
+    'sentinels': {
+        # (none)
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        # (none extracted — fill in manually)
+    },
+}
 
 class CoingeckoSDK(Base):
     """
@@ -46,6 +71,13 @@ class CoingeckoSDK(Base):
         self.redis_index = config.get('redis_index', 0)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self._delays = {
             'get_markets':      60,
@@ -76,16 +108,15 @@ class CoingeckoSDK(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         return self.error_message
     def _normalize_coin(self, coin: dict) -> dict:
         return {
             'symbol':     coin.get('symbol', '').upper(),
@@ -270,3 +301,5 @@ if __name__ == "__main__":
     print(sdk.get_trending())
     print(sdk.get_global_market())
     print(sdk.search('pepe'))
+
+CoingeckoSDK.EXCHANGE_INFO = EXCHANGE_INFO

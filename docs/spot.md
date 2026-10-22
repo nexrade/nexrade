@@ -427,7 +427,7 @@ if not binance.is_success(orders):
 | `get_orderbook` | `(symbol, limit=150, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw orderbook dict from exchange |
 | `get_orderbook_normalize` | `(symbol, limit=20)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{"bids": [[p,q],...], "asks": [[p,q],...]}` (sorted) — canonical input for orderbook-based indicators |
 | `get_tickers` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw tickers list/dict from exchange |
-| `get_ticker_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `[{symbol, lastPrice, bidPrice, askPrice, volume, quoteVolume, priceChangePercent, ...}, ...]` — unified 24h ticker schema across all exchanges |
+| `get_tickers_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `[{symbol, lastPrice, bidPrice, askPrice, volume, quoteVolume, priceChangePercent, ...}, ...]` — unified 24h ticker schema across all exchanges |
 | `get_klines` | `(symbol, timeframe, start_time, end_time, limit=200)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw klines array from exchange |
 | `get_kline_normalize` | `(symbol, timeframe='1m', start_time=None, end_time=None, limit=200)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | 8-field `[[ts_ms, o, h, l, c, vol, quote_vol, trades_count], ...]` — canonical input for kline-based indicators |
 | `get_market_trades` | `(symbol, limit=1000, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw recent trades from exchange |

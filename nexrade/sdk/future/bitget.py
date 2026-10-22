@@ -11,6 +11,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.bitget import BitgetFutureApi
@@ -24,6 +26,38 @@ _INTERVAL_MAP = {
     '1d': '1D', '3d': '3D', '1w': '1W', '1M': '1M',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _INTERVAL_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'Exceeded the maximum settable leverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'less than the minimum amount': (INVALID_COST, TRADE_ERROR),
+        'less than the minimum order quantity': (INVALID_COST, TRADE_ERROR),
+        'No position to close': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'Not enough position is available': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not support API trade': (NOT_SUPPORTED, TRADE_ERROR),
+        'Null Id and Oid': (OPERATION_FAILED, CANCEL_ERROR),
+        'The order amount exceeds the balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'This symbol does not support position opening operation': (POSITION_NOT_FOUND, TRADE_ERROR),
+    },
+}
 
 class BitgetFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -41,6 +75,13 @@ class BitgetFutureSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -91,44 +132,43 @@ class BitgetFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order':
-            if "The order amount exceeds the balance" in str(error):
-                return self.skip_message
-            if "Not enough position is available" in str(error):
-                return self.skip_message
-            if "No position to close" in str(error):
-                return self.skip_message
-            if "less than the minimum amount" in str(error):
-                return self.skip_message
-            if "less than the minimum order quantity" in str(error):
-                return self.skip_message
-            if "This symbol does not support position opening operation" in str(error):
-                return self.skip_message
-            if "Exceeded the maximum settable leverage" in str(error):
-                return self.skip_message
-            if "not support API trade" in str(error):
-                return self.skip_message
-        elif func == 'cancel_orders':
-            if "Null Id and Oid" in str(error):
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order':
+#             if "The order amount exceeds the balance" in str(error):
+#                 return self.skip_message
+#             if "Not enough position is available" in str(error):
+#                 return self.skip_message
+#             if "No position to close" in str(error):
+#                 return self.skip_message
+#             if "less than the minimum amount" in str(error):
+#                 return self.skip_message
+#             if "less than the minimum order quantity" in str(error):
+#                 return self.skip_message
+#             if "This symbol does not support position opening operation" in str(error):
+#                 return self.skip_message
+#             if "Exceeded the maximum settable leverage" in str(error):
+#                 return self.skip_message
+#             if "not support API trade" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             if "Null Id and Oid" in str(error):
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
@@ -513,7 +553,7 @@ class BitgetFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -975,3 +1015,5 @@ if __name__ == "__main__":
             'debug': True,
         }
     )
+
+BitgetFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

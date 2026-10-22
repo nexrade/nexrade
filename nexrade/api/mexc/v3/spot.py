@@ -135,7 +135,7 @@ class MexcSpotApi:
         }
         
         url = self.base_url + path
-        response = requests.request(method,url, params=params, headers=headers, timeout=self.timeout, proxies=self.proxies)
+        response = self.session.request(method, url, params=params, headers=headers, timeout=self.timeout, proxies=self.proxies)
         if self.save_header:
             self.header = dict(response.headers)
         return response.json()

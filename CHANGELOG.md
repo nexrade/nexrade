@@ -4,6 +4,33 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] — 2026-10-22
+
+### Fixed
+
+- **BingX error taxonomy: the futures `exceptions` dict went from 10 keys to 104, and the spot dict from 45 to 40 (correctly re-scoped).** Both SDKs' skip-vs-retry policy was cross-checked against three sources — the official docs-v3 error reference, the `bingx` exception map, and each SDK's own pre-migration `_default_handle_error` vocabulary — and reconciled with the rule "keep what the old handler had, add what is missing, remove nothing".
+
+  The official reference is not one table. The docs-v3 SPA renders **five per-product tables** (`cat-http`, `cat-gateway`, `cat-futures`, `cat-spot`, `cat-account`, each duplicated zh-TW + en) inside its `app.js` bundle, and **they disagree on two codes**:
+  - `100404` is "the order does not exist" in the **spot** table but "the requested API path does not exist" in the **gateway** table;
+  - `100421` is a clock-skew error in the **gateway** table but "this pair is currently restricted from API trading" in the **spot** table.
+
+  Futures follows the gateway reading of both; spot follows the spot reading. A single merged table — which is what a naive extraction of the bundle produces — maps both SDKs wrongly. Futures now covers 74 of its 90 official codes and spot 21 of its 27; the 16 futures codes and 6 spot codes left out are exactly the ones the venue documents as retryable ("retry later", rate limits, server busy, funding-fee settlement in progress, non-trading hours) — they stay out of the dict so the generic handler sleeps and retries instead of skipping. The legacy v2 `800xx` codes and  `100503 SERVER_BUSY` remain out for the same reason.
+
+  The 10 pre-migration text keys survive verbatim in futures (`balance`, `insufficient`, `leverage`, `min `, `minimum`, `no position`, `not found`, `order does not exist`, `position`, `zero`) and the 3 in spot (`INSUFFICIENT_BALANCE`, `INVALID_PARAMETER`, `Order does not exist`), but they now sit **last**: the matcher returns the first key that matches, and spot's `'Order does not exist'` is a substring of several messages — left at the top of the dict it swallowed every numeric code below it.  two transfer-family text keys (`illegal transferType`, `Insufficient assets`) are added to futures; `'Insufficient assets'` is ordered ahead of the broad `'insufficient'` for the same reason.
+
+  Three other SDKs shipped the same class of gap in the taxonomy migration — a bespoke handler's **numeric code set** (`NON_RETRYABLE_CODES`, `_NON_RETRYABLE_CODES`, `_SKIP_ERROR_CODES`) cannot be expressed as one dict key, so every member needs its own entry or the policy is silently lost: **Extended** (60 codes), **Bitunix** (27 of 32), and **Aster spot** (`-5050` plus 9 text fallbacks) are all restored. 53 offline regression cases in `tests/test_bingx_exceptions.py`.
+
+- **Every API client now signs over a `pyureq.Session()` — 30 clients were signing over the wrong transport.** CLAUDE.md's contract ("Every API client uses `pyureq.Session()` for auth calls (mirrors Gate.io pattern). `self.scraping` is configurable for public reads") was enforced only in the Gate.io client. Everywhere else the signed path rode `self.scraping` (the *public* transport, which callers are explicitly allowed to swap for a scraper/proxy) or bare `requests.*` — so an authenticated call inherited a config the public-read path was never meant to carry, and the venue's signing layer was one transport swap away from breaking. The two clients named in the report (HTX V5 futures, BingX v2 futures) are fixed along with 28 others: Backpack, Binance v3 futures, Bitget (spot + futures), Bithumb, Bitmart (spot + v2 futures), Bitunix spot, Bybit v5 futures, CoinEx v2 futures, CoinMarketCap, CoinPaprika, CoinUp, DexScreener, DIA, Gate MCP agent, GeckoTerminal, GoPAX, HashKey, Kraken (spot + v3 futures), KuCoin v2 futures, LBank, MEXC (v2 + v3 spot), Phemex v1 futures, Probit, Upbit, WhiteBit v4 futures. KuCoin futures previously used a `requests.Session()` (or `None`, with a silent fallback to bare `requests`); it now uses `pyureq.Session()` like everything else.
+
+  Moving a signed call between transports is only safe if the bytes on the wire stay identical to the bytes that were signed, and `pyureq` and `requests` do not encode alike:
+
+  - **`json=` is not interchangeable.** `requests` emits `{"a": 1}`; `pyureq` emits compact `{"a":1}`. Kraken spot signs `json.dumps(params)` — with spaces — so its JSON branch now sends the signed string verbatim via `data=` instead of `json=`.
+  - **`params=` cannot take a pre-encoded string.** `pyureq` unpacks a string character by character (`ValueError: not enough values to unpack`). Upbit's canonical query (a `urlencode(sorted(...))` string it hashes server-side) is now appended to the URL by hand.
+  - **A query-space is `+` under `requests` and `%20` under `pyureq`.** Harmless where the signature is computed over the *decoded* value, fatal where it is computed over the *raw query string* — so every query-signed venue (BingX, Bybit, CoinEx, Bitmart, Bitget, Kraken futures, KuCoin) now hand-builds the URL from the exact string that was signed, and no transport re-encodes it.
+  - **`data=<str>` goes out byte-for-byte**, so every body-signed venue (Bithumb, Bitmart POST, Bybit POST, CoinEx POST, KuCoin POST, Phemex POST, WhiteBit) sends the signed bytes rather than re-serializing the dict.
+
+  Public reads keep riding `self.scraping` unchanged. 16 offline regression cases in `tests/test_pyureq_transport.py` pin the contract: an AST sweep asserting every `*Api` class creates a `pyureq.Session()` and that no signed method touches `self.scraping` or bare `requests`, plus per-venue tests that recompute each signature from the bytes the client actually put on the wire.
+
 ## [0.3.1] — 2026-10-17
 
 ### Added
@@ -24,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Other quirks handled: no tickers route (`get_tickers` projects `marketStats` out of the markets feed); the order `id` is client-assigned and echoed as `externalId`, defaulting to the decimal settlement hash; there are no true market orders (a market order is a crossing limit, so one gets the UI's 1.5% buffer over the best bid/ask, capped at 5% past mark); `fee` is mandatory and is the *maximum* the client will pay, so post-only takes the 0% maker rate and everything else the 0.025% taker rate, read live from `GET /user/fees`; precision comes from `tradingConfig` rather than a filters array; candle intervals are ISO-8601 durations and the venue serves 12 of them.
   - `my_position_normalize()` maps positions into the unified schema (`Futures.all_positions_normalize()` silently drops any SDK without one — 29 of the other 32 have it). Position rows are net-per-market with `side` as `LONG`/`SHORT`, unlike orders' `BUY`/`SELL`, and `marginMode` is always `cross` since the venue has no isolated mode. Native `BTC-USD` is routed through the alias table to `BTCUSDT` rather than `clean_symbol`'s `BTCUSD`, so cross-exchange position tables join against the ticker/kline/precision symbols.
   - Signing needs `starknet-py`, imported lazily so public-data users never pay for it; it is a new optional extra, `pip install "nexrade[starknet]"`.
-  - The settlement signing is cross-checked against an independent implementation, which vendors its own Starknet stack and shares no code with this one. Domain hash, order selector, settlement digest and every signed amount agree exactly; the signatures do not match byte-for-byte because RFC-6979's `seed` differs (starknet-py defaults to 32, the other stack's does not), so the tests assert what actually matters — that both signatures verify against the public key, with a tampered signature as a negative control.
+  - The settlement signing is cross-checked against **** `extended` implementation, which vendors its own Starknet stack (`/static_dependencies/starknet/`) and shares no code with this one. Domain hash, order selector, settlement digest and every signed amount agree exactly; the signatures do not match byte-for-byte because RFC-6979's `seed` differs (starknet-py defaults to 32,  vendored copy does not), so the tests assert what actually matters — that both signatures verify against the public key, with a tampered signature as a negative control.
 
 - **Probit spot is registered in the `Spot` aggregator.** `nexrade/sdk/spot/probit.py` and
   `nexrade/api/probit/v1/spot.py` were already in the tree, but the registry entry was
@@ -34,7 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Aster defaults to `send_user='derive'` — the one-key path.** Both API clients now default `send_user=None` -> `'derive'`: the address is derived from the private key and sent as **both** `user` and `signer`, so a personal wallet needs no agent registration and the `-1000 "No agent found"` path disappears. `send_user=False` restores signer-only (agent mode); `True` sends the configured master address. **Derive must override `signer`, not just `user`** — a derived `user` beside a stale registered-agent `signer` authenticates as the *agent* and inherits its state (e.g. `-5050 DEPOSIT_REQUIRED` when that agent was never funded), which is exactly the failure the mode exists to avoid. The SDK wrappers pass `send_user=config.get('send_user', None)` so an absent key falls through to derive.
+- **Aster defaults to `send_user='derive'` ( model) — the one-key path.** Both API clients now default `send_user=None` -> `'derive'`: the address is derived from the private key and sent as **both** `user` and `signer`, so a personal wallet needs no agent registration and the `-1000 "No agent found"` path disappears. `send_user=False` restores signer-only (agent mode); `True` sends the configured master address. **Derive must override `signer`, not just `user`** — a derived `user` beside a stale registered-agent `signer` authenticates as the *agent* and inherits its state (e.g. `-5050 DEPOSIT_REQUIRED` when that agent was never funded), which is exactly the failure the mode exists to avoid. The SDK wrappers pass `send_user=config.get('send_user', None)` so an absent key falls through to derive.
 
 - **HTX futures: the whole trading/account surface migrated to the V5 platform (`/v5/...`).** HTX retired the v1/v3 linear-swap trading routes for live accounts (`err_code 6023`). V5 is at the **host root** of the same `api.hbdm.com` — *not* under `/linear-swap-api/` — and signing is byte-identical, so only the paths moved: `/v5/trade/{order,cancel_order,cancel_batch_orders,cancel_all_orders,order/opens,order,order/history,position/opens}`, `/v5/position/{lever,mode}`, `/v5/account/{balance,bills}`, plus new `cancel_batch_orders` and `get_position_mode`. Public market data did **not** move — V5 publishes no kline, so every `/linear-swap-api/v1` and `/linear-swap-ex/market` read is untouched. Four field changes would have failed **silently** rather than erroring: `position_side` names the POSITION, not the order side (a sell closing a long carries `long`; deriving it from `side` submits every close as an open on the opposite leg); `state` is a string where v1 sent a numeric `status` (the order loops read the missing key as "neither filled nor dead" and cancel/re-create forever); open orders carry `side`/`reduce_only` where v1 used `direction`/`offset` (so `cancel_side_orders` matched nothing); batch cancel takes **JSON arrays** (v1 took a comma-joined list, so 9 of every 10 cancels were dropped). Also: `direction`→`side`, `order_price_type` folded into a `type` enum with `price_match` for market orders, `margin_mode` now required, `volume` a quoted whole number, `get_account_wallet` sends no `margin_account` selector, `set_leverage` omits `position_side` in cross, `get_historical_position` moved off `/linear-swap-api/v3/swap_cross_position_history` (a path that never existed — V5 has no position-history route) to the close-long/close-short rows of `/v5/account/bills` (48 h window, 90 days back), and positions normalize `position_side` (not `direction`) into `positionSide`. Unfillable-as-submitted codes (`1066/1067/6015/6016/14610/14620`) now skip instead of retrying; liquidation/ADL stay retryable. 68 offline regression cases in `tests/test_htx_regressions.py`.
 
@@ -76,13 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Aster futures treats `-2029` as a permanent rejection.** It joins the non-retryable
   code set in `_default_handle_error`, so a bot loop does not sleep and re-place the
   same doomed order. The code is not in Aster's published V3 error table (that table runs
-  `-2028 MIN_LEVERAGE_RATIO` → `-2031 INVALID_BUILDER_PARAMETER`), so it is a defensive entry. It is safe to keep: the check is a
+  `-2028 MIN_LEVERAGE_RATIO` → `-2031 INVALID_BUILDER_PARAMETER`) and not in 
+  Aster map either, so it is a defensive entry. It is safe to keep: the check is a
   substring match on the error text, and `-2029` is not a substring of any documented
   code or of a price/quantity.
 
 - **GateDEX futures treats `INCREASE_POSITION` and `REDUCE_ONLY_FAIL` as non-retryable.**
   `INCREASE_POSITION` is documented by the venue ("POC order will increase position")
-  and it maps to `InvalidOrder` — an order that can never succeed on a retry, so a
+  and  maps it to `InvalidOrder` — an order that can never succeed on a retry, so a
   bot should skip it rather than sleep and re-send. `REDUCE_ONLY_FAIL` is Gate.io's
   spelling of the same condition; it is not in GateDEX's own published label table, but
   GateDEX is a Gate-lineage fork, so keeping it costs nothing.
@@ -94,6 +122,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   definition, the counts now match the code (35 spot + 32 futures venues, 5 data
   providers, 1 coin-margined delivery venue), and the copyright line names the project
   rather than an individual.
+
+- **`'supports_hedge': False` was dropped from every spot SDK's `EXCHANGE_INFO`**
+  (40 files). Spot markets have no hedge/one-way position mode to declare, so the key
+  was inert metadata — nothing in `Base`, the aggregators, or the tests ever read it
+  (futures SDKs keep theirs, where `'supports_hedge': 'true'` documents a real
+  capability).
 
 ### Fixed
 
@@ -107,7 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BingX futures: the default book depth of 150 was rejected on every read.** A live sweep of 1..60 plus 100/150/200/300/500/1000 shows swap depth accepts only **5, 10, 20, 50, 100, 500, 1000** — every other value answers `109400 Invalid parameters, err:limit` — so `get_orderbook` and `get_orderbook_normalize` returned the error sentinel unconditionally at their own default. Levels are now snapped to the largest allowed value (floored at 5); market-trade `limit` is capped at 1000 for the same reason.
 
-- **BingX futures: the client-oid, post-only, batch-cancel and history fields were all wrong or dropped.** Swap place takes **`clientOrderId`** (spot's `newClientOrderId` is silently ignored, so every generated oid was lost), post-only is a **`timeInForce` value** rather than a `postOnly` parameter (so post-only orders went through as plain GTC), batch cancel takes **`clientOrderIdList`** (the old `ClientOrderIDList` spelling matched nothing, so cancelling by client oid cancelled nothing), and `trade/historyOrders` does not exist on swap v2 (it answers `100400 this api is not exist`) — history is `trade/allOrders`, which nests rows under `data.orders` like `openOrders`. Order-list extraction now understands `data.orders` / `data.order` / `data.success` (a single order is a dict, not a list), stored client ids are compared case-insensitively against the upper-case ids `place_order` generates, and `is_success` accepts a string `"0"` code as well as the integer form.
+- **BingX futures: the client-oid, post-only, batch-cancel and history fields were all wrong or dropped.** Swap place takes **`clientOrderId`** (spot's `newClientOrderId` is silently ignored, so every generated oid was lost), post-only is a **`timeInForce` value** rather than a `postOnly` parameter (so post-only orders went through as plain GTC), batch cancel takes **`clientOrderIdList`** (the old `ClientOrderIDList` spelling matched nothing, so cancelling by client oid cancelled nothing), and `trade/historyOrders` does not exist on swap v2 (it answers `100400 this api is not exist`) — history is `trade/allOrders`, which nests rows under `data.orders` like `openOrders`. Order-list extraction now understands `data.orders` / `data.order` / `data.success` (a single order is a dict, not a list), stored client ids are compared case-insensitively against the upper-case ids `place_order` generates, and `is_success` accepts a string `"0"` code the way  `safeString` does.
 
 - **HTX `err_code 6023` ("API version has expired") stalled the caller instead of skipping.** Known-permanent conditions (`insufficient balance`, `no position`, `less than the minimum`, …) map to `skip_message` and bypass the retry back-off; 6023 fell through every branch, so it slept `random(10, 20)`s per symbol on an assignment change — on a condition no number of retries can fix. Now mapped to `skip_message` too, though since the migration above this only reappears if a route is retired out from under us again.
 

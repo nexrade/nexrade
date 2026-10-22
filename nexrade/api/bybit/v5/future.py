@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import requests
 import hmac
@@ -6,6 +7,8 @@ import base64
 import datetime
 from hashlib import sha256
 from urllib.parse import urlencode
+
+import pyureq
 
 class BybitFutureApi:
     MAINNET_URL = "https://api.bybit.com"
@@ -19,6 +22,9 @@ class BybitFutureApi:
         self.passphrase = passphrase
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.enable_time_sync = enable_time_sync
         self._time_offset = 0          # Bybit server time − local time (ms)
         self._last_time_sync = 0.0     # 0 forces a sync before the first signed call
@@ -94,10 +100,12 @@ class BybitFutureApi:
                 'X-BAPI-RECV-WINDOW': recv_window,
             }
             final_url = f"{url}?{query_str}" if query_str else url
-            response = self.scraping.request("GET", final_url, headers=headers, timeout=self.timeout, proxies=self.proxies)
+            # The URL is hand-built so the signed query string reaches the wire
+            # byte-for-byte — pyureq passes a pre-built query through verbatim.
+            response = self.session.request("GET", final_url, headers=headers, timeout=self.timeout, proxies=self.proxies)
         else:
             # Serialize once; sign and send the exact same bytes.
-            body_str = json.dumps(params if params is not None else {}, separators=(',', ':'))
+            body_str = orjson.dumps(params if params is not None else {}).decode("utf-8")
             prehash = f"{timestamp}{self.api_key}{recv_window}{body_str}"
             signature = self._hmac_sign(prehash)
             headers = {
@@ -107,7 +115,8 @@ class BybitFutureApi:
                 'X-BAPI-TIMESTAMP': timestamp,
                 'X-BAPI-RECV-WINDOW': recv_window,
             }
-            response = self.scraping.request(method.upper(), url, headers=headers, data=body_str, timeout=self.timeout, proxies=self.proxies)
+            # ``data=`` a string sends the exact bytes that were signed.
+            response = self.session.request(method.upper(), url, headers=headers, data=body_str, timeout=self.timeout, proxies=self.proxies)
 
         return response.json()
 

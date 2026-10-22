@@ -34,6 +34,7 @@ There is no testnet; ``TESTNET_URL`` mirrors mainnet.
 import hashlib
 import hmac
 import json
+import orjson
 import time
 import uuid
 import requests
@@ -101,7 +102,7 @@ class OrangexFutureApi:
             hashlib.sha256
         ).hexdigest()
 
-        body = json.dumps({
+        body = orjson.dumps({
             "jsonrpc": "2.0",
             "id": self._next_id(),
             "method": "/public/auth",
@@ -112,7 +113,7 @@ class OrangexFutureApi:
                 "signature": signature,
                 "nonce": nonce,
             }
-        }, separators=(',', ':'))
+        })
 
         url = f"{self.base_url}{self.PREFIX}/public/auth"
         headers = {'Content-Type': 'application/json'}
@@ -180,12 +181,12 @@ class OrangexFutureApi:
 
     def public_post(self, method, params=None):
         """Public POST request with JSON-RPC body."""
-        body = json.dumps({
+        body = orjson.dumps({
             "jsonrpc": "2.0",
             "id": self._next_id(),
             "method": method,
             "params": params or {},
-        }, separators=(',', ':'))
+        })
         url = f"{self.base_url}{self.PREFIX}{method}"
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
         kwargs = {'data': body, 'headers': headers, 'timeout': self.timeout}
@@ -205,7 +206,7 @@ class OrangexFutureApi:
             "method": method,
             "params": params or {},
         }
-        body = json.dumps(body_dict, separators=(',', ':'))
+        body = orjson.dumps(body_dict).decode("utf-8")
         url = f"{self.base_url}{self.PREFIX}{method}"
         headers = self._auth_headers()
         try:

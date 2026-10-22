@@ -1,4 +1,5 @@
 import json
+import orjson
 import requests
 import inspect
 
@@ -68,12 +69,12 @@ class CoinGeckoAPI:
             # Handle response
             try:
                 response.raise_for_status()
-                content = json.loads(response.content.decode('utf-8'))
+                content = orjson.loads(response.content.decode('utf-8'))
                 return content
             except Exception as e:
                 # Try to parse error message from json
                 try:
-                    content = json.loads(response.content.decode('utf-8'))
+                    content = orjson.loads(response.content.decode('utf-8'))
                     raise ValueError(content)
                 except json.decoder.JSONDecodeError:
                     pass

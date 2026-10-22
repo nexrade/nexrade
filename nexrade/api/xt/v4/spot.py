@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -57,7 +58,7 @@ class XtSpotApi:
                 query_string = urlencode(sorted(params.items()))
         else:
             # For other requests (POST, PUT), convert params to JSON string
-            payload_string = json.dumps(params, separators=(',', ':')) if params else ''
+            payload_string = orjson.dumps(params).decode('utf-8') if params else ''
 
         # Build header string X (sorted alphabetically)
         header_params = {

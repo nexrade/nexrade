@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -6,6 +7,8 @@ import random
 import string
 from urllib.parse import urlencode
 import requests
+
+import pyureq
 
 
 class BitunixSpotApi:
@@ -33,6 +36,9 @@ class BitunixSpotApi:
         self.timeout = timeout
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -94,7 +100,7 @@ class BitunixSpotApi:
         if method == "GET":
             body_str = urlencode(sorted(params.items())) if params else ""
         else:
-            body_str = json.dumps(params, separators=(',', ':')) if params else ""
+            body_str = orjson.dumps(params).decode('utf-8') if params else ""
 
         signature = self._generate_signature(nonce, timestamp, body_str)
 
@@ -110,11 +116,16 @@ class BitunixSpotApi:
         url = self.base_url + path
         try:
             if method == "GET":
-                resp = self.scraping.get(url, headers=headers, params=params,
-                                         timeout=self.timeout, proxies=self.proxies)
+                # Build the query string by hand so the bytes on the wire are
+                # exactly urlencode(params) — the same form the signature is
+                # computed over.
+                if params:
+                    url = f"{url}?{urlencode(params, doseq=True)}"
+                resp = self.session.get(url, headers=headers,
+                                        timeout=self.timeout, proxies=self.proxies)
             else:
-                resp = self.scraping.post(url, headers=headers, json=params,
-                                          timeout=self.timeout, proxies=self.proxies)
+                resp = self.session.post(url, headers=headers, json=params,
+                                         timeout=self.timeout, proxies=self.proxies)
             if self.save_header:
                 self.header = dict(resp.headers)
             return resp.json()

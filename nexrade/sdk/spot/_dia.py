@@ -1,3 +1,5 @@
+EXCHANGE = "dia"
+
 import inspect
 import os
 import sys
@@ -9,6 +11,8 @@ if str(root_dir) not in sys.path:
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.api.dia.v1.market import DiaApi
 from nexrade.utils.redis_cache import RedisCache, resolve_cache
 
@@ -21,6 +25,27 @@ PROVIDER = os.path.splitext(os.path.basename(__file__))[0].lstrip('_')
 # stays modest and the whole result is cached.
 DEFAULT_UNIVERSE_SIZE = 50
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'DATA',
+    'supports_testnet': True,
+    'timeframes': {},
+    'sentinels': {
+        # (none)
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        # (none extracted — fill in manually)
+    },
+}
 
 class DiaSDK(Base):
     """
@@ -99,6 +124,13 @@ class DiaSDK(Base):
         self.redis_index = config.get('redis_index', 0)
         self.redis_cache: RedisCache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.testnet = config.get('testnet', False)
         # How many leading /v1/symbols entries get_markets/get_trending price.
@@ -153,16 +185,15 @@ class DiaSDK(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         return self.error_message
     # ── Cache helpers ─────────────────────────────────────────────────────────
     def _cache_read(self, namespace, key, delay):
         if delay > 0:
@@ -648,3 +679,5 @@ if __name__ == "__main__":
     print(sdk.get_quotation('BTC'))
     print(sdk.get_supply('ETH'))
     print(len(sdk.get_exchanges()), len(sdk.symbols()), len(sdk.blockchains()))
+
+DiaSDK.EXCHANGE_INFO = EXCHANGE_INFO

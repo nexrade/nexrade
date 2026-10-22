@@ -15,6 +15,8 @@ import re
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.apex import ApexFutureApi
 from nexrade.utils import common
@@ -38,6 +40,44 @@ _TIF_MAP = {
     'fok': 'FILL_OR_KILL',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'DEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'false',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'api credential is invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid symbol': (BAD_SYMBOL, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'not allowed to trade': (OPERATION_FAILED, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'order has been completed': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position not exist': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'reduceonly': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+    },
+}
 
 class ApexFutureSdk(Base):
     """ApeX Omni DEX perpetual futures SDK (https://omni.apex.exchange).
@@ -92,6 +132,13 @@ class ApexFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -184,43 +231,42 @@ class ApexFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        err_str = str(error).lower()
-
-        if any(code in err_str for code in (
-            'insufficient balance', 'invalid symbol', 'order not found',
-            'order has been completed', 'order canceled', 'position not exist',
-            'api credential is invalid', 'not allowed to trade'
-        )):
-            return self.skip_message
-
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            if any(s in err_str for s in (
-                'insufficient', 'balance', 'minimum', 'reduceonly', 'not exist'
-            )):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if 'not found' in err_str or 'canceled' in err_str:
-                return self.skip_message
-
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         err_str = str(error).lower()
+#
+#         if any(code in err_str for code in (
+#             'insufficient balance', 'invalid symbol', 'order not found',
+#             'order has been completed', 'order canceled', 'position not exist',
+#             'api credential is invalid', 'not allowed to trade'
+#         )):
+#             return self.skip_message
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             if any(s in err_str for s in (
+#                 'insufficient', 'balance', 'minimum', 'reduceonly', 'not exist'
+#             )):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if 'not found' in err_str or 'canceled' in err_str:
+#                 return self.skip_message
+#
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ------------------------------------------------------------------
     # Market Data
     # ------------------------------------------------------------------
@@ -502,7 +548,7 @@ class ApexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1, symbol=None):
+    def get_tickers_normalize(self, delay=-1, symbol=None):
         """Return 24h ticker(s) in the unified nexrade schema."""
         try:
             raw = self.get_tickers(delay, symbol=symbol)
@@ -1217,3 +1263,5 @@ class ApexFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+ApexFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

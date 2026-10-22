@@ -15,6 +15,8 @@ import random
 from nexrade.api.ascendex.v1.spot import AscendEXSpotApi
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.utils import common
 
@@ -26,6 +28,81 @@ _TIMEFRAME_MAP = {
     '1d': '1d', '1w': '1w', '1M': '1m',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order notional cannot be less than 5': (OPERATION_FAILED, TRADE_ERROR),
+        'trying to cancel non-open order': (OPERATION_FAILED, CANCEL_ERROR),
+            # derived labels:
+        '1900': (INVALID_ORDER, TRADE_ERROR),
+        '2100': (AUTHENTICATION, GENERAL_ERROR),
+        '5002': (BAD_SYMBOL, GENERAL_ERROR),
+        '6001': (BAD_SYMBOL, GENERAL_ERROR),
+        '6010': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '60060': (INVALID_ORDER, TRADE_ERROR),
+        '600503': (INVALID_ORDER, TRADE_ERROR),
+        '100001': (INVALID_ORDER, TRADE_ERROR),
+        '100002': (INVALID_ORDER, TRADE_ERROR),
+        '100003': (INVALID_ORDER, TRADE_ERROR),
+        '100004': (INVALID_ORDER, TRADE_ERROR),
+        '100005': (INVALID_ORDER, TRADE_ERROR),
+        '100006': (INVALID_ORDER, TRADE_ERROR),
+        '100007': (INVALID_ORDER, TRADE_ERROR),
+        '100008': (BAD_SYMBOL, GENERAL_ERROR),
+        '100009': (AUTHENTICATION, GENERAL_ERROR),
+        '100010': (INVALID_ORDER, TRADE_ERROR),
+        '100011': (INVALID_ORDER, TRADE_ERROR),
+        '100012': (INVALID_ORDER, TRADE_ERROR),
+        '100013': (INVALID_ORDER, TRADE_ERROR),
+        '150001': (INVALID_ORDER, TRADE_ERROR),
+        '200001': (AUTHENTICATION, GENERAL_ERROR),
+        '200010': (AUTHENTICATION, GENERAL_ERROR),
+        '200014': (PERMISSION_DENIED, GENERAL_ERROR),
+        '200015': (PERMISSION_DENIED, GENERAL_ERROR),
+        '300001': (INVALID_ORDER, TRADE_ERROR),
+        '300002': (INVALID_ORDER, TRADE_ERROR),
+        '300003': (INVALID_ORDER, TRADE_ERROR),
+        '300004': (INVALID_ORDER, TRADE_ERROR),
+        '300005': (INVALID_ORDER, TRADE_ERROR),
+        '300006': (INVALID_ORDER, TRADE_ERROR),
+        '300007': (INVALID_ORDER, TRADE_ERROR),
+        '300008': (INVALID_ORDER, TRADE_ERROR),
+        '300009': (INVALID_ORDER, TRADE_ERROR),
+        '300011': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '300012': (BAD_SYMBOL, GENERAL_ERROR),
+        '300013': (INVALID_ORDER, TRADE_ERROR),
+        '300014': (INVALID_ORDER, TRADE_ERROR),
+        '300020': (INVALID_ORDER, TRADE_ERROR),
+        '300021': (AUTHENTICATION, GENERAL_ERROR),
+        '300031': (INVALID_ORDER, TRADE_ERROR),
+        '310001': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '310002': (INVALID_ORDER, TRADE_ERROR),
+        '310003': (INVALID_ORDER, TRADE_ERROR),
+        '310004': (BAD_SYMBOL, GENERAL_ERROR),
+        '310005': (INVALID_ORDER, TRADE_ERROR),
+},
+}
 
 class AscendexSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -44,6 +121,13 @@ class AscendexSpotSdk(Base):
         self.is_show_error = config.get('is_show_error', True)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -121,40 +205,39 @@ class AscendexSpotSdk(Base):
         else:
             print(f"{message}")
     
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            err = str(error).lower()
-            if "balance" in err or "insufficient" in err:
-                return self.skip_message
-            if "invalid" in err:
-                return self.skip_message
-            if "order notional cannot be less than 5" in err:
-                return self.skip_message
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            err = str(error).lower()
-            if "order not found" in err:
-                return self.skip_message
-            if "trying to cancel non-open order"  in err:
-                return self.skip_message
-        
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-    
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             err = str(error).lower()
+#             if "balance" in err or "insufficient" in err:
+#                 return self.skip_message
+#             if "invalid" in err:
+#                 return self.skip_message
+#             if "order notional cannot be less than 5" in err:
+#                 return self.skip_message
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             err = str(error).lower()
+#             if "order not found" in err:
+#                 return self.skip_message
+#             if "trying to cancel non-open order"  in err:
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message    
     def reformat_symbol(self, symbol):
         """Convert symbol format to AscendEX format (BTC/USDT)"""
         if '/' in symbol:
@@ -607,7 +690,7 @@ class AscendexSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1166,9 +1249,10 @@ self._user_key(''),
 if __name__ == "__main__":
     # import env
     # import json
+    import orjson
     # # Example usage
     # from private import builder
-    # account_api = json.loads(os.environ['BOT_ACCOUNT'])['ASCENDEX_MAIN']
+    # account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['ASCENDEX_MAIN']
     ascendex_client = AscendexSpotSdk(
         {
             'api_key':  account_api['API_KEY'],
@@ -1186,3 +1270,4 @@ if __name__ == "__main__":
     # print (ascendex_client.get_balance('ETH'))
     # print (ascendex_client.get_open_orders('BTCUSDT'))
 
+AscendexSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

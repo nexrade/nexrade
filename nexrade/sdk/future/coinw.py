@@ -12,6 +12,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.coinw import CoinWFutureApi
 from nexrade.utils import common
@@ -39,6 +41,54 @@ _TERMINAL_STATUSES = (_ORDER_FILLED, _ORDER_CANCELLED)
 # Native position-direction field on orders/positions (PositionSide enum).
 _DIRECTIONS = ('long', 'short')
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        # Vocabulary from _is_non_retryable(): rejections a retry loop can
+        # never resolve (param validation 904, missing order/position
+        # 9012/9020, margin-mode conflicts, balance/size/risk limits).
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'param': (INVALID_ORDER, TRADE_ERROR),
+        'invalid': (INVALID_ORDER, TRADE_ERROR),
+        'exceed': (INVALID_SIZE, TRADE_ERROR),
+        'risk': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'maximum': (INVALID_SIZE, TRADE_ERROR),
+        'does not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'cannot be empty': (INVALID_ORDER, TRADE_ERROR),
+        'must be': (INVALID_ORDER, TRADE_ERROR),
+        'not supported': (NOT_SUPPORTED, TRADE_ERROR),
+        'not allowed': (OPERATION_FAILED, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'precision': (INVALID_SIZE, TRADE_ERROR),
+        # 9050 "The margin mode cannot be changed for existing orders" and
+        # 9081 "New opening cannot adjust leverage multiples" — both also
+        # CANCEL the order, so they must never be retried.
+        'cannot be changed': (ORDER_CLOSED, CANCEL_ERROR),
+        'cannot adjust': (ORDER_CLOSED, CANCEL_ERROR),
+    },
+}
 
 class CoinwFutureSdk(Base):
     """CoinW USDT/USDC perpetual futures SDK.
@@ -88,6 +138,13 @@ class CoinwFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -187,31 +244,30 @@ class CoinwFutureSdk(Base):
         )
         return any(p in text for p in patterns)
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'cancel_order', 'cancel_orders',
-                      'modify_order', 'set_leverage'):
-            # Param validation (904), missing order/position (9012/9020),
-            # margin-mode conflict (9050), balance/size/risk rejections —
-            # retrying these in a tight loop just spins the same rejection.
-            if self._is_non_retryable(error):
-                return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'cancel_order', 'cancel_orders',
+#                       'modify_order', 'set_leverage'):
+#             # Param validation (904), missing order/position (9012/9020),
+#             # margin-mode conflict (9050), balance/size/risk rejections —
+#             # retrying these in a tight loop just spins the same rejection.
+#             if self._is_non_retryable(error):
+#                 return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     @staticmethod
     def _order_status(order):
         if not isinstance(order, dict):
@@ -513,7 +569,7 @@ class CoinwFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """24h tickers in the unified schema.
 
         The CoinW ticker feed has no bid/ask, no open price, and its
@@ -1433,3 +1489,5 @@ class CoinwFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+CoinwFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

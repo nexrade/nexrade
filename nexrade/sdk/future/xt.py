@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 import re
 import random
@@ -49,6 +51,47 @@ _OPEN_STATES = ('NEW', 'PARTIALLY_FILLED', 'UNFINISHED',
 _DEAD_STATES = ('CANCELED', 'CANCELLED', 'PARTIALLY_CANCELED', 'REJECTED',
                 'EXPIRED', 'USER_REVOCATION', 'PLATFORM_REVOCATION', 'HISTORY')
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance_not_enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'contract_not_open': (OPERATION_FAILED, TRADE_ERROR),
+        'exceed_max_leverage': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid_order': (INVALID_ORDER, TRADE_ERROR),
+        'invalid_params': (INVALID_ORDER, TRADE_ERROR),
+        'invalid_price': (INVALID_PRICE, TRADE_ERROR),
+        'invalid_quantity': (INVALID_SIZE, TRADE_ERROR),
+        'invalid_quantity_scale': (INVALID_SIZE, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'min_notional': (INVALID_COST, TRADE_ERROR),
+        'no_position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'not_enough_balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'order not exist': (OPERATION_FAILED, CANCEL_ERROR),
+        'order_not_exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position_not_exist': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'symbol_is_not_open_position': (POSITION_NOT_FOUND, TRADE_ERROR),
+    },
+}
 
 class XtFutureSdk(Base):
     """XT.com USDT-margined futures SDK.
@@ -90,6 +133,13 @@ class XtFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -171,51 +221,50 @@ class XtFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            # Non-retryable order rejections (XT error codes + messages).
-            for token in (
-                'insufficient',
-                'balance_not_enough',
-                'not_enough_balance',
-                'invalid_quantity_scale',   # origQty must be an integer
-                'invalid_quantity',
-                'invalid_price',
-                'exceed_max_leverage',
-                'symbol_is_not_open_position',
-                'contract_not_open',
-                'position_not_exist',
-                'no_position',
-                'min_notional',
-                'less than the minimum',
-            ):
-                if token in err:
-                    return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            # Already gone / never existed — nothing to retry.
-            for token in ('invalid_params', 'invalid_order', 'order not exist',
-                          'order_not_exist', 'not found'):
-                if token in err:
-                    return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             # Non-retryable order rejections (XT error codes + messages).
+#             for token in (
+#                 'insufficient',
+#                 'balance_not_enough',
+#                 'not_enough_balance',
+#                 'invalid_quantity_scale',   # origQty must be an integer
+#                 'invalid_quantity',
+#                 'invalid_price',
+#                 'exceed_max_leverage',
+#                 'symbol_is_not_open_position',
+#                 'contract_not_open',
+#                 'position_not_exist',
+#                 'no_position',
+#                 'min_notional',
+#                 'less than the minimum',
+#             ):
+#                 if token in err:
+#                     return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             # Already gone / never existed — nothing to retry.
+#             for token in ('invalid_params', 'invalid_order', 'order not exist',
+#                           'order_not_exist', 'not found'):
+#                 if token in err:
+#                     return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── Position side helpers ─────────────────────────────────────────────
 
     def _position_side(self, side, reduce):
@@ -612,7 +661,7 @@ class XtFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade ticker schema.
 
         XT wraps records in ``{"result": [...]}`` with short keys:
@@ -1228,3 +1277,5 @@ class XtFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+XtFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

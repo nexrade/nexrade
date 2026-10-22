@@ -4,6 +4,8 @@ import base64
 import requests
 from urllib.parse import urlencode
 
+import pyureq
+
 
 class KrakenFutureApi:
     """Kraken Futures REST API v3 client.
@@ -30,6 +32,9 @@ class KrakenFutureApi:
         self.passphrase = passphrase
         self.timeout = timeout
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -90,19 +95,21 @@ class KrakenFutureApi:
 
         try:
             if method == "GET":
-                resp = self.scraping.get(
-                    url, params=params, headers=headers,
-                    timeout=self.timeout, proxies=self.proxies,
+                # The signature covers the url-encoded query string, so the
+                # URL is built by hand and the query string is not re-encoded.
+                resp = self.session.get(
+                    url + (("?" + post_data) if post_data else ""),
+                    headers=headers, timeout=self.timeout, proxies=self.proxies,
                 )
             elif method == "PUT":
-                resp = self.scraping.put(
+                resp = self.session.put(
                     url + (("?" + post_data) if post_data else ""),
                     headers=headers, timeout=self.timeout, proxies=self.proxies,
                 )
             else:
                 # Kraken Futures signs the URL-encoded query string, so POST params
                 # must travel in the URL (not the body) for Authent to validate.
-                resp = self.scraping.post(
+                resp = self.session.post(
                     url + (("?" + post_data) if post_data else ""),
                     headers=headers, timeout=self.timeout, proxies=self.proxies,
                 )

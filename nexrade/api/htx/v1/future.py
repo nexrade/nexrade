@@ -4,6 +4,7 @@ import hmac
 import hashlib
 import requests
 from urllib.parse import urlencode
+import pyureq
 import sys
 import os
 
@@ -27,6 +28,9 @@ class HTXFutureApi:
         self.timeout = timeout
         self.proxies = proxies or {}
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.save_header = save_header
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
@@ -37,19 +41,17 @@ class HTXFutureApi:
             'Content-Type': 'application/json',
             'Accept': 'application/json',
         }
-        try:
-            if method == 'GET':
-                response = self.scraping.get(url, params=params, headers=headers,
-                                             timeout=self.timeout, proxies=self.proxies)
-            else:
-                response = self.scraping.post(url, json=params, headers=headers,
-                                              timeout=self.timeout, proxies=self.proxies)
-            if self.save_header:
-                self.header = dict(response.headers)
-            return response.json()
-        except Exception as e:
-            return {'error': str(e)}
-
+       
+        if method == 'GET':
+            response = self.scraping.get(url, params=params, headers=headers,
+                                            timeout=self.timeout, proxies=self.proxies)
+        else:
+            response = self.scraping.post(url, json=params, headers=headers,
+                                            timeout=self.timeout, proxies=self.proxies)
+        if self.save_header:
+            self.header = dict(response.headers)
+        return response.json()
+       
     def _build_signed_query(self, method, path, query_params):
         sorted_qs = urlencode(sorted(query_params.items()))
         pre_signed = f'{method}\n{self.HOST}\n{path}\n{sorted_qs}'
@@ -70,21 +72,20 @@ class HTXFutureApi:
         }
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
         url = f'{self.base_url}{path}'
-        try:
-            if method == 'GET':
-                signed = self._build_signed_query(method, path, {**auth_params, **params})
-                response = self.scraping.get(url, params=signed, headers=headers,
-                                             timeout=self.timeout, proxies=self.proxies)
-            else:
-                signed = self._build_signed_query(method, path, auth_params)
-                response = self.scraping.post(f'{url}?{urlencode(signed)}', json=params,
-                                              headers=headers,
-                                              timeout=self.timeout, proxies=self.proxies)
-            if self.save_header:
-                self.header = dict(response.headers)
-            return response.json()
-        except Exception as e:
-            return {'error': str(e)}
+      
+        if method == 'GET':
+            signed = self._build_signed_query(method, path, {**auth_params, **params})
+            response = self.session.get(url, params=signed, headers=headers,
+                                            timeout=self.timeout, proxies=self.proxies)
+        else:
+            signed = self._build_signed_query(method, path, auth_params)
+            response = self.session.post(f'{url}?{urlencode(signed)}', json=params,
+                                            headers=headers,
+                                            timeout=self.timeout, proxies=self.proxies)
+        if self.save_header:
+            self.header = dict(response.headers)
+        return response.json()
+
 
     # ── Market Data (public) ─────────────────────────────────────────────
 

@@ -8,6 +8,8 @@ from typing import Any, Dict
 from datetime import datetime
 
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.weex import WeexFutureApi
 from nexrade.utils import common
@@ -98,6 +100,40 @@ def _depth_limit(limit):
     return _DEPTH_LIMITS[0] if want <= _DEPTH_LIMITS[0] else _DEPTH_LIMITS[1]
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'exceeded': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than': (OPERATION_FAILED, TRADE_ERROR),
+        'leverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'position size is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'unknown': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
+
 class WeexFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -117,6 +153,13 @@ class WeexFutureSdk(Base):
         self.redis_index = config.get("redis_index", 0)
         self.save_header = config.get("save_header", False)
         self.error_waiting = config.get("error_waiting", self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get("handle_error", None) or self._default_handle_error
         self.create_symbol_details = config.get("create_symbol_details", False)
         self._delays = {
@@ -212,68 +255,67 @@ class WeexFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == "get_price":
-            return 0
-        elif func == "get_bid_ask":
-            return 0, 0
-        elif func == "get_balance":
-            return 0, 0
-        elif func == "place_order":
-            err = str(error).lower()
-            if "balance" in err and ("insufficient" in err or "not enough" in err):
-                return self.skip_message
-            if "no position" in err or "position size is zero" in err:
-                return self.skip_message
-            if "minimum" in err or "less than" in err:
-                return self.skip_message
-            if "exceeded" in err and "leverage" in err:
-                return self.skip_message
-        elif func in ("cancel_order", "cancel_orders"):
-            err = str(error).lower()
-            if "not found" in err or "unknown" in err:
-                return self.skip_message
-        # v3-specific permanent rejections. These come back as a 200-class
-        # response with a negative ``code``, so without an explicit skip they
-        # cost a 30-60s sleep on every retry loop and can never succeed —
-        # retrying an unsupported symbol or a bad timeInForce just re-sends
-        # the same rejection. Matched on the documented WEEX messages:
-        #   -1121 Invalid symbol             -1058 No permission trade pair
-        #   -1060 API key symbol not bound   -1115 Invalid timeInForce
-        #   -1116 Invalid order type
-        # ``-1142 Parameter 'x' is invalid`` is deliberately NOT matched here:
-        # the message names whichever field failed (``interval``, ``depth``,
-        # ``limit``), and a token for one of them would mis-skip the others.
-        # Those are caught structurally instead — an unsupported interval never
-        # leaves the SDK (see ``_TIMEFRAME_MAP``) and a bad depth is snapped
-        # to 15/200 by ``_depth_limit`` before the request is built.
-        err = str(error).lower()
-        permanent = (
-            "invalid symbol",
-            "no_permission_trade_pair",
-            "the trading pair is not supported",
-            "not bound to the trading pair",
-            "invalid timeinforce",
-            "invalid_time_in_force",
-            "invalid order type",
-            "invalid_order_type",
-            "decimal precision error",
-            "parameter validate error",
-            "param_validate_error",
-        )
-        if any(token in err for token in permanent):
-            return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == "get_price":
+#             return 0
+#         elif func == "get_bid_ask":
+#             return 0, 0
+#         elif func == "get_balance":
+#             return 0, 0
+#         elif func == "place_order":
+#             err = str(error).lower()
+#             if "balance" in err and ("insufficient" in err or "not enough" in err):
+#                 return self.skip_message
+#             if "no position" in err or "position size is zero" in err:
+#                 return self.skip_message
+#             if "minimum" in err or "less than" in err:
+#                 return self.skip_message
+#             if "exceeded" in err and "leverage" in err:
+#                 return self.skip_message
+#         elif func in ("cancel_order", "cancel_orders"):
+#             err = str(error).lower()
+#             if "not found" in err or "unknown" in err:
+#                 return self.skip_message
+#         # v3-specific permanent rejections. These come back as a 200-class
+#         # response with a negative ``code``, so without an explicit skip they
+#         # cost a 30-60s sleep on every retry loop and can never succeed —
+#         # retrying an unsupported symbol or a bad timeInForce just re-sends
+#         # the same rejection. Matched on the documented WEEX messages:
+#         #   -1121 Invalid symbol             -1058 No permission trade pair
+#         #   -1060 API key symbol not bound   -1115 Invalid timeInForce
+#         #   -1116 Invalid order type
+#         # ``-1142 Parameter 'x' is invalid`` is deliberately NOT matched here:
+#         # the message names whichever field failed (``interval``, ``depth``,
+#         # ``limit``), and a token for one of them would mis-skip the others.
+#         # Those are caught structurally instead — an unsupported interval never
+#         # leaves the SDK (see ``_TIMEFRAME_MAP``) and a bad depth is snapped
+#         # to 15/200 by ``_depth_limit`` before the request is built.
+#         err = str(error).lower()
+#         permanent = (
+#             "invalid symbol",
+#             "no_permission_trade_pair",
+#             "the trading pair is not supported",
+#             "not bound to the trading pair",
+#             "invalid timeinforce",
+#             "invalid_time_in_force",
+#             "invalid order type",
+#             "invalid_order_type",
+#             "decimal precision error",
+#             "parameter validate error",
+#             "param_validate_error",
+#         )
+#         if any(token in err for token in permanent):
+#             return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Normalise a canonical symbol to the form v3 expects.
 
@@ -756,7 +798,7 @@ class WeexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """All 24h tickers in the unified schema (empty list on error)."""
         try:
             raw = self.get_tickers(delay)
@@ -1641,3 +1683,5 @@ class WeexFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+WeexFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

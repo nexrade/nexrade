@@ -73,11 +73,14 @@ class BitgetFutureApi:
 
         response = None
         if method == "GET":
-            response = requests.get(url, headers=header,timeout=self.timeout)
+            # The signed query is already embedded in request_path/URL — no
+            # params= so the transport cannot re-encode or reorder it.
+            response = self.session.get(url, headers=header, timeout=self.timeout)
         elif method == "POST":
-            response = requests.post(url, data=body, headers=header,timeout=self.timeout)
+            # ``data=`` a string sends the exact body bytes that were signed.
+            response = self.session.post(url, data=body, headers=header, timeout=self.timeout)
         elif method == "DELETE":
-            response = requests.delete(url, headers=header,timeout=self.timeout)
+            response = self.session.delete(url, headers=header, timeout=self.timeout)
         if self.save_header:
             self.header = dict(response.headers)
         return response.json()

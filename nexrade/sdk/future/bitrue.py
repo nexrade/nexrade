@@ -11,6 +11,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 import re
 import random
@@ -55,6 +57,46 @@ _DEAD_STATES = ('CANCELED', 'CANCELLED', 'REJECTED', 'EXPIRED')
 _MAX_DEPTH = 100
 _MAX_KLINE = 300
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'already': (ORDER_CLOSED, CANCEL_ERROR),
+        'balance not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'contract not open': (BAD_SYMBOL, TRADE_ERROR),
+        'exceed': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid contract': (BAD_SYMBOL, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'leverage': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        'min order': (OPERATION_FAILED, TRADE_ERROR),
+        'minorder': (OPERATION_FAILED, TRADE_ERROR),
+        'no order': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not enough balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, CANCEL_ERROR),
+        'null id and oid': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position not exist': (POSITION_NOT_FOUND, CANCEL_ERROR),
+    },
+}
 
 class BitrueFutureSdk(Base):
     """Bitrue USDⓈ-M futures SDK.
@@ -107,6 +149,13 @@ class BitrueFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -241,48 +290,47 @@ class BitrueFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            for token in (
-                'insufficient',
-                'balance not enough',
-                'not enough balance',
-                'no position',
-                'position not exist',
-                'less than the minimum',
-                'min order',
-                'minorder',
-                'leverage',
-                'invalid contract',
-                'contract not open',
-                'exceed',
-            ):
-                if token in err:
-                    return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            for token in ('order not found', 'not exist', 'null id and oid',
-                          'already', 'no order'):
-                if token in err:
-                    return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             for token in (
+#                 'insufficient',
+#                 'balance not enough',
+#                 'not enough balance',
+#                 'no position',
+#                 'position not exist',
+#                 'less than the minimum',
+#                 'min order',
+#                 'minorder',
+#                 'leverage',
+#                 'invalid contract',
+#                 'contract not open',
+#                 'exceed',
+#             ):
+#                 if token in err:
+#                     return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             for token in ('order not found', 'not exist', 'null id and oid',
+#                           'already', 'no order'):
+#                 if token in err:
+#                     return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── Contract-size helpers ─────────────────────────────────────────────
 
     def _multiplier(self, native_symbol):
@@ -599,7 +647,7 @@ class BitrueFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade ticker schema.
 
         Two Bitrue quirks are corrected here:
@@ -1099,7 +1147,15 @@ class BitrueFutureSdk(Base):
                 return response
             raise Exception(response)
         except Exception as e:
-            return self.log_error(e)
+            out = self.log_error(e)
+            if out == self.skip_message:
+                # The cancel-flow tokens ('order not found', 'not exist',
+                # 'Null Id and Oid', ...) skip cancel calls, but the old
+                # handler retried them everywhere else (e.g. a parameter-less
+                # get_order), so remap the skip verdict back to the retry
+                # sentinel; last_error_class is still recorded.
+                return self.error_message
+            return out
 
     def get_pending_orders(self, symbol=None, delay=-1):
         """Open orders.
@@ -1443,3 +1499,5 @@ class BitrueFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+BitrueFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

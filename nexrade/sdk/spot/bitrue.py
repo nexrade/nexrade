@@ -12,6 +12,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime,timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -26,6 +28,91 @@ _TIMEFRAME_MAP = {
     '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m',
     '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '8h': '8h', '12h': '12h',
     '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        '-2011': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '10007': (OPERATION_FAILED, TRADE_ERROR),
+        '1111': (OPERATION_FAILED, TRADE_ERROR),
+        '2010': (OPERATION_FAILED, TRADE_ERROR),
+        '30001': (OPERATION_FAILED, TRADE_ERROR),
+        '30002': (OPERATION_FAILED, TRADE_ERROR),
+        '30004': (OPERATION_FAILED, TRADE_ERROR),
+        '30005': (OPERATION_FAILED, TRADE_ERROR),
+        '30016': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+            # derived labels (skip on match):
+        '-1002': (AUTHENTICATION, GENERAL_ERROR),
+        '-1013': (INVALID_ORDER, TRADE_ERROR),
+        '-1020': (INVALID_ORDER, TRADE_ERROR),
+        '-1022': (AUTHENTICATION, GENERAL_ERROR),
+        '-1100': (INVALID_ORDER, TRADE_ERROR),
+        '-11008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-1101': (INVALID_ORDER, TRADE_ERROR),
+        '-1102': (INVALID_ORDER, TRADE_ERROR),
+        '-1103': (INVALID_ORDER, TRADE_ERROR),
+        '-1104': (INVALID_ORDER, TRADE_ERROR),
+        '-1105': (INVALID_ORDER, TRADE_ERROR),
+        '-1106': (INVALID_ORDER, TRADE_ERROR),
+        '-1111': (INVALID_ORDER, TRADE_ERROR),
+        '-1112': (INVALID_ORDER, TRADE_ERROR),
+        '-1114': (INVALID_ORDER, TRADE_ERROR),
+        '-1115': (INVALID_ORDER, TRADE_ERROR),
+        '-1116': (INVALID_ORDER, TRADE_ERROR),
+        '-1117': (INVALID_ORDER, TRADE_ERROR),
+        '-1118': (INVALID_ORDER, TRADE_ERROR),
+        '-1119': (INVALID_ORDER, TRADE_ERROR),
+        '-1120': (INVALID_ORDER, TRADE_ERROR),
+        '-1121': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1125': (AUTHENTICATION, GENERAL_ERROR),
+        '-1127': (INVALID_ORDER, TRADE_ERROR),
+        '-1128': (INVALID_ORDER, TRADE_ERROR),
+        '-1130': (INVALID_ORDER, TRADE_ERROR),
+        '-1131': (INVALID_ORDER, TRADE_ERROR),
+        '-1156': (INVALID_ORDER, TRADE_ERROR),
+        '-1160': (INVALID_ORDER, TRADE_ERROR),
+        '-1166': (INVALID_ORDER, TRADE_ERROR),
+        '-2008': (AUTHENTICATION, GENERAL_ERROR),
+        '-2013': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2014': (AUTHENTICATION, GENERAL_ERROR),
+        '-2015': (AUTHENTICATION, GENERAL_ERROR),
+        '-2017': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-2019': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3005': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3006': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3020': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3022': (AUTHENTICATION, GENERAL_ERROR),
+        '-3041': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-4028': (INVALID_ORDER, TRADE_ERROR),
+        '-4051': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-5013': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Account has insufficient balance for requested action.': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'API key does not exist': (AUTHENTICATION, GENERAL_ERROR),
+        'has no operation privilege': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Insufficient account balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'MAX_POSITION': (INVALID_ORDER, TRADE_ERROR),
+        'quantity less then minQty': (INVALID_ORDER, TRADE_ERROR),
+        'You are not authorized to execute this request.': (PERMISSION_DENIED, GENERAL_ERROR),
+},
 }
 
 class BitrueSpotSdk(Base):
@@ -43,6 +130,13 @@ class BitrueSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -105,47 +199,46 @@ class BitrueSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            err = str(error).lower()
-            if "insufficient balance" in err:
-                return self.skip_message
-            if '2010' in str(error):
-                return self.skip_message
-            if '1111' in str(error):
-                return self.skip_message
-            if '30002' in str(error):
-               return self.skip_message
-            if '30005' in str(error):
-                return self.skip_message
-            if '10007' in str(error):
-                return self.skip_message
-            if '30016' in str(error):
-                return self.skip_message
-            if '30001' in str(error):
-                return self.skip_message
-            if '30004' in str(error):
-                return self.skip_message
-        elif func =='get_balance':
-            return 0,0
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            if "-2011" in str(error):
-                return self.skip_message
-        if self.debug==False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             err = str(error).lower()
+#             if "insufficient balance" in err:
+#                 return self.skip_message
+#             if '2010' in str(error):
+#                 return self.skip_message
+#             if '1111' in str(error):
+#                 return self.skip_message
+#             if '30002' in str(error):
+#                return self.skip_message
+#             if '30005' in str(error):
+#                 return self.skip_message
+#             if '10007' in str(error):
+#                 return self.skip_message
+#             if '30016' in str(error):
+#                 return self.skip_message
+#             if '30001' in str(error):
+#                 return self.skip_message
+#             if '30004' in str(error):
+#                 return self.skip_message
+#         elif func =='get_balance':
+#             return 0,0
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             if "-2011" in str(error):
+#                 return self.skip_message
+#         if self.debug==False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
     def get_bid_ask(self, symbol, delay=-1):
         """Get best bid and ask prices"""
         current_function = inspect.currentframe().f_code.co_name
@@ -497,7 +590,7 @@ class BitrueSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1042,7 +1135,8 @@ if __name__ == "__main__":
     import numpy as np
     
     import json
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['BITRUE_MAIN']
+    import orjson
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['BITRUE_MAIN']
     spot_client =BitrueSpotSdk({
             'api_key':  account_api['API_KEY'],
             'secret': account_api['API_SECRET'],
@@ -1060,3 +1154,5 @@ if __name__ == "__main__":
     # orderbook=spot_client.get_orderbook("BTCUSDT","150")
     
     # print (orderbook)
+
+BitrueSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

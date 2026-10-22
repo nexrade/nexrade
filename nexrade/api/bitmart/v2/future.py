@@ -1,9 +1,12 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
 from urllib.parse import urlencode
 import requests
+
+import pyureq
 
 
 class BitmartFutureApi:
@@ -17,6 +20,9 @@ class BitmartFutureApi:
         self.passphrase = passphrase
         self.timeout = timeout
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -30,7 +36,7 @@ class BitmartFutureApi:
                 body_str = urlencode(params)
         else:
             if params:
-                body_str = json.dumps(params, separators=(',', ':'))
+                body_str = orjson.dumps(params).decode('utf-8')
         sign_payload = f'{timestamp}#{self.passphrase}#{body_str}'
         signature = hmac.new(
             self.secret.encode(),
@@ -47,29 +53,33 @@ class BitmartFutureApi:
     def public_request(self, method: str, path: str, params=None):
         url = self.base_url + path
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
-        try:
-            if method == 'GET':
-                resp = self.scraping.get(url, headers=headers, params=params,
-                                         timeout=self.timeout, proxies=self.proxies)
-            else:
-                resp = self.scraping.post(url, headers=headers, json=params,
-                                          timeout=self.timeout, proxies=self.proxies)
-            if self.save_header:
-                self.header = dict(resp.headers)
-            return resp.json()
-        except Exception as e:
-            return {'error': str(e)}
+       
+        if method == 'GET':
+            resp = self.scraping.get(url, headers=headers, params=params,
+                                        timeout=self.timeout, proxies=self.proxies)
+        else:
+            resp = self.scraping.post(url, headers=headers, json=params,
+                                        timeout=self.timeout, proxies=self.proxies)
+        if self.save_header:
+            self.header = dict(resp.headers)
+        return resp.json()
+     
 
     def sign_request(self, method: str, path: str, params=None):
         headers, body_str = self._sign_headers(method, params)
         url = self.base_url + path
         try:
             if method == 'GET':
-                resp = self.scraping.get(url, headers=headers, params=params,
-                                         timeout=self.timeout, proxies=self.proxies)
+                # The signature covers urlencode(params); build the URL by hand
+                # so the query string on the wire is byte-for-byte the one
+                # that was signed.
+                if params:
+                    url = f'{url}?{urlencode(params)}'
+                resp = self.session.get(url, headers=headers,
+                                        timeout=self.timeout, proxies=self.proxies)
             else:
-                resp = self.scraping.post(url, headers=headers, data=body_str,
-                                          timeout=self.timeout, proxies=self.proxies)
+                resp = self.session.post(url, headers=headers, data=body_str,
+                                         timeout=self.timeout, proxies=self.proxies)
             if self.save_header:
                 self.header = dict(resp.headers)
             return resp.json()

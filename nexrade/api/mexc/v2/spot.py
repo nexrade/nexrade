@@ -8,6 +8,8 @@ import base64
 
 import urllib
 
+import pyureq
+
 class MexcSpotApi:
     MAINNET_URL = "https://api.mexc.com"
     TESTNET_URL = "https://api.mexc.com"
@@ -18,6 +20,9 @@ class MexcSpotApi:
         self.timeout = timeout
         self.proxies = proxies or {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def public_request(self, method, path, params=None):
         url = self.base_url + path
@@ -71,9 +76,14 @@ class MexcSpotApi:
         # Make the request
         try:
             if method.upper() in ['GET', 'DELETE']:
-                response = requests.request(method, full_url, headers=headers, params=data,timeout=self.timeout)
+                # The signature covers the sorted, url-encoded query string,
+                # so the URL is built by hand and sent verbatim.
+                if data:
+                    full_url = f"{full_url}?{request_param}"
+                response = self.session.request(method, full_url, headers=headers, timeout=self.timeout)
             else:  # POST
-                response = requests.request(method, full_url, headers=headers, json=data,timeout=self.timeout)
+                # ``data=`` a string sends the exact bytes that were signed.
+                response = self.session.request(method, full_url, headers=headers, data=request_param, timeout=self.timeout)
             # response.raise_for_status()  # Raise an exception for bad status codes
             return response.json()
         except requests.exceptions.RequestException as e:

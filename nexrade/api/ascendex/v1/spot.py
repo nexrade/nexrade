@@ -3,6 +3,7 @@ import hmac
 import hashlib
 import base64
 import json
+import orjson
 import requests
 from urllib.parse import urlencode
 import pyureq 
@@ -126,7 +127,7 @@ class AscendEXSpotApi:
         elif method.upper() in ['POST', 'PUT', 'DELETE']:
             # Manually encode JSON data as bytes like in the working example
             if params:
-                data = json.dumps(params, separators=(',', ':')).encode('utf-8')
+                data = orjson.dumps(params).decode('utf-8')
             else:
                 data = None
             response = self.session.request(method, url, headers=headers, data=data, timeout=self.timeout, proxies=self.proxies)

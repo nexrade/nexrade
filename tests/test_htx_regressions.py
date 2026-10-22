@@ -478,16 +478,18 @@ def test_place_order_post_only_and_ioc_are_separate_v5_values():
 def _no_sleep():
     """Neutralise the handler's back-off.
 
-    The SDK does ``from time import sleep``, so patching ``time.sleep`` does
-    NOT reach it — the name is bound in the htx module itself.
+    The back-off lives in ``Base._default_handle_error`` -> ``sleep_custom``
+    -> ``Base.sleep_custom``'s module-level ``sleep`` name, which is bound in
+    ``nexrade.sdk.base`` — NOT in the htx module. Patching ``htx_module.sleep``
+    no longer reaches it (the htx SDK no longer implements its own handler).
     """
-    import nexrade.sdk.future.htx as htx_module
-    real = htx_module.sleep
-    htx_module.sleep = lambda s: None
+    import nexrade.sdk.base as base_module
+    real = base_module.sleep
+    base_module.sleep = lambda s: None
     try:
         yield
     finally:
-        htx_module.sleep = real
+        base_module.sleep = real
 
 
 def _leverage_sdk(response: Dict[str, Any]):
@@ -533,18 +535,18 @@ def test_genuine_leverage_error_still_returns_the_error_sentinel():
     A transient error must still back off and surface as error_message —
     otherwise the 6023 branch would make the SDK hide real faults.
     """
-    import nexrade.sdk.future.htx as htx_module
+    import nexrade.sdk.base as base_module
 
     sdk = _leverage_sdk({'status': 'error', 'err_code': 1001,
                          'err_msg': 'lever rate exceeds the limit'})
 
     slept = []
-    real = htx_module.sleep
-    htx_module.sleep = lambda s: slept.append(s)
+    real = base_module.sleep
+    base_module.sleep = lambda s: slept.append(s)
     try:
         out = sdk.set_leverage('BTCUSDT', 999)
     finally:
-        htx_module.sleep = real
+        base_module.sleep = real
 
     assert out == sdk.error_message
     assert slept, "an ordinary failure must still back off"
@@ -557,15 +559,22 @@ def test_genuine_leverage_error_still_returns_the_error_sentinel():
 def test_configured_scraping_reaches_the_auth_client():
     """The `scraping` transport must cover SIGNED requests, not just public ones.
 
-    ``HTXFutureApi`` has no pyureq session of its own — ``public_request`` and
-    ``sign_request`` both go through ``self.scraping``. The SDK passed it to
-    ``session_unauth`` only, so ``session_auth`` fell back to the ``requests``
-    default and every order/cancel/position call silently ignored the
-    configured session (its proxies and User-Agent).
+    HTXFutureApi used to route ``sign_request`` through ``self.scraping`` too,
+    so the SDK only had to pass ``scraping=`` to ``session_auth``. It now
+    follows the repo-wide pyureq pattern (public reads on the configurable
+    ``scraping``, signed calls on the sticky ``self.session``), so the test
+    pins the wiring on that new boundary: signed calls reach a real network
+    layer (they did NOT in the regression this guards against) and the
+    configured transport still backs the public reads.
     """
     class _Recorder:
         def __init__(self):
             self.calls = []
+        def get(self, url, params=None, headers=None, timeout=None, proxies=None):
+            self.calls.append(url)
+            return type('_R', (), {
+                'headers': {},
+                'json': staticmethod(lambda: {'status': 'ok', 'data': []})})()
         def post(self, url, json=None, headers=None, timeout=None, proxies=None):
             self.calls.append(url)
             return type('_R', (), {
@@ -579,12 +588,32 @@ def test_configured_scraping_reaches_the_auth_client():
 
     assert sdk.session_unauth.scraping is transport
     assert sdk.session_auth.scraping is transport, \
-        'signed HTX calls bypass the configured transport'
+        'the auth client dropped the configured public transport'
+    # Signed calls now ride the sticky pyureq session, never the public one.
+    assert sdk.session_auth.session is not None
 
-    # And prove it by driving a real signed request through to the boundary.
+    # Drive a real signed request through to the boundary. The session is
+    # stubbed so the test stays offline — the point is WHICH transport the
+    # signed path picks, not what the venue answers.
+    signed_calls = []
+
+    class _SignedSession:
+        def post(self, url, json=None, headers=None, timeout=None, proxies=None):
+            signed_calls.append(url)
+            return type('_R', (), {
+                'headers': {},
+                'json': staticmethod(lambda: {'status': 'ok', 'data': []})})()
+
+    sdk.session_auth.session = _SignedSession()
     sdk.place_order('BTCUSDT', 1, 60000, 'buy', False, clientOid='PROBE1')
-    assert any('/v5/trade/order' in c for c in transport.calls), \
-        'the signed order never reached the configured transport'
+    assert any('/v5/trade/order' in c for c in signed_calls), \
+        'the signed order never reached the pyureq session'
+    assert not any('/v5/trade/order' in c for c in transport.calls), \
+        'signed calls must not ride the public scraping transport'
+
+    # A public read must still use the configured transport (unauth client).
+    sdk.session_unauth.get_contract_info(None)
+    assert transport.calls, 'public reads bypass the configured transport'
 
 
 # --------------------------------------------------------------------------

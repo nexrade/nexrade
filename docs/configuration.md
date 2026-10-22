@@ -263,6 +263,32 @@ the failing method (may be `None`). Return `sdk.error_message` to signal a
 retryable failure, `sdk.skip_message` to silently skip, or a safe default
 value (`0`, `(0, 0)`, etc.) for data methods.
 
+### Skip-on-every-error switch (`skip_exception`)
+
+If an SDK should skip on **every** error (instead of sleeping and retrying on
+unmatched ones), set the top-level `skip_exception` key in `EXCHANGE_INFO`
+(sibling of `exceptions` / `sentinels`):
+
+```python
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'skip_exception': 'ANY_ERROR',                     # or 'ALL_ERROR' / 'ALL'
+    'sentinels': {...},
+}
+```
+
+Accepted values for `skip_exception`:
+
+| Value | Behaviour |
+|---|---|
+| `'ANY_ERROR'` / `'ALL_ERROR'` / `'ALL'` (case-insensitive) | Skip every error; `last_error_class = 'AnyError'`. |
+| `(PRECISE, COARSE, ...)` (tuple/list) | Skip every error; `last_error_class = PRECISE`, `last_error_types = [COARSE, ...]`. |
+| any other string | Skip every error; `last_error_class = <that string>`. |
+
+When `skip_exception` is absent and `exceptions` is present and non-empty, the
+SDK falls back to the normal match-vs-retry behaviour (matched key -> skip,
+unmatched -> sleep + retry).
+
 ### Silencing errors
 
 Three knobs, in order of aggression:

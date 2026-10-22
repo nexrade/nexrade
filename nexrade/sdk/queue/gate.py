@@ -8,6 +8,7 @@ endpoints with automatic rate-limit handling.
 """
 
 import json
+import orjson
 import time as _time
 import uuid
 from time import sleep
@@ -60,7 +61,7 @@ class GateSpotQueueMixin:
         """
         rc = self.redis_cache.redis_client
         item_id = uuid.uuid4().hex[:12]
-        entry = json.dumps({
+        entry = orjson.dumps({
             "op": op,
             "params": params,
             "ts": _time.time(),
@@ -131,7 +132,7 @@ class GateSpotQueueMixin:
         for item, raw in zip(items, results):
             if raw is not None:
                 try:
-                    cached.append(json.loads(raw))
+                    cached.append(orjson.loads(raw))
                 except (json.JSONDecodeError, TypeError):
                     uncached.append(item)
             else:
@@ -178,7 +179,7 @@ class GateSpotQueueMixin:
             # don't re-send it within the TTL window.
             if succeeded or label in _TERMINAL_CANCEL_LABELS:
                 rkey = self._cancel_result_key(oid, pair)
-                pipe.setex(rkey, Q_CANCEL_RESULT_TTL, json.dumps(entry))
+                pipe.setex(rkey, Q_CANCEL_RESULT_TTL, orjson.dumps(entry).decode())
                 stored += 1
 
         if stored:
@@ -217,7 +218,7 @@ class GateSpotQueueMixin:
             if raw is None:
                 break
             try:
-                entry = json.loads(raw)
+                entry = orjson.loads(raw)
                 op = entry.get("op")
                 if op == Q_OP_PLACE:
                     place_items.append(entry["params"])

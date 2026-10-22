@@ -11,6 +11,13 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import (
+    INSUFFICIENT_FUNDS, INSUFFICIENT_MARGIN, INVALID_ORDER, INVALID_COST, INVALID_SIZE,
+    INVALID_PRICE, INVALID_LEVERAGE, AUTHENTICATION, BAD_SYMBOL, ORDER_NOT_FOUND,
+    ORDER_CLOSED, POSITION_NOT_FOUND, REDUCE_ONLY_REJECTED, RISK_LIMIT_EXCEEDED,
+    PERMISSION_DENIED, OPERATION_FAILED,
+    TRADE_ERROR, CANCEL_ERROR, GENERAL_ERROR,
+)
 import re
 import random
 from nexrade.api.gate import GateSpotApi, GateFutureApi
@@ -22,6 +29,79 @@ _TIMEFRAME_MAP = {
     '1m': 1, '3m': 3, '5m': 5, '15m': 15, '30m': 30,
     '1h': 60, '2h': 120, '4h': 240, '6h': 360, '8h': 480, '12h': 720,
     '1d': 1440, '1w': 10080
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+EXCHANGE_INFO = {
+    'exchange': 'gate',
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': False,
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+    },
+    'exceptions': {
+        # Balance (specific labels before the broad funds keys)
+        'futures_balance_not_enough':   (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient_available':       (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'balance_not_enough':           (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        # Reduce-only / position state
+        'reduce_exceeded':              (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        'increase_position':            (INVALID_ORDER, TRADE_ERROR),
+        'position_not_enough':          (POSITION_NOT_FOUND, TRADE_ERROR),
+        'position_empty':               (POSITION_NOT_FOUND, TRADE_ERROR),
+        'position_in_close':            (POSITION_NOT_FOUND, TRADE_ERROR),
+        'position_in_liquidation':      (OPERATION_FAILED, TRADE_ERROR),
+        'liquidate_immediately':        (INSUFFICIENT_MARGIN, TRADE_ERROR),
+        # Risk limits ('risk_limit' covers RISK_LIMIT_EXCEEDED / _NOT_MULTIPLE / _TOO_HIGH / _TOO_LOW)
+        'risk_limit':                   (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        # Params / sizing / pricing (specific labels before broad text keys)
+        'invalid_param_value':          (INVALID_ORDER, TRADE_ERROR),
+        'size_too_large':               (INVALID_SIZE, TRADE_ERROR),
+        'size_too_small':               (INVALID_SIZE, TRADE_ERROR),
+        'quantity_not_enough':          (INVALID_SIZE, TRADE_ERROR),
+        'invalid size with close-order': (INVALID_SIZE, TRADE_ERROR),
+        'the minimum is 1 usdt':        (INVALID_COST, TRADE_ERROR),
+        'price_too_deviated':           (INVALID_PRICE, TRADE_ERROR),
+        'price_over_liquidation':       (INVALID_PRICE, TRADE_ERROR),
+        'price_over_bankrupt':          (INVALID_PRICE, TRADE_ERROR),
+        'price_threshold_exceeded':     (INVALID_PRICE, TRADE_ERROR),
+        'too_many_orders':              (INVALID_ORDER, TRADE_ERROR),
+        # Symbols / contracts
+        'contract_not_found':           (BAD_SYMBOL, GENERAL_ERROR),
+        'contract_in_delisting':        (BAD_SYMBOL, GENERAL_ERROR),
+        # Broad text keys (last — they substring-match everything above)
+        'insufficient':                 (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'balance':                      (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'minimum':                      (INVALID_COST, TRADE_ERROR),
+        'leverage':                     (INVALID_LEVERAGE, TRADE_ERROR),
+        # Auth / global blocks
+        "'_http_status': 401":          (AUTHENTICATION, GENERAL_ERROR),
+        'unauthorized':                 (AUTHENTICATION, GENERAL_ERROR),
+        'authentication_failed':        (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_credentials':          (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_key':                  (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_signature':            (AUTHENTICATION, GENERAL_ERROR),
+        'request_expired':              (AUTHENTICATION, GENERAL_ERROR),
+        'ip_forbidden':                 (AUTHENTICATION, GENERAL_ERROR),
+        'read_only':                    (PERMISSION_DENIED, GENERAL_ERROR),
+        'forbidden':                    (PERMISSION_DENIED, GENERAL_ERROR),
+        'account_locked':               (AUTHENTICATION, GENERAL_ERROR),
+        'user_not_found':               (AUTHENTICATION, GENERAL_ERROR),
+        # Order lifecycle
+        'order_not_found':              (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order not found':              (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'client_id_not_found':          (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order_not_owned':              (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order_closed':                 (ORDER_CLOSED, CANCEL_ERROR),
+        'order_cancelled':              (ORDER_CLOSED, CANCEL_ERROR),
+    },
+    # Deliberately omitted -> retry (re-price loops & transient states):
+    # ORDER_POC_IMMEDIATE / POC_FILL_IMMEDIATELY (post-only immediate),
+    # TOO_MANY_REQUESTS / TOO_FAST (rate limit), TOO_BUSY / SERVER_ERROR / INTERNAL.
 }
 
 
@@ -38,6 +118,13 @@ class GateFutureSdk(Base):
         self.is_show_error = config.get('is_show_error', True)
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -112,54 +199,53 @@ class GateFutureSdk(Base):
             self.logger.info(message)
         else:
             print(f"{message}")
+    # def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+    #     if self.is_show_error:
+    #         mess = f"*ERROR* {func} | {error}"
+    #         if html_error := self.extract_html_error(error):
+    #             mess += f" | html_error={html_error}"
+    #         if params:
+    #             mess += f" | params={params}"
+    #         self.log(mess)
+    #     if func == 'get_price':
+    #         return 0
+    #     elif func == 'get_bid_ask':
+    #         return 0, 0
+    #     elif func == 'place_order':
+    #         err = str(error)
+    #         if "ORDER_POC_IMMEDIATE" in err:
+    #             return self.error_message
+    #         if "BALANCE_NOT_ENOUGH" in err or "Insufficient" in err or "balance" in err.lower():
+    #             return self.skip_message
+    #         if "reduce_exceeded" in err.lower():
+    #             return self.skip_message
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error)
-            if "ORDER_POC_IMMEDIATE" in err:
-                return self.error_message
-            if "BALANCE_NOT_ENOUGH" in err or "Insufficient" in err or "balance" in err.lower():
-                return self.skip_message
-            if "reduce_exceeded" in err.lower():
-                return self.skip_message
-
-            if "INVALID_PARAM_VALUE" in err:
-                return self.skip_message
-            if "The minimum is 1 USDT" in err or "minimum" in err.lower():
-                return self.skip_message
-            if "invalid size with close-order" in err:
-                return self.skip_message
-            if "No position" in err or "position is available" in err or "POSITION_NOT_ENOUGH" in err:
-                return self.skip_message
-            if "leverage" in err.lower():
-                return self.skip_message
-            if "'_http_status': 401" in err.lower():
-                return self.skip_message
-        elif func == 'cancel_order':
-            if "Order not found" in str(error):
-                return self.skip_message
-            if "'_http_status': 401" in str(error):
-                return self.skip_message
-        elif func == 'cancel_orders':
-            if "Order not found" in str(error):
-                return self.skip_message
-            if "'_http_status': 401" in str(error):
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+    #         if "INVALID_PARAM_VALUE" in err:
+    #             return self.skip_message
+    #         if "The minimum is 1 USDT" in err or "minimum" in err.lower():
+    #             return self.skip_message
+    #         if "invalid size with close-order" in err:
+    #             return self.skip_message
+    #         if "No position" in err or "position is available" in err or "POSITION_NOT_ENOUGH" in err:
+    #             return self.skip_message
+    #         if "leverage" in err.lower():
+    #             return self.skip_message
+    #         if "'_http_status': 401" in err.lower():
+    #             return self.skip_message
+    #     elif func == 'cancel_order':
+    #         if "Order not found" in str(error):
+    #             return self.skip_message
+    #         if "'_http_status': 401" in str(error):
+    #             return self.skip_message
+    #     elif func == 'cancel_orders':
+    #         if "Order not found" in str(error):
+    #             return self.skip_message
+    #         if "'_http_status': 401" in str(error):
+    #             return self.skip_message
+    #     if self.debug == False:
+    #         sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+    #     return self.error_message
+    
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(),self._user_key(''))
@@ -528,7 +614,7 @@ class GateFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -974,3 +1060,5 @@ class GateFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+GateFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

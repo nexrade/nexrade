@@ -1,7 +1,7 @@
 """
 Pytest version of the live ticker normalize test for every spot exchange.
 
-Hits each exchange's public ``get_ticker_normalize`` once and asserts the
+Hits each exchange's public ``get_tickers_normalize`` once and asserts the
 unified schema: same 13 keys on every record, the correct Python types,
 the unified symbol format (no ``-`` / ``_`` / lowercase), and sensible
 ordering rules.
@@ -141,25 +141,25 @@ def _validate_symbol(record: Dict[str, Any], exchange: str) -> None:
 # ── Smoke: every SDK exposes the method ───────────────────────────────────────
 
 @pytest.mark.parametrize("module_path,class_name", _SDKS, ids=_ids_for_parametrize())
-def test_get_ticker_normalize_method_exists(module_path: str, class_name: str) -> None:
+def test_get_tickers_normalize_method_exists(module_path: str, class_name: str) -> None:
     """The method must exist on the class — no AttributeError at call time."""
     mod = importlib.import_module(module_path)
     cls = getattr(mod, class_name)
-    assert hasattr(cls, 'get_ticker_normalize'), (
-        f"{class_name} is missing get_ticker_normalize"
+    assert hasattr(cls, 'get_tickers_normalize'), (
+        f"{class_name} is missing get_tickers_normalize"
     )
-    assert callable(getattr(cls, 'get_ticker_normalize'))
+    assert callable(getattr(cls, 'get_tickers_normalize'))
 
 
 # ── Live: every SDK produces the unified schema ──────────────────────────────
 
 @pytest.mark.parametrize("module_path,class_name", _SDKS, ids=_ids_for_parametrize())
-def test_get_ticker_normalize(module_path: str, class_name: str) -> None:
-    """One exchange, one ``get_ticker_normalize()`` call, all invariants."""
+def test_get_tickers_normalize(module_path: str, class_name: str) -> None:
+    """One exchange, one ``get_tickers_normalize()`` call, all invariants."""
     mod = importlib.import_module(module_path)
     cls = getattr(mod, class_name)
     sdk = cls({"is_show_error": False, "timeout": 15})
-    tickers = sdk.get_ticker_normalize()
+    tickers = sdk.get_tickers_normalize()
 
     # Shape — must always be a list (possibly empty when offline / rate-limited).
     assert isinstance(tickers, list), (
@@ -278,7 +278,7 @@ def test_normalize_ticker_record_cryptocom_short_keys() -> None:
     override, the helper's default tries ``c`` last (Binance-fork convention),
     so it falls through to 0 for ``lastPrice`` only when ``k`` is present.
 
-    The SDK's ``get_ticker_normalize`` passes custom ``last_keys`` so ``k``
+    The SDK's ``get_tickers_normalize`` passes custom ``last_keys`` so ``k``
     is preferred over ``c``; that override is covered by the live
     integration test. Here we only validate the symbol + volume mapping
     works with default keys."""
@@ -376,11 +376,11 @@ def test_clean_symbol() -> None:
     assert clean_symbol(None) == ''
 
 
-def test_base_spot_requires_get_ticker_normalize() -> None:
-    """``get_ticker_normalize`` is in the BaseSpot interface contract."""
+def test_base_spot_requires_get_tickers_normalize() -> None:
+    """``get_tickers_normalize`` is in the BaseSpot interface contract."""
     from nexrade.sdk.base_spot import BaseSpot
 
-    assert 'get_ticker_normalize' in BaseSpot.REQUIRED_METHODS
+    assert 'get_tickers_normalize' in BaseSpot.REQUIRED_METHODS
 
 
 # ── Direct-run entry point ────────────────────────────────────────────────────
@@ -441,7 +441,7 @@ def main() -> int:
     import time
 
     parser = argparse.ArgumentParser(
-        description="Run live get_ticker_normalize smoke tests for every spot SDK.",
+        description="Run live get_tickers_normalize smoke tests for every spot SDK.",
     )
     parser.add_argument(
         "--include", nargs="*", default=None,
@@ -461,7 +461,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    print(f"== get_ticker_normalize live smoke test ==")
+    print(f"== get_tickers_normalize live smoke test ==")
     print(f"   {len(_SDKS)} SDKs to test\n")
 
     overall_pass = True
@@ -477,7 +477,7 @@ def main() -> int:
             mod = importlib.import_module(module_path)
             cls = getattr(mod, class_name)
             sdk = cls({"is_show_error": False, "timeout": 15})
-            tickers = sdk.get_ticker_normalize()
+            tickers = sdk.get_tickers_normalize()
         except Exception as e:
             print(f"  FAIL  {class_name:25s} exception during init/call: {type(e).__name__}: {str(e)[:80]}")
             overall_pass = False

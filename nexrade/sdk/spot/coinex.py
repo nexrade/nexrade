@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -24,6 +26,80 @@ _TIMEFRAME_MAP = {
     '1m': '1min', '3m': '3min', '5m': '5min', '15m': '15min', '30m': '30min',
     '1h': '1hour', '2h': '2hour', '4h': '4hour', '6h': '6hour', '12h': '12hour',
     '1d': '1day', '3d': '3day', '1w': '1week',
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'amount too small': (INVALID_COST, TRADE_ERROR),
+        'Balance Insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'balance not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Less than minimum requirement': (INVALID_COST, TRADE_ERROR),
+        'Order is already canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'Order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'you can adjust your delegated price appropriately and try again': (INVALID_PRICE, TRADE_ERROR),
+        'You can appropriately adjust your delegated price and try again': (INVALID_PRICE, TRADE_ERROR),
+            # derived labels:
+        '23': (PERMISSION_DENIED, GENERAL_ERROR),
+        '24': (AUTHENTICATION, GENERAL_ERROR),
+        '25': (AUTHENTICATION, GENERAL_ERROR),
+        '34': (AUTHENTICATION, GENERAL_ERROR),
+        '107': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '158': (PERMISSION_DENIED, GENERAL_ERROR),
+        '600': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '601': (INVALID_ORDER, TRADE_ERROR),
+        '602': (INVALID_ORDER, TRADE_ERROR),
+        '606': (INVALID_ORDER, TRADE_ERROR),
+        '3109': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '3127': (INVALID_ORDER, TRADE_ERROR),
+        '3600': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '3606': (INVALID_ORDER, TRADE_ERROR),
+        '3612': (INVALID_ORDER, TRADE_ERROR),
+        '3613': (INVALID_ORDER, TRADE_ERROR),
+        '3614': (INVALID_ORDER, TRADE_ERROR),
+        '3615': (INVALID_ORDER, TRADE_ERROR),
+        '3616': (INVALID_ORDER, TRADE_ERROR),
+        '3617': (INVALID_ORDER, TRADE_ERROR),
+        '3618': (INVALID_ORDER, TRADE_ERROR),
+        '3619': (INVALID_ORDER, TRADE_ERROR),
+        '3620': (INVALID_ORDER, TRADE_ERROR),
+        '3621': (INVALID_ORDER, TRADE_ERROR),
+        '3622': (INVALID_ORDER, TRADE_ERROR),
+        '3627': (INVALID_ORDER, TRADE_ERROR),
+        '3628': (INVALID_ORDER, TRADE_ERROR),
+        '3629': (INVALID_ORDER, TRADE_ERROR),
+        '3632': (INVALID_ORDER, TRADE_ERROR),
+        '3633': (INVALID_ORDER, TRADE_ERROR),
+        '3634': (INVALID_ORDER, TRADE_ERROR),
+        '3635': (INVALID_ORDER, TRADE_ERROR),
+        '4004': (INVALID_ORDER, TRADE_ERROR),
+        '4005': (AUTHENTICATION, GENERAL_ERROR),
+        '4006': (AUTHENTICATION, GENERAL_ERROR),
+        '4007': (PERMISSION_DENIED, GENERAL_ERROR),
+        '4008': (AUTHENTICATION, GENERAL_ERROR),
+        '4011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '4115': (AUTHENTICATION, GENERAL_ERROR),
+        '4117': (BAD_SYMBOL, GENERAL_ERROR),
+        '4512': (PERMISSION_DENIED, GENERAL_ERROR),
+        'ip not allow visit': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Service is not available during funding fee settlement': (OPERATION_FAILED, TRADE_ERROR),
+},
 }
 
 class CoinexSpotSdk(Base):
@@ -43,6 +119,13 @@ class CoinexSpotSdk(Base):
         self.scraping = config.get('scraping', requests)
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self._delays = {
             'get_bid_ask': 1,
@@ -88,42 +171,41 @@ class CoinexSpotSdk(Base):
             print(f"{message}")
 
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            if "amount too small" in str(error):
-                return self.skip_message
-            if "balance not enough" in str(error):
-                return self.skip_message
-            if "you can adjust your delegated price appropriately and try again" in str(error):
-                return self.skip_message
-            if "Balance Insufficient" in str(error):
-                return self.skip_message
-            if "Less than minimum requirement" in str(error):
-                return self.skip_message
-            if "You can appropriately adjust your delegated price and try again" in str(error):
-                return self.skip_message
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            if "Order not found" in str(error):
-                return  self.skip_message
-            if "Order is already canceled" in str(error):
-                return  self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             if "amount too small" in str(error):
+#                 return self.skip_message
+#             if "balance not enough" in str(error):
+#                 return self.skip_message
+#             if "you can adjust your delegated price appropriately and try again" in str(error):
+#                 return self.skip_message
+#             if "Balance Insufficient" in str(error):
+#                 return self.skip_message
+#             if "Less than minimum requirement" in str(error):
+#                 return self.skip_message
+#             if "You can appropriately adjust your delegated price and try again" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             if "Order not found" in str(error):
+#                 return  self.skip_message
+#             if "Order is already canceled" in str(error):
+#                 return  self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def get_orderbook(self, symbol, limit=50,interval=0, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -463,7 +545,7 @@ class CoinexSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1039,8 +1121,9 @@ if __name__ == "__main__":
     from utils import req
     from private import builder
     import json
+    import orjson
     env_account='COINEX_MAIN'
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])[env_account]
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])[env_account]
     spot_client =CoinexSpotSdk(
          {
             'api_key':  account_api['API_KEY'],
@@ -1088,3 +1171,5 @@ if __name__ == "__main__":
     # for item in tickers['data']:
     #     print (item['market'])
     # # print (orderbook)
+
+CoinexSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

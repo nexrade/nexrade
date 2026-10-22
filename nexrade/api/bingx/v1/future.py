@@ -3,6 +3,7 @@ import hmac
 import hashlib
 import requests
 from urllib.parse import urlencode
+import pyureq
 
 
 class BingXFutureApi:
@@ -38,6 +39,9 @@ class BingXFutureApi:
         self.save_header = save_header
         self.header = {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     # ── internal helpers ────────────────────────────────────────────────
     def _sign_headers(self, params):
@@ -85,7 +89,7 @@ class BingXFutureApi:
         query_string = urlencode(params)
         url = f"{self.base_url}{path}?{query_string}&signature={signature}"
         try:
-            resp = self.scraping.request(
+            resp = self.session.request(
                 method, url, headers=headers,
                 timeout=self.timeout, proxies=self.proxies,
             )

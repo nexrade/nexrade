@@ -4,6 +4,8 @@ import hashlib
 import requests
 from urllib.parse import urlencode
 
+import pyureq
+
 class CoinUpSpotApi:
     MAINNET_URL = "https://api.coinup.com"
     TESTNET_URL = "https://api.coinup.com"
@@ -15,6 +17,9 @@ class CoinUpSpotApi:
         self.proxies = proxies or {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL  # Replace with actual CoinUp API URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
 
     def public_request(self, method, path, params=None):
         """Make public API request"""
@@ -55,9 +60,9 @@ class CoinUpSpotApi:
         }
         
         if method == 'GET':
-            response = requests.request(method, url, headers=headers, params=params, timeout=self.timeout, proxies=self.proxies)
+            response = self.session.request(method, url, headers=headers, params=params, timeout=self.timeout, proxies=self.proxies)
         else:
-            response = requests.request(method, url, headers=headers, data=params, timeout=self.timeout, proxies=self.proxies)
+            response = self.session.request(method, url, headers=headers, data=params, timeout=self.timeout, proxies=self.proxies)
         
         return response.json()
 

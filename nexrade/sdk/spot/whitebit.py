@@ -12,6 +12,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.whitebit import WhiteBitSpotApi
 from nexrade.utils import common
@@ -25,6 +27,58 @@ _TIMEFRAME_MAP = {
     '1d': '1d', '1w': '1w', '1M': '1M',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'frozen': (OPERATION_FAILED, TRADE_ERROR),
+        'Insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'Too many requests': (RATE_LIMIT_EXCEEDED, TRADE_ERROR),
+            # derived labels (skip on match):
+        '422': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Amount must be greater than 0': (INVALID_ORDER, TRADE_ERROR),
+        'Enable your key in API settings': (PERMISSION_DENIED, GENERAL_ERROR),
+        'fee must be no less than': (INVALID_ORDER, TRADE_ERROR),
+        'Given amount is less than min amount': (INVALID_ORDER, TRADE_ERROR),
+        'Invalid payload.': (INVALID_ORDER, TRADE_ERROR),
+        'limit must be less than or equal to': (INVALID_ORDER, TRADE_ERROR),
+        'Market is not available': (BAD_SYMBOL, GENERAL_ERROR),
+        'Min amount step': (INVALID_ORDER, TRADE_ERROR),
+        'Not enough balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Not enough balance.': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        't have such amount for transfer': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'The market format is invalid.': (BAD_SYMBOL, GENERAL_ERROR),
+        'The order id field is required.': (INVALID_ORDER, TRADE_ERROR),
+        'The Price should be greater than or equal to': (INVALID_ORDER, TRADE_ERROR),
+        'The Price should be less than or equal to': (INVALID_ORDER, TRADE_ERROR),
+        'The selected from is invalid.': (INVALID_ORDER, TRADE_ERROR),
+        'This action is unauthorized': (PERMISSION_DENIED, GENERAL_ERROR),
+        'This action is unauthorized.': (PERMISSION_DENIED, GENERAL_ERROR),
+        'This API Key is not authorized to perform this action.': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Total is less than': (INVALID_ORDER, TRADE_ERROR),
+        'Unauthorized request.': (AUTHENTICATION, GENERAL_ERROR),
+        'Unexecuted order was not found.': (ORDER_NOT_FOUND, CANCEL_ERROR),
+},
+}
 
 class WhiteBitSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -41,6 +95,13 @@ class WhiteBitSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -95,39 +156,38 @@ class WhiteBitSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            err = str(error).lower()
-            if 'Insufficient' in str(error) or 'Not enough' in str(error):
-                return self.skip_message
-            if 'Too many requests' in str(error):
-                return self.skip_message
-            if 'frozen' in err:
-                return self.skip_message
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            err = str(error).lower()
-            if 'not found' in err or 'does not exist' in err:
-                return self.skip_message
-        elif func == 'get_open_orders':
-            return []
-        elif func == 'get_order':
-            return {}
-        sleep(random.randint(self.error_waiting, (self.error_waiting + 5) * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             err = str(error).lower()
+#             if 'Insufficient' in str(error) or 'Not enough' in str(error):
+#                 return self.skip_message
+#             if 'Too many requests' in str(error):
+#                 return self.skip_message
+#             if 'frozen' in err:
+#                 return self.skip_message
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             err = str(error).lower()
+#             if 'not found' in err or 'does not exist' in err:
+#                 return self.skip_message
+#         elif func == 'get_open_orders':
+#             return []
+#         elif func == 'get_order':
+#             return {}
+#         sleep(random.randint(self.error_waiting, (self.error_waiting + 5) * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         if '_' in symbol:
             return symbol
@@ -508,7 +568,7 @@ class WhiteBitSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1059,10 +1119,11 @@ self._user_key(''),
 
 if __name__ == '__main__':
     import json
+    import orjson
     import time
 
     env_account = 'WHITEBIT_MAIN'
-    # account_api = json.loads(os.environ['BOT_ACCOUNT'])[env_account]
+    # account_api = orjson.loads(os.environ['BOT_ACCOUNT'])[env_account]
     spot_client = WhiteBitSpotSdk({
         'create_symbol_details': True,
         # 'api_key': account_api['API_KEY'],
@@ -1070,3 +1131,5 @@ if __name__ == '__main__':
     })
 
     print(spot_client.get_price("BTCUSDT"))
+
+WhiteBitSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

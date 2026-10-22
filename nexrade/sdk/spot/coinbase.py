@@ -17,6 +17,8 @@ import random
 from nexrade.api.coinbase import CoinbaseSpotApi
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -27,6 +29,65 @@ _TIMEFRAME_MAP = {
     '1d': '86400',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'INSUFFICIENT_FUNDS': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INVALID_FUNDS': (OPERATION_FAILED, TRADE_ERROR),
+        'Order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+            # derived labels (skip on match):
+        'authentication_error': (AUTHENTICATION, GENERAL_ERROR),
+        'expired_token': (AUTHENTICATION, GENERAL_ERROR),
+        'identity_verification_required': (AUTHENTICATION, GENERAL_ERROR),
+        'Insufficient balance in source account': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Insufficient funds': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INSUFFICIENT_FUND': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Invalid API Key': (AUTHENTICATION, GENERAL_ERROR),
+        'Invalid order id': (INVALID_ORDER, TRADE_ERROR),
+        'Invalid Passphrase': (AUTHENTICATION, GENERAL_ERROR),
+        'invalid signature': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_ARGUMENT': (INVALID_ORDER, TRADE_ERROR),
+        'invalid_authentication_method': (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_scope': (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_token': (AUTHENTICATION, GENERAL_ERROR),
+        'jumio_face_match_verification_required': (AUTHENTICATION, GENERAL_ERROR),
+        'jumio_verification_required': (AUTHENTICATION, GENERAL_ERROR),
+        'NotFound': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Order already done': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order with this orderID was not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'PERMISSION_DENIED': (PERMISSION_DENIED, GENERAL_ERROR),
+        'personal_details_required': (AUTHENTICATION, GENERAL_ERROR),
+        'PREVIEW_INSUFFICIENT_FUND': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'PREVIEW_STOP_PRICE_ABOVE_LAST_TRADE_PRICE': (INVALID_ORDER, TRADE_ERROR),
+        'price too precise': (INVALID_ORDER, TRADE_ERROR),
+        'price too small': (INVALID_ORDER, TRADE_ERROR),
+        'Product not found': (INVALID_ORDER, TRADE_ERROR),
+        'revoked_token': (AUTHENTICATION, GENERAL_ERROR),
+        'size is too small': (INVALID_ORDER, TRADE_ERROR),
+        'Trading pair not available': (PERMISSION_DENIED, GENERAL_ERROR),
+        'two_factor_required': (AUTHENTICATION, GENERAL_ERROR),
+        'unauthorized': (AUTHENTICATION, GENERAL_ERROR),
+        'UNSUPPORTED_ORDER_CONFIGURATION': (INVALID_ORDER, TRADE_ERROR),
+        'unverified_email': (AUTHENTICATION, GENERAL_ERROR),
+},
+}
 
 class CoinbaseSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -41,6 +102,13 @@ class CoinbaseSpotSdk(Base):
         self.scraping = config.get('scraping', requests)
         self.is_show_error = config.get('is_show_error', True)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         
         # Cache delays for different endpoints
@@ -285,37 +353,36 @@ class CoinbaseSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        """Default error handler for API calls"""
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            if "INSUFFICIENT_FUNDS" in str(error):
-                return self.skip_message
-            if "INVALID_FUNDS" in str(error):
-                return self.skip_message
-        elif func == 'cancel_order':
-            if "Order not found" in str(error):
-                return self.skip_message
-        elif func == 'cancel_orders':
-            if "Order not found" in str(error):
-                return self.skip_message
-            
-        if self.debug == False:
-            time.sleep(self.error_waiting)
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         """Default error handler for API calls"""
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             if "INSUFFICIENT_FUNDS" in str(error):
+#                 return self.skip_message
+#             if "INVALID_FUNDS" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_order':
+#             if "Order not found" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             if "Order not found" in str(error):
+#                 return self.skip_message
+#
+#         if self.debug == False:
+#             time.sleep(self.error_waiting)
+#         return self.error_message
     def get_my_trades(self, symbol: str, limit: int = 100, delay: int = 0) -> Dict:
         """Get list of user's trades"""
         current_function = inspect.currentframe().f_code.co_name
@@ -691,12 +758,12 @@ class CoinbaseSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, product_id='BTC-USD', delay: int = 0):
+    def get_tickers_normalize(self, product_id='BTC-USD', delay: int = 0):
         """
         Return a single 24h ticker for ``product_id`` in the unified schema.
 
         Coinbase's ``get_tickers`` accepts one ``product_id`` and returns a
-        single ticker record (not a list). ``get_ticker_normalize`` follows
+        single ticker record (not a list). ``get_tickers_normalize`` follows
         the same per-product signature; default product is ``BTC-USD`` so
         the call works without arguments (the unified schema still wants a
         list back, so we wrap the single record).
@@ -1150,3 +1217,5 @@ if __name__ == "__main__":
     })
     a=spot_client.get_price("ETHUSD")
     print (a)
+
+CoinbaseSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

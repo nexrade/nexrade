@@ -11,6 +11,8 @@ from time import sleep
 from typing import Any, Dict
 import random
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.hotcoin import HotcoinFutureApi
 from nexrade.utils import common
@@ -38,6 +40,48 @@ _TERMINAL_STATUSES = (2, -1)  # nothing left to do with the order
 _BUY_SIDES = ('open_long', 'close_short')
 _SELL_SIDES = ('open_short', 'close_long')
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'exceed': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'minimum': (INVALID_COST, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'notional': (OPERATION_FAILED, TRADE_ERROR),
+        'risk': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        '不存在': (OPERATION_FAILED, TRADE_ERROR),
+        '不足': (OPERATION_FAILED, TRADE_ERROR),
+        '已完成': (OPERATION_FAILED, TRADE_ERROR),
+        '已撤': (OPERATION_FAILED, TRADE_ERROR),
+        '已经': (OPERATION_FAILED, TRADE_ERROR),
+        '无效': (OPERATION_FAILED, TRADE_ERROR),
+        '最小': (OPERATION_FAILED, TRADE_ERROR),
+        '超出': (OPERATION_FAILED, TRADE_ERROR),
+        '超过': (OPERATION_FAILED, TRADE_ERROR),
+        '非法': (OPERATION_FAILED, TRADE_ERROR),
+        '风险': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
 
 class HotcoinFutureSdk(Base):
     """Hotcoin USDT-M perpetual futures SDK.
@@ -80,6 +124,13 @@ class HotcoinFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -158,48 +209,47 @@ class HotcoinFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        err = str(error).lower()
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            # Non-retryable rejections (messages may arrive in Chinese from
-            # this gateway) — retrying in a loop would just spin:
-            #   insufficient margin/balance, below minimum size/notional,
-            #   invalid param, price/amount precision, leverage/risk limits.
-            if 'insufficient' in err or '不足' in err:
-                return self.skip_message
-            if 'minimum' in err or '最小' in err or 'notional' in err:
-                return self.skip_message
-            if 'invalid' in err or '无效' in err or '非法' in err:
-                return self.skip_message
-            if 'exceed' in err or '超过' in err or '超出' in err:
-                return self.skip_message
-            if 'risk' in err or '风险' in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            # Order already filled/cancelled/gone — treat as "nothing to do".
-            if 'not exist' in err or 'not found' in err or '不存在' in err:
-                return self.skip_message
-            if '已撤' in err or '已完成' in err or '已经' in err:
-                return self.skip_message
-            if 'invalid' in err or '无效' in err:
-                return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         err = str(error).lower()
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             # Non-retryable rejections (messages may arrive in Chinese from
+#             # this gateway) — retrying in a loop would just spin:
+#             #   insufficient margin/balance, below minimum size/notional,
+#             #   invalid param, price/amount precision, leverage/risk limits.
+#             if 'insufficient' in err or '不足' in err:
+#                 return self.skip_message
+#             if 'minimum' in err or '最小' in err or 'notional' in err:
+#                 return self.skip_message
+#             if 'invalid' in err or '无效' in err or '非法' in err:
+#                 return self.skip_message
+#             if 'exceed' in err or '超过' in err or '超出' in err:
+#                 return self.skip_message
+#             if 'risk' in err or '风险' in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             # Order already filled/cancelled/gone — treat as "nothing to do".
+#             if 'not exist' in err or 'not found' in err or '不存在' in err:
+#                 return self.skip_message
+#             if '已撤' in err or '已完成' in err or '已经' in err:
+#                 return self.skip_message
+#             if 'invalid' in err or '无效' in err:
+#                 return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     @staticmethod
     def _detail_side(side, reduce):
         """Map (side, reduce) to the native detailSide enum. Accepts an
@@ -491,7 +541,7 @@ class HotcoinFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """24hr tickers in the unified schema.
 
         The gecko feed has no open/change fields — ``fluctuation`` (24h
@@ -1217,3 +1267,5 @@ class HotcoinFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+HotcoinFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -6,6 +6,9 @@ import base64
 import datetime
 from hashlib import sha256
 from urllib.parse import urlencode
+
+import pyureq
+
 class BitgetSpotApi:
     MAINNET_URL = "https://api.bitget.com"
     TESTNET_URL = "https://api.bitget.com"
@@ -17,6 +20,10 @@ class BitgetSpotApi:
         self.proxies = proxies or {}
         self.passphrase = passphrase
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
    
     def _request(self, method, request_path, params):
         def get_header(api_key, sign, timestamp, passphrase):
@@ -53,11 +60,11 @@ class BitgetSpotApi:
 
         response = None
         if method == "GET":
-            response = requests.get(url, headers=header,timeout=self.timeout)
+            response = self.session.get(url, headers=header,timeout=self.timeout)
         elif method == "POST":
-            response = requests.post(url, data=body, headers=header,timeout=self.timeout)
+            response = self.session.post(url, data=body, headers=header,timeout=self.timeout)
         elif method == "DELETE":
-            response = requests.delete(url, headers=header,timeout=self.timeout)
+            response = self.session.delete(url, headers=header,timeout=self.timeout)
 
         return response.json()
  

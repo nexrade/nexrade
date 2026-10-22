@@ -413,9 +413,10 @@ class ExtendedFutureApi:
     @staticmethod
     def _body_string(params):
         import json
+        import orjson
         if params is None or params == {} or params == []:
             return ''
-        return json.dumps(params, separators=(',', ':'))
+        return orjson.dumps(params).decode('utf-8')
 
     def _path(self, endpoint):
         if not endpoint.startswith('/'):

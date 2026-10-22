@@ -1,5 +1,6 @@
 import inspect
 import json
+import orjson
 import os
 import sys
 from pathlib import Path
@@ -10,6 +11,12 @@ import requests
 from time import sleep
 from typing import Any, Dict
 from nexrade.utils import common
+from nexrade.sdk.errors import (
+    INSUFFICIENT_FUNDS, INVALID_ORDER, INVALID_COST, INVALID_SIZE, INVALID_PRICE,
+    RATE_LIMIT_EXCEEDED, AUTHENTICATION, BAD_SYMBOL, ORDER_NOT_FOUND, ORDER_CLOSED,
+    PERMISSION_DENIED, NOT_SUPPORTED, OPERATION_FAILED,
+    TRADE_ERROR, CANCEL_ERROR, GENERAL_ERROR,
+)
 from nexrade.sdk.base import Base
 from nexrade.sdk.base_spot import BaseSpot
 import re
@@ -19,11 +26,86 @@ from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cac
 from nexrade.sdk.queue.gate import GateSpotQueueMixin, Q_OP_PLACE, Q_OP_CANCEL
 EXCHANGE=os.path.splitext(os.path.basename(__file__))[0]
 
+
 _TIMEFRAME_MAP = {
     '10s': '10s', '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m',
     '1h': '1h', '4h': '4h', '8h': '8h',
     '1d': '1d', '7d': '7d', '1w': '7d', '1M': '30d',
 }
+
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Single source of truth for venue metadata + error policy.
+#   type          : CEX | DEX
+#   market_type   : SPOT | FUTURE | DELIVERY | DATA
+#   supports_hedge / supports_testnet : capability flags
+#   timeframes    : unified interval → venue-native interval
+#   sentinels     : per-func data sentinel returned when the func's data path
+#                   fails (never skip_message on a data func). The caller
+#                   checks `_error_sentinel(func)` before classifying.
+#   exceptions    : error key → (PRECISE_CLASS, COARSE_TYPE[, ...]).
+#                   Matched → skip_message ; unmatched → sleep + retry.
+#                   Numeric keys match token-anchored, text keys as
+#                   case-insensitive substrings. One dict = whole policy.
+EXCHANGE_INFO = {
+    'exchange': 'gate',
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Sorted by first-registered match; dict order is match order.
+    'exceptions': {
+        # Balance / margin
+        'balance_not_enough':           (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'trade_restricted':             (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'margin_balance_not_enough':    (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        # Params / sizing
+        'invalid_param_value':          (INVALID_ORDER, TRADE_ERROR),
+        'your order size':              (INVALID_ORDER, TRADE_ERROR),
+        'the minimum is 1 usdt':        (INVALID_COST, TRADE_ERROR),
+        'amount_too_little':            (INVALID_COST, TRADE_ERROR),
+        'amount_too_much':              (INVALID_COST, TRADE_ERROR),
+        'quantity_not_enough':          (INVALID_SIZE, TRADE_ERROR),
+        'invalid_precision':            (INVALID_ORDER, TRADE_ERROR),
+        'repeated_creation':            (INVALID_ORDER, TRADE_ERROR),
+        'too_many_orders':              (INVALID_ORDER, TRADE_ERROR),
+        'mixed_account_type':           (INVALID_ORDER, TRADE_ERROR),
+        'price_threshold_exceeded':     (INVALID_PRICE, TRADE_ERROR),
+        # Symbols
+        'invalid_currency':             (BAD_SYMBOL, GENERAL_ERROR),
+        'invalid_currency_pair':        (BAD_SYMBOL, GENERAL_ERROR),
+        # Rate-limit / auth are global blocks
+        'too_many_requests':            (RATE_LIMIT_EXCEEDED, GENERAL_ERROR),
+        "'_http_status': 401":          (AUTHENTICATION, GENERAL_ERROR),
+        'unauthorized':                 (AUTHENTICATION, GENERAL_ERROR),
+        'authentication_failed':        (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_credentials':          (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_key':                  (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_signature':            (AUTHENTICATION, GENERAL_ERROR),
+        'request_expired':              (AUTHENTICATION, GENERAL_ERROR),
+        'ip_forbidden':                 (AUTHENTICATION, GENERAL_ERROR),
+        'read_only':                    (PERMISSION_DENIED, GENERAL_ERROR),
+        'forbidden':                    (PERMISSION_DENIED, GENERAL_ERROR),
+        'account_locked':               (AUTHENTICATION, GENERAL_ERROR),
+        'sub_account_locked':           (AUTHENTICATION, GENERAL_ERROR),
+        # Order lifecycle
+        'order_not_found':              (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order not found':              (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'client_id_not_found':          (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order_closed':                 (ORDER_CLOSED, CANCEL_ERROR),
+        'order_cancelled':              (ORDER_CLOSED, CANCEL_ERROR),
+        "already been cancelled":       (ORDER_CLOSED, CANCEL_ERROR),
+    },
+    # ORDER_POC_IMMEDIATE / POC_FILL_IMMEDIATELY / TOO_FAST / TOO_BUSY / SERVER_ERROR / INTERNAL
+    # deliberately omitted -> retry (post-only immediate re-price / transient availability).
+}
+
+
 
 class GateSpotSdk(GateSpotQueueMixin, Base):
     def __init__(self, config: Dict[str, Any]):
@@ -41,6 +123,13 @@ class GateSpotSdk(GateSpotQueueMixin, Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error',None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -132,70 +221,70 @@ class GateSpotSdk(GateSpotQueueMixin, Base):
             return self.session_agent
         return self.session_auth
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func=='get_price':
-            return 0
-        elif func=='get_bid_ask':
-            return 0,0
-        elif func=='place_order' or func =='batch_place_orders':
-            if "BALANCE_NOT_ENOUGH" in str(error):
-                return self.skip_message
-            if "INVALID_PARAM_VALUE" in str(error):
-                return self.skip_message
-            if "The minimum is 1 USDT" in str(error):
-                return self.skip_message
-            if 'TOO_MANY_REQUESTS'  in str(error):
-                return self.skip_message
-            if "'_http_status': 401" in str(error):
-                return self.skip_message
-        elif func=='get_my_trades':
-            None
-        elif func=='get_market_trades':
-            None
-        elif func=='get_klines':
-            if "INVALID_CURRENCY" in str(error):
-                return self.skip_message
-        elif func=='get_symbol_details':
-            None
-        elif func=='get_tickers':
-            None
-        elif func=='get_account_wallet':
-            None
-        elif func=='get_balance':
-            return 0,0
-        
-        elif func=='cancel_order':
-            if "Order not found" in str(error):
-                return self.skip_message
-            if "'_http_status': 401" in str(error):
-                return self.skip_message
-        elif func=='cancel_orders':
-            if "Cancellation failed as the order is already been cancelled" in str(error):
-                return self.skip_message
-            if "Order not found" in str(error):
-                return self.skip_message
-            if "'_http_status': 401" in str(error):
-                return self.skip_message
-        elif func=='get_order':
-            None
-        elif func=='get_open_orders':
-            None
-        elif func=='get_history_orders':
-            None
-       
-            
-        # Error internet should sleep 
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
- 
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func=='get_price':
+#             return 0
+#         elif func=='get_bid_ask':
+#             return 0,0
+#         elif func=='place_order' or func =='batch_place_orders':
+#             if "BALANCE_NOT_ENOUGH" in str(error):
+#                 return self.skip_message
+#             if "INVALID_PARAM_VALUE" in str(error):
+#                 return self.skip_message
+#             if "The minimum is 1 USDT" in str(error):
+#                 return self.skip_message
+#             if 'TOO_MANY_REQUESTS'  in str(error):
+#                 return self.skip_message
+#             if "'_http_status': 401" in str(error):
+#                 return self.skip_message
+#         elif func=='get_my_trades':
+#             None
+#         elif func=='get_market_trades':
+#             None
+#         elif func=='get_klines':
+#             if "INVALID_CURRENCY" in str(error):
+#                 return self.skip_message
+#         elif func=='get_symbol_details':
+#             None
+#         elif func=='get_tickers':
+#             None
+#         elif func=='get_account_wallet':
+#             None
+#         elif func=='get_balance':
+#             return 0,0
+#
+#         elif func=='cancel_order':
+#             if "Order not found" in str(error):
+#                 return self.skip_message
+#             if "'_http_status': 401" in str(error):
+#                 return self.skip_message
+#         elif func=='cancel_orders':
+#             if "Cancellation failed as the order is already been cancelled" in str(error):
+#                 return self.skip_message
+#             if "Order not found" in str(error):
+#                 return self.skip_message
+#             if "'_http_status': 401" in str(error):
+#                 return self.skip_message
+#         elif func=='get_order':
+#             None
+#         elif func=='get_open_orders':
+#             None
+#         elif func=='get_history_orders':
+#             None
+#
+#
+#         # Error internet should sleep 
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
+
     def reformat_symbol(self,symbol):
         return re.sub("(USDT|USDC|BTC|ETH|USD|TRY)$", r"_\1", symbol)
 
@@ -676,7 +765,7 @@ class GateSpotSdk(GateSpotQueueMixin, Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1173,14 +1262,14 @@ if __name__ == "__main__":
     import numpy as np
     
     
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['GATE_MAIN']
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['GATE_MAIN']
     # print (spot_client.get_precision("BTCUSDT"))
     spot_client =GateSpotSdk({
         'api_key':  account_api['API_KEY'],
         'secret': account_api['API_SECRET'],
         'save_header': True
     })
-    account_api_2 = json.loads(os.environ['BOT_ACCOUNT'])['GATE_SUB1']
+    account_api_2 = orjson.loads(os.environ['BOT_ACCOUNT'])['GATE_SUB1']
     # print (spot_client.get_precision("BTCUSDT"))
     spot_client_2 =GateSpotSdk({
         'api_key':  account_api_2['API_KEY'],
@@ -1234,3 +1323,4 @@ if __name__ == "__main__":
     # orderbook=spot_client.get_orderbook("BTCUSDT","150")
     # print (orderbook)
     
+GateSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

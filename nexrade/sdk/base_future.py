@@ -37,7 +37,7 @@ class BaseFuture(Base):
         # Market data
         'get_price', 'get_orderbook_normalize', 'get_orderbook',
         'get_market_trades', 'get_market_trades_normalize',
-        'get_klines', 'get_kline_normalize', 'get_tickers', 'get_ticker_normalize',
+        'get_klines', 'get_kline_normalize', 'get_tickers', 'get_tickers_normalize',
         'get_symbol_details', 'get_precision',
         # Account & positions
         'get_account_wallet', 'my_position',

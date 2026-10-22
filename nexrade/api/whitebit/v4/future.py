@@ -1,9 +1,12 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
 import base64
 import requests
+
+import pyureq
 
 
 class WhiteBitFutureApi:
@@ -17,6 +20,9 @@ class WhiteBitFutureApi:
         self.passphrase = passphrase
         self.timeout = timeout
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -54,7 +60,7 @@ class WhiteBitFutureApi:
         params['nonce'] = self._get_nonce()
         params['nonceWindow'] = True
 
-        body_json = json.dumps(params, separators=(',', ':'))
+        body_json = orjson.dumps(params).decode('utf-8')
         payload = base64.b64encode(body_json.encode('utf-8')).decode('utf-8')
         signature = self._sign_payload(payload)
 
@@ -66,8 +72,9 @@ class WhiteBitFutureApi:
         }
         url = self.base_url + path
         try:
-            resp = self.scraping.post(url, data=body_json, headers=headers,
-                                      timeout=self.timeout, proxies=self.proxies)
+            # ``data=`` a string sends the exact body bytes that were signed.
+            resp = self.session.post(url, data=body_json, headers=headers,
+                                     timeout=self.timeout, proxies=self.proxies)
             if self.save_header:
                 self.header = dict(resp.headers)
             return resp.json()

@@ -41,6 +41,39 @@ def _wma(values, period):
     return weighted_sum / weight_total if weight_total else None
 
 
+def _wma_prefix(closes):
+    """Prefix sums of closes and index-weighted closes, in increasing index
+    order. Used by ``_rolling_wma`` for O(1) per-bar WMA."""
+    n = len(closes)
+    P = [0.0] * (n + 1)
+    WP = [0.0] * (n + 1)
+    for i, v in enumerate(closes):
+        P[i + 1] = P[i] + v
+        WP[i + 1] = WP[i] + (i + 1) * v
+    return P, WP
+
+
+def _rolling_wma(closes, period):
+    """O(n) WMA series aligned with ``closes`` (None in warmup).
+
+    Numerically identical to calling ``_wma(closes[i+1-period:i+1], period)``
+    for every i, because the weighted sum is decomposed into prefix sums
+    accumulated in the same (oldest->newest) order as the original loop.
+    """
+    n = len(closes)
+    out = [None] * n
+    if period <= 0 or n < period:
+        return out
+    P, WP = _wma_prefix(closes)
+    denom = period * (period + 1) // 2
+    for i in range(period - 1, n):
+        a = i + 1 - period   # window start index
+        b = i + 1            # window end (exclusive)
+        weighted = (WP[b] - WP[a]) - a * (P[b] - P[a])
+        out[i] = weighted / denom
+    return out
+
+
 class HullMovingAverage:
     """
     Calculate Hull Moving Average from kline data.
@@ -85,14 +118,9 @@ class HullMovingAverage:
         full = self.period
         sqrt_p = self._sqrt_period
 
-        # First pass: WMA(n/2) and WMA(n)
-        wma_half_list = [None] * n
-        wma_full_list = [None] * n
-        for i in range(n):
-            if i + 1 >= half:
-                wma_half_list[i] = _wma(closes[:i + 1], half)
-            if i + 1 >= full:
-                wma_full_list[i] = _wma(closes[:i + 1], full)
+        # First pass: rolling WMA(n/2) and WMA(n) in O(n) total.
+        wma_half_list = _rolling_wma(closes, half)
+        wma_full_list = _rolling_wma(closes, full)
 
         # Intermediate: raw = 2 * wma_half - wma_full, dropping Nones
         raw_series = []
@@ -104,11 +132,13 @@ class HullMovingAverage:
                 raw_series.append(2.0 * h - f)
                 raw_index.append(i)
 
-        # Final HMA = WMA(sqrt(n)) over the raw series
+        # Final HMA = rolling WMA(sqrt(n)) over the raw series.
+        # Map raw_series positions back to original indices.
         final_hma_list = [None] * n
-        for j, val in enumerate(raw_series):
-            if j + 1 >= sqrt_p:
-                final_hma_list[raw_index[j]] = _wma(raw_series[:j + 1], sqrt_p)
+        if len(raw_series) >= sqrt_p:
+            rolled = _rolling_wma(raw_series, sqrt_p)
+            for j in range(sqrt_p - 1, len(raw_series)):
+                final_hma_list[raw_index[j]] = rolled[j]
         return wma_half_list, wma_full_list, final_hma_list
 
     # ----------------------------------------------------------------- calculate
@@ -199,8 +229,9 @@ class WMA:
             return []
         result = []
         closes = [float(k[4]) for k in klines]
+        rolled = _rolling_wma(closes, self.period)
         for i in range(self.period - 1, len(closes)):
-            value = _wma(closes[:i + 1], self.period)
+            value = rolled[i]
             if value is not None:
                 result.append([klines[i][0], value])
         return result

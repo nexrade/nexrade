@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.htx import HTXFutureApi
@@ -74,6 +76,48 @@ _V5_STATE_TO_CODE = {
 _ORDER_FATAL_CODES = {1066, 1067, 6015, 6016, 14610, 14620}
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        # _ORDER_FATAL_CODES: order-fatal rejects (6023 = API version
+        # expired) carried by `self._error_code(error)`.
+        '1066': (BAD_SYMBOL, TRADE_ERROR),
+        '1067': (INVALID_ORDER, TRADE_ERROR),
+        '6015': (INVALID_ORDER, TRADE_ERROR),
+        '6016': (INVALID_ORDER, TRADE_ERROR),
+        '14610': (INVALID_ORDER, TRADE_ERROR),
+        '14620': (INVALID_ORDER, TRADE_ERROR),
+        '6023': (OPERATION_FAILED, TRADE_ERROR),
+        'api version has expired': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'minimum order': (INVALID_COST, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order cancelation due to reduce only': (REDUCE_ONLY_REJECTED, CANCEL_ERROR),
+        'order does not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position size is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+    },
+}
+
 class HTXFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -88,6 +132,13 @@ class HTXFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -116,8 +167,9 @@ class HTXFutureSdk(Base):
         self.session_unauth = HTXFutureApi("", "", "", self.timeout, scraping=self.scraping,
             testnet=self.testnet)
         # scraping= on the auth client too: the configured transport carries the
-        # session's proxies/User-Agent, and omitting it silently pinned every
-        # signed call to raw `requests`.
+        # session's proxies/User-Agent for the PUBLIC reads. Signed calls ride
+        # the client's own pyureq session (repo-wide pattern), which keeps a
+        # sticky connection pool and the right TLS/proxy defaults.
         self.session_auth = HTXFutureApi(self.api_key, self.secret, "", self.timeout,
             proxies=self.proxies, scraping=self.scraping, testnet=self.testnet)
         if self.create_symbol_details:
@@ -179,56 +231,55 @@ class HTXFutureSdk(Base):
                 return int(value.strip())
         return None
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        code = self._error_code(error)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            if 'insufficient' in err:
-                return self.skip_message
-            if 'no position' in err:
-                return self.skip_message
-            if 'position size is zero' in err:
-                return self.skip_message
-            if 'less than the minimum' in err:
-                return self.skip_message
-            if 'minimum order' in err:
-                return self.skip_message
-            if 'not exist' in err:
-                return self.skip_message
-            if 'order cancelation due to reduce only' in err:
-                return self.skip_message
-            if code in _ORDER_FATAL_CODES:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if 'not found' in err or 'order does not exist' in err:
-                return self.skip_message
-        # err_code 6023 ("The current API version has expired. Please upgrade
-        # to the V5 interface") is what HTX answers for a RETIRED v1/v3
-        # trading route. The trading surface now runs on /v5/... (see
-        # nexrade/api/htx/v1/future.py), so this only reappears if a route is
-        # retired out from under us again — and it is PERMANENT, so the retry
-        # sleep below would never help; it just stalls the caller once per
-        # symbol.
-        if code == 6023 or 'api version has expired' in str(error).lower():
-            return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         code = self._error_code(error)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             if 'insufficient' in err:
+#                 return self.skip_message
+#             if 'no position' in err:
+#                 return self.skip_message
+#             if 'position size is zero' in err:
+#                 return self.skip_message
+#             if 'less than the minimum' in err:
+#                 return self.skip_message
+#             if 'minimum order' in err:
+#                 return self.skip_message
+#             if 'not exist' in err:
+#                 return self.skip_message
+#             if 'order cancelation due to reduce only' in err:
+#                 return self.skip_message
+#             if code in _ORDER_FATAL_CODES:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if 'not found' in err or 'order does not exist' in err:
+#                 return self.skip_message
+#         # err_code 6023 ("The current API version has expired. Please upgrade
+#         # to the V5 interface") is what HTX answers for a RETIRED v1/v3
+#         # trading route. The trading surface now runs on /v5/... (see
+#         # nexrade/api/htx/v1/future.py), so this only reappears if a route is
+#         # retired out from under us again — and it is PERMANENT, so the retry
+#         # sleep below would never help; it just stalls the caller once per
+#         # symbol.
+#         if code == 6023 or 'api version has expired' in str(error).lower():
+#             return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── Position ──────────────────────────────────────────────────────────
 
     def my_position(self, delay=-1):
@@ -784,7 +835,7 @@ class HTXFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1384,3 +1435,5 @@ class HTXFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+HTXFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

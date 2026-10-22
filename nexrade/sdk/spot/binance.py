@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -27,6 +29,355 @@ _TIMEFRAME_MAP = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'lot size': (INVALID_SIZE, TRADE_ERROR),
+        'min notional': (OPERATION_FAILED, TRADE_ERROR),
+        'order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'price out of bounds': (INVALID_PRICE, TRADE_ERROR),
+        'unknown order': (ORDER_NOT_FOUND, TRADE_ERROR),
+            # derived labels (skip on match):
+        '-1000': (OPERATION_FAILED, TRADE_ERROR),
+        '-10001': (OPERATION_FAILED, TRADE_ERROR),
+        '-10002': (INVALID_ORDER, TRADE_ERROR),
+        '-10007': (INVALID_ORDER, TRADE_ERROR),
+        '-10008': (INVALID_ORDER, TRADE_ERROR),
+        '-10009': (INVALID_ORDER, TRADE_ERROR),
+        '-1001': (OPERATION_FAILED, TRADE_ERROR),
+        '-10010': (INVALID_ORDER, TRADE_ERROR),
+        '-10011': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-10012': (INVALID_ORDER, TRADE_ERROR),
+        '-10013': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-10015': (OPERATION_FAILED, TRADE_ERROR),
+        '-10016': (OPERATION_FAILED, TRADE_ERROR),
+        '-10018': (INVALID_ORDER, TRADE_ERROR),
+        '-10019': (INVALID_ORDER, TRADE_ERROR),
+        '-1002': (AUTHENTICATION, GENERAL_ERROR),
+        '-10020': (INVALID_ORDER, TRADE_ERROR),
+        '-10021': (INVALID_ORDER, TRADE_ERROR),
+        '-10022': (INVALID_ORDER, TRADE_ERROR),
+        '-10023': (OPERATION_FAILED, TRADE_ERROR),
+        '-10024': (INVALID_ORDER, TRADE_ERROR),
+        '-10025': (OPERATION_FAILED, TRADE_ERROR),
+        '-10026': (INVALID_ORDER, TRADE_ERROR),
+        '-10028': (INVALID_ORDER, TRADE_ERROR),
+        '-10032': (OPERATION_FAILED, TRADE_ERROR),
+        '-1004': (INVALID_ORDER, TRADE_ERROR),
+        '-10041': (OPERATION_FAILED, TRADE_ERROR),
+        '-10042': (BAD_SYMBOL, GENERAL_ERROR),
+        '-10047': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1006': (OPERATION_FAILED, TRADE_ERROR),
+        '-1008': (OPERATION_FAILED, TRADE_ERROR),
+        '-1010': (OPERATION_FAILED, TRADE_ERROR),
+        '-1011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1013': (INVALID_ORDER, TRADE_ERROR),
+        '-1014': (INVALID_ORDER, TRADE_ERROR),
+        '-1015': (INVALID_ORDER, TRADE_ERROR),
+        '-1016': (INVALID_ORDER, TRADE_ERROR),
+        '-1020': (INVALID_ORDER, TRADE_ERROR),
+        '-1021': (INVALID_ORDER, TRADE_ERROR),
+        '-1022': (AUTHENTICATION, GENERAL_ERROR),
+        '-1023': (INVALID_ORDER, TRADE_ERROR),
+        '-1099': (OPERATION_FAILED, TRADE_ERROR),
+        '-1100': (INVALID_ORDER, TRADE_ERROR),
+        '-1101': (INVALID_ORDER, TRADE_ERROR),
+        '-1102': (INVALID_ORDER, TRADE_ERROR),
+        '-1103': (INVALID_ORDER, TRADE_ERROR),
+        '-1104': (INVALID_ORDER, TRADE_ERROR),
+        '-1105': (INVALID_ORDER, TRADE_ERROR),
+        '-1106': (INVALID_ORDER, TRADE_ERROR),
+        '-1108': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1109': (INVALID_ORDER, TRADE_ERROR),
+        '-1110': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1111': (INVALID_ORDER, TRADE_ERROR),
+        '-1112': (OPERATION_FAILED, TRADE_ERROR),
+        '-1113': (INVALID_ORDER, TRADE_ERROR),
+        '-1114': (INVALID_ORDER, TRADE_ERROR),
+        '-1115': (INVALID_ORDER, TRADE_ERROR),
+        '-1116': (INVALID_ORDER, TRADE_ERROR),
+        '-1117': (INVALID_ORDER, TRADE_ERROR),
+        '-1118': (INVALID_ORDER, TRADE_ERROR),
+        '-1119': (INVALID_ORDER, TRADE_ERROR),
+        '-1120': (INVALID_ORDER, TRADE_ERROR),
+        '-1121': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1122': (INVALID_ORDER, TRADE_ERROR),
+        '-1125': (AUTHENTICATION, GENERAL_ERROR),
+        '-1126': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1127': (INVALID_ORDER, TRADE_ERROR),
+        '-1128': (INVALID_ORDER, TRADE_ERROR),
+        '-1129': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1130': (INVALID_ORDER, TRADE_ERROR),
+        '-1131': (INVALID_ORDER, TRADE_ERROR),
+        '-1134': (INVALID_ORDER, TRADE_ERROR),
+        '-1135': (INVALID_ORDER, TRADE_ERROR),
+        '-1136': (INVALID_ORDER, TRADE_ERROR),
+        '-1145': (INVALID_ORDER, TRADE_ERROR),
+        '-1151': (INVALID_ORDER, TRADE_ERROR),
+        '-13003': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-13007': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-18005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-2008': (AUTHENTICATION, GENERAL_ERROR),
+        '-2010': (INVALID_ORDER, TRADE_ERROR),
+        '-2011': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2012': (OPERATION_FAILED, TRADE_ERROR),
+        '-20121': (BAD_SYMBOL, GENERAL_ERROR),
+        '-20124': (INVALID_ORDER, TRADE_ERROR),
+        '-2013': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-20130': (INVALID_ORDER, TRADE_ERROR),
+        '-20132': (INVALID_ORDER, TRADE_ERROR),
+        '-2014': (AUTHENTICATION, GENERAL_ERROR),
+        '-2015': (AUTHENTICATION, GENERAL_ERROR),
+        '-2016': (OPERATION_FAILED, TRADE_ERROR),
+        '-2017': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-2018': (OPERATION_FAILED, TRADE_ERROR),
+        '-2019': (OPERATION_FAILED, TRADE_ERROR),
+        '-20194': (INVALID_ORDER, TRADE_ERROR),
+        '-20195': (INVALID_ORDER, TRADE_ERROR),
+        '-20196': (INVALID_ORDER, TRADE_ERROR),
+        '-2020': (OPERATION_FAILED, TRADE_ERROR),
+        '-20204': (INVALID_ORDER, TRADE_ERROR),
+        '-2022': (INVALID_ORDER, TRADE_ERROR),
+        '-2023': (OPERATION_FAILED, TRADE_ERROR),
+        '-2024': (INVALID_ORDER, TRADE_ERROR),
+        '-2026': (INVALID_ORDER, TRADE_ERROR),
+        '-2027': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-21001': (INVALID_ORDER, TRADE_ERROR),
+        '-21002': (INVALID_ORDER, TRADE_ERROR),
+        '-21005': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-21006': (OPERATION_FAILED, TRADE_ERROR),
+        '-21007': (OPERATION_FAILED, TRADE_ERROR),
+        '-3000': (OPERATION_FAILED, TRADE_ERROR),
+        '-3001': (AUTHENTICATION, GENERAL_ERROR),
+        '-3002': (BAD_SYMBOL, GENERAL_ERROR),
+        '-3003': (INVALID_ORDER, TRADE_ERROR),
+        '-3005': (INVALID_ORDER, TRADE_ERROR),
+        '-3006': (INVALID_ORDER, TRADE_ERROR),
+        '-3007': (OPERATION_FAILED, TRADE_ERROR),
+        '-3008': (INVALID_ORDER, TRADE_ERROR),
+        '-3010': (INVALID_ORDER, TRADE_ERROR),
+        '-3011': (INVALID_ORDER, TRADE_ERROR),
+        '-3013': (INVALID_ORDER, TRADE_ERROR),
+        '-3014': (AUTHENTICATION, GENERAL_ERROR),
+        '-3015': (INVALID_ORDER, TRADE_ERROR),
+        '-3016': (INVALID_ORDER, TRADE_ERROR),
+        '-3018': (AUTHENTICATION, GENERAL_ERROR),
+        '-3019': (AUTHENTICATION, GENERAL_ERROR),
+        '-3020': (INVALID_ORDER, TRADE_ERROR),
+        '-3021': (INVALID_ORDER, TRADE_ERROR),
+        '-3022': (AUTHENTICATION, GENERAL_ERROR),
+        '-3025': (INVALID_ORDER, TRADE_ERROR),
+        '-3026': (INVALID_ORDER, TRADE_ERROR),
+        '-3027': (BAD_SYMBOL, GENERAL_ERROR),
+        '-3028': (BAD_SYMBOL, GENERAL_ERROR),
+        '-3029': (OPERATION_FAILED, TRADE_ERROR),
+        '-3036': (AUTHENTICATION, GENERAL_ERROR),
+        '-3037': (OPERATION_FAILED, TRADE_ERROR),
+        '-3038': (INVALID_ORDER, TRADE_ERROR),
+        '-3041': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3042': (INVALID_ORDER, TRADE_ERROR),
+        '-3043': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-3044': (OPERATION_FAILED, TRADE_ERROR),
+        '-32603': (INVALID_ORDER, TRADE_ERROR),
+        '-3999': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4000': (INVALID_ORDER, TRADE_ERROR),
+        '-4001': (INVALID_ORDER, TRADE_ERROR),
+        '-4002': (INVALID_ORDER, TRADE_ERROR),
+        '-4003': (INVALID_ORDER, TRADE_ERROR),
+        '-4004': (INVALID_ORDER, TRADE_ERROR),
+        '-4005': (INVALID_ORDER, TRADE_ERROR),
+        '-4006': (INVALID_ORDER, TRADE_ERROR),
+        '-4007': (INVALID_ORDER, TRADE_ERROR),
+        '-4008': (INVALID_ORDER, TRADE_ERROR),
+        '-4009': (INVALID_ORDER, TRADE_ERROR),
+        '-4010': (INVALID_ORDER, TRADE_ERROR),
+        '-4011': (INVALID_ORDER, TRADE_ERROR),
+        '-4012': (INVALID_ORDER, TRADE_ERROR),
+        '-4013': (INVALID_ORDER, TRADE_ERROR),
+        '-4014': (INVALID_ORDER, TRADE_ERROR),
+        '-4015': (INVALID_ORDER, TRADE_ERROR),
+        '-4016': (INVALID_ORDER, TRADE_ERROR),
+        '-4017': (INVALID_ORDER, TRADE_ERROR),
+        '-4018': (INVALID_ORDER, TRADE_ERROR),
+        '-4019': (INVALID_ORDER, TRADE_ERROR),
+        '-4020': (INVALID_ORDER, TRADE_ERROR),
+        '-4021': (INVALID_ORDER, TRADE_ERROR),
+        '-4022': (INVALID_ORDER, TRADE_ERROR),
+        '-4023': (INVALID_ORDER, TRADE_ERROR),
+        '-4024': (INVALID_ORDER, TRADE_ERROR),
+        '-4025': (INVALID_ORDER, TRADE_ERROR),
+        '-4026': (INVALID_ORDER, TRADE_ERROR),
+        '-4027': (INVALID_ORDER, TRADE_ERROR),
+        '-4028': (INVALID_ORDER, TRADE_ERROR),
+        '-4029': (INVALID_ORDER, TRADE_ERROR),
+        '-4030': (INVALID_ORDER, TRADE_ERROR),
+        '-4031': (INVALID_ORDER, TRADE_ERROR),
+        '-4032': (INVALID_ORDER, TRADE_ERROR),
+        '-4033': (INVALID_ORDER, TRADE_ERROR),
+        '-4035': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4036': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4037': (OPERATION_FAILED, TRADE_ERROR),
+        '-4038': (OPERATION_FAILED, TRADE_ERROR),
+        '-4039': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4041': (OPERATION_FAILED, TRADE_ERROR),
+        '-4044': (INVALID_ORDER, TRADE_ERROR),
+        '-4045': (INVALID_ORDER, TRADE_ERROR),
+        '-4046': (INVALID_ORDER, TRADE_ERROR),
+        '-4047': (INVALID_ORDER, TRADE_ERROR),
+        '-4048': (INVALID_ORDER, TRADE_ERROR),
+        '-4049': (INVALID_ORDER, TRADE_ERROR),
+        '-4050': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-4051': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-4052': (INVALID_ORDER, TRADE_ERROR),
+        '-4053': (INVALID_ORDER, TRADE_ERROR),
+        '-4054': (INVALID_ORDER, TRADE_ERROR),
+        '-4055': (INVALID_ORDER, TRADE_ERROR),
+        '-4056': (AUTHENTICATION, GENERAL_ERROR),
+        '-4057': (AUTHENTICATION, GENERAL_ERROR),
+        '-4058': (INVALID_ORDER, TRADE_ERROR),
+        '-4059': (INVALID_ORDER, TRADE_ERROR),
+        '-4060': (INVALID_ORDER, TRADE_ERROR),
+        '-4061': (INVALID_ORDER, TRADE_ERROR),
+        '-4062': (INVALID_ORDER, TRADE_ERROR),
+        '-4063': (INVALID_ORDER, TRADE_ERROR),
+        '-4064': (INVALID_ORDER, TRADE_ERROR),
+        '-4065': (INVALID_ORDER, TRADE_ERROR),
+        '-4066': (INVALID_ORDER, TRADE_ERROR),
+        '-4067': (INVALID_ORDER, TRADE_ERROR),
+        '-4068': (INVALID_ORDER, TRADE_ERROR),
+        '-4069': (INVALID_ORDER, TRADE_ERROR),
+        '-4070': (INVALID_ORDER, TRADE_ERROR),
+        '-4071': (INVALID_ORDER, TRADE_ERROR),
+        '-4073': (INVALID_ORDER, TRADE_ERROR),
+        '-4074': (INVALID_ORDER, TRADE_ERROR),
+        '-4075': (INVALID_ORDER, TRADE_ERROR),
+        '-4078': (OPERATION_FAILED, TRADE_ERROR),
+        '-4079': (INVALID_ORDER, TRADE_ERROR),
+        '-4080': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4081': (INVALID_ORDER, TRADE_ERROR),
+        '-4082': (INVALID_ORDER, TRADE_ERROR),
+        '-4083': (INVALID_ORDER, TRADE_ERROR),
+        '-4084': (INVALID_ORDER, TRADE_ERROR),
+        '-4085': (INVALID_ORDER, TRADE_ERROR),
+        '-4086': (INVALID_ORDER, TRADE_ERROR),
+        '-4087': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4088': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4089': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4090': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4104': (INVALID_ORDER, TRADE_ERROR),
+        '-4110': (INVALID_ORDER, TRADE_ERROR),
+        '-4111': (INVALID_ORDER, TRADE_ERROR),
+        '-4114': (INVALID_ORDER, TRADE_ERROR),
+        '-4115': (INVALID_ORDER, TRADE_ERROR),
+        '-4116': (INVALID_ORDER, TRADE_ERROR),
+        '-4120': (INVALID_ORDER, TRADE_ERROR),
+        '-4135': (INVALID_ORDER, TRADE_ERROR),
+        '-4136': (INVALID_ORDER, TRADE_ERROR),
+        '-4137': (INVALID_ORDER, TRADE_ERROR),
+        '-4138': (INVALID_ORDER, TRADE_ERROR),
+        '-4139': (INVALID_ORDER, TRADE_ERROR),
+        '-4140': (INVALID_ORDER, TRADE_ERROR),
+        '-4141': (INVALID_ORDER, TRADE_ERROR),
+        '-4144': (BAD_SYMBOL, GENERAL_ERROR),
+        '-4151': (INVALID_ORDER, TRADE_ERROR),
+        '-4152': (INVALID_ORDER, TRADE_ERROR),
+        '-4154': (INVALID_ORDER, TRADE_ERROR),
+        '-4155': (INVALID_ORDER, TRADE_ERROR),
+        '-4164': (INVALID_ORDER, TRADE_ERROR),
+        '-4165': (INVALID_ORDER, TRADE_ERROR),
+        '-4167': (INVALID_ORDER, TRADE_ERROR),
+        '-4168': (INVALID_ORDER, TRADE_ERROR),
+        '-4178': (INVALID_ORDER, TRADE_ERROR),
+        '-4183': (INVALID_ORDER, TRADE_ERROR),
+        '-4184': (INVALID_ORDER, TRADE_ERROR),
+        '-4188': (INVALID_ORDER, TRADE_ERROR),
+        '-4192': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4194': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4195': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4196': (INVALID_ORDER, TRADE_ERROR),
+        '-4199': (INVALID_ORDER, TRADE_ERROR),
+        '-4200': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4201': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4202': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4203': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4205': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4206': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4210': (INVALID_ORDER, TRADE_ERROR),
+        '-4211': (INVALID_ORDER, TRADE_ERROR),
+        '-4400': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4401': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4402': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4403': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-4408': (INVALID_ORDER, TRADE_ERROR),
+        '-5001': (INVALID_ORDER, TRADE_ERROR),
+        '-5002': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-5003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-5007': (INVALID_ORDER, TRADE_ERROR),
+        '-5009': (BAD_SYMBOL, GENERAL_ERROR),
+        '-5010': (OPERATION_FAILED, TRADE_ERROR),
+        '-5011': (INVALID_ORDER, TRADE_ERROR),
+        '-5012': (OPERATION_FAILED, TRADE_ERROR),
+        '-5013': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-5021': (INVALID_ORDER, TRADE_ERROR),
+        '-5022': (INVALID_ORDER, TRADE_ERROR),
+        '-5028': (OPERATION_FAILED, TRADE_ERROR),
+        '-5037': (INVALID_ORDER, TRADE_ERROR),
+        '-5038': (INVALID_ORDER, TRADE_ERROR),
+        '-5039': (INVALID_ORDER, TRADE_ERROR),
+        '-5040': (INVALID_ORDER, TRADE_ERROR),
+        '-5041': (OPERATION_FAILED, TRADE_ERROR),
+        '-5047': (INVALID_ORDER, TRADE_ERROR),
+        '-6001': (BAD_SYMBOL, GENERAL_ERROR),
+        '-6003': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-6004': (INVALID_ORDER, TRADE_ERROR),
+        '-6005': (INVALID_ORDER, TRADE_ERROR),
+        '-6006': (INVALID_ORDER, TRADE_ERROR),
+        '-6012': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-6015': (INVALID_ORDER, TRADE_ERROR),
+        '-6016': (INVALID_ORDER, TRADE_ERROR),
+        '-6017': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-6018': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-6020': (INVALID_ORDER, TRADE_ERROR),
+        '-7001': (INVALID_ORDER, TRADE_ERROR),
+        '-7002': (INVALID_ORDER, TRADE_ERROR),
+        '100001003': (AUTHENTICATION, GENERAL_ERROR),
+        '200003903': (AUTHENTICATION, GENERAL_ERROR),
+        '400002': (INVALID_ORDER, TRADE_ERROR),
+        'Account has insufficient balance for requested action.': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'API key does not exist': (AUTHENTICATION, GENERAL_ERROR),
+        'has no operation privilege': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Limit orders require GTC for this phase.': (INVALID_ORDER, TRADE_ERROR),
+        'MAX_POSITION': (INVALID_ORDER, TRADE_ERROR),
+        'PERCENT_PRICE_BY_SIDE': (INVALID_ORDER, TRADE_ERROR),
+        'Rest API trading is not enabled.': (PERMISSION_DENIED, GENERAL_ERROR),
+        'System abnormality': (OPERATION_FAILED, TRADE_ERROR),
+        'This account may not place or cancel orders.': (PERMISSION_DENIED, GENERAL_ERROR),
+        'This action is disabled on this account.': (AUTHENTICATION, GENERAL_ERROR),
+        'This order type is not possible': (INVALID_ORDER, TRADE_ERROR),
+        'This symbol is not permitted for this account.': (PERMISSION_DENIED, GENERAL_ERROR),
+        'This symbol is restricted for this account.': (PERMISSION_DENIED, GENERAL_ERROR),
+        'You are not authorized to execute this request.': (PERMISSION_DENIED, GENERAL_ERROR),
+},
+}
+
 class BinanceSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -42,6 +393,13 @@ class BinanceSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -94,77 +452,76 @@ class BinanceSpotSdk(Base):
             print(f"{message}")
 
     
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            if "insufficient balance" in err:
-                return self.skip_message
-            if "min notional" in err:
-                return self.skip_message
-            if "lot size" in err:
-                return self.skip_message
-            if "price out of bounds" in err:
-                return self.skip_message
-
-        elif func == 'get_my_trades':
-            None
-        elif func == 'get_market_trades':
-            None
-        elif func == 'get_klines':
-            None
-        elif func == 'get_symbol_details':
-            None
-        elif func == 'get_tickers':
-            None
-        elif func == 'get_account_wallet':
-            None
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'cancel_order':
-            err = str(error).lower()
-            if "order does not exist" in err:
-                return self.skip_message
-            if "unknown order" in err:
-                return self.skip_message
-        elif func == 'cancel_orders':
-            err = str(error).lower()
-            if "order does not exist" in err:
-                return self.skip_message
-            if "unknown order" in err:
-                return self.skip_message
-        elif func == 'get_order':
-            None
-        elif func == 'get_open_orders':
-            None
-        elif func == 'get_history_orders':
-            None
-        elif func == 'batch_place_orders':
-            None
-        elif func == 'total_assets':
-            None
-        elif func == 'open_buy_skip_existing':
-            None
-        elif func == 'open_sell_skip_existing':
-            None
-        elif func == 'cancel_side_orders':
-            None
-            
-        # Error internet should sleep 
-        if self.debug==False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             if "insufficient balance" in err:
+#                 return self.skip_message
+#             if "min notional" in err:
+#                 return self.skip_message
+#             if "lot size" in err:
+#                 return self.skip_message
+#             if "price out of bounds" in err:
+#                 return self.skip_message
+#
+#         elif func == 'get_my_trades':
+#             None
+#         elif func == 'get_market_trades':
+#             None
+#         elif func == 'get_klines':
+#             None
+#         elif func == 'get_symbol_details':
+#             None
+#         elif func == 'get_tickers':
+#             None
+#         elif func == 'get_account_wallet':
+#             None
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'cancel_order':
+#             err = str(error).lower()
+#             if "order does not exist" in err:
+#                 return self.skip_message
+#             if "unknown order" in err:
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             err = str(error).lower()
+#             if "order does not exist" in err:
+#                 return self.skip_message
+#             if "unknown order" in err:
+#                 return self.skip_message
+#         elif func == 'get_order':
+#             None
+#         elif func == 'get_open_orders':
+#             None
+#         elif func == 'get_history_orders':
+#             None
+#         elif func == 'batch_place_orders':
+#             None
+#         elif func == 'total_assets':
+#             None
+#         elif func == 'open_buy_skip_existing':
+#             None
+#         elif func == 'open_sell_skip_existing':
+#             None
+#         elif func == 'cancel_side_orders':
+#             None
+#
+#         # Error internet should sleep 
+#         if self.debug==False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
     def get_bid_ask(self, symbol, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -412,7 +769,7 @@ class BinanceSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1051,3 +1408,5 @@ if __name__ == "__main__":
     print (orderbook)
 
     print (spot_client.get_price("BTCUSDT"))
+
+BinanceSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

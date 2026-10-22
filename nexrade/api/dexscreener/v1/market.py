@@ -1,6 +1,8 @@
 import requests
 from typing import Any, Dict, List, Optional
 
+import pyureq
+
 # DexScreener has no public "list chains" endpoint, so the served chainIds are
 # kept as a static constant. Harvested live from /latest/dex/search across
 # several queries (solana, base, bsc, ethereum, arbitrum, ...). NOT exhaustive —
@@ -43,6 +45,9 @@ class DexScreenerApi:
         self.timeout = timeout
         self.proxies = proxies or {}
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
 
     # ── Internal ──────────────────────────────────────────────────────────────
@@ -67,7 +72,10 @@ class DexScreenerApi:
         }
         if self.proxies:
             kwargs['proxies'] = self.proxies
-        response = self.scraping.request(method, url, **kwargs)
+        # Authenticated reads (API key present) ride the pyureq session;
+        # public reads stay on the configurable transport.
+        transport = self.session if self.api_key else self.scraping
+        response = transport.request(method, url, **kwargs)
         try:
             return response.json()
         except Exception:

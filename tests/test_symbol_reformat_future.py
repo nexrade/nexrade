@@ -128,7 +128,7 @@ def test_poloniex_reformat_symbol_empty(poloniex):
 def test_poloniex_ticker_symbols_are_canonical(poloniex):
     """``clean_symbol`` alone would yield BTCUSDTPERP; unified schema wants
     BTCUSDT so cross-exchange lookups match. Live call — skips offline."""
-    rows = poloniex.get_ticker_normalize()
+    rows = poloniex.get_tickers_normalize()
     if not isinstance(rows, list) or not rows:
         import pytest
         pytest.skip("poloniex tickers unavailable")

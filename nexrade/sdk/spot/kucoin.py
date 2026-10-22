@@ -17,6 +17,8 @@ from nexrade.api.kucoin import KuCoinApi
 from nexrade.utils import common
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -31,6 +33,143 @@ _TIMEFRAME_SECONDS = {
     '1m': 60, '3m': 180, '5m': 300, '15m': 900, '30m': 1800,
     '1h': 3600, '2h': 7200, '4h': 14400, '6h': 21600, '8h': 28800, '12h': 43200,
     '1d': 86400, '1w': 604800, '1M': 2592000,
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'Balance insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Failed to cancel': (OPERATION_FAILED, CANCEL_ERROR),
+        'INSUFFICIENT_BALANCE': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INVALID_PARAM_VALUE': (OPERATION_FAILED, TRADE_ERROR),
+        'Order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Order size below the minimum requirement': (INVALID_COST, TRADE_ERROR),
+        'order_not_exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Unsupported trading pair.': (BAD_SYMBOL, GENERAL_ERROR),
+            # derived labels (skip on match):
+        '100001': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '100004': (INVALID_ORDER, TRADE_ERROR),
+        '101030': (PERMISSION_DENIED, GENERAL_ERROR),
+        '103000': (INVALID_ORDER, TRADE_ERROR),
+        '112010': (PERMISSION_DENIED, GENERAL_ERROR),
+        '126001': (NOT_SUPPORTED, GENERAL_ERROR),
+        '126003': (INVALID_ORDER, TRADE_ERROR),
+        '126005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '126013': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '126021': (NOT_SUPPORTED, GENERAL_ERROR),
+        '126022': (INVALID_ORDER, TRADE_ERROR),
+        '126027': (INVALID_ORDER, TRADE_ERROR),
+        '126028': (INVALID_ORDER, TRADE_ERROR),
+        '126029': (INVALID_ORDER, TRADE_ERROR),
+        '126030': (INVALID_ORDER, TRADE_ERROR),
+        '126033': (INVALID_ORDER, TRADE_ERROR),
+        '126034': (INVALID_ORDER, TRADE_ERROR),
+        '126036': (INVALID_ORDER, TRADE_ERROR),
+        '126043': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '126044': (INVALID_ORDER, TRADE_ERROR),
+        '126045': (NOT_SUPPORTED, GENERAL_ERROR),
+        '126046': (NOT_SUPPORTED, GENERAL_ERROR),
+        '126047': (PERMISSION_DENIED, GENERAL_ERROR),
+        '126048': (PERMISSION_DENIED, GENERAL_ERROR),
+        '130101': (INVALID_ORDER, TRADE_ERROR),
+        '130103': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '130105': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '130106': (NOT_SUPPORTED, GENERAL_ERROR),
+        '130108': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '130201': (PERMISSION_DENIED, GENERAL_ERROR),
+        '130203': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '130204': (INVALID_ORDER, TRADE_ERROR),
+        '130301': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '130302': (PERMISSION_DENIED, GENERAL_ERROR),
+        '130303': (NOT_SUPPORTED, GENERAL_ERROR),
+        '130304': (NOT_SUPPORTED, GENERAL_ERROR),
+        '130305': (NOT_SUPPORTED, GENERAL_ERROR),
+        '130306': (NOT_SUPPORTED, GENERAL_ERROR),
+        '130307': (NOT_SUPPORTED, GENERAL_ERROR),
+        '130308': (INVALID_ORDER, TRADE_ERROR),
+        '130309': (INVALID_ORDER, TRADE_ERROR),
+        '130311': (INVALID_ORDER, TRADE_ERROR),
+        '130312': (INVALID_ORDER, TRADE_ERROR),
+        '130313': (INVALID_ORDER, TRADE_ERROR),
+        '130314': (INVALID_ORDER, TRADE_ERROR),
+        '130315': (NOT_SUPPORTED, GENERAL_ERROR),
+        '200004': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '210014': (INVALID_ORDER, TRADE_ERROR),
+        '210021': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '230003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '260100': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '300000': (INVALID_ORDER, TRADE_ERROR),
+        '300003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '300009': (INVALID_ORDER, TRADE_ERROR),
+        '300011': (INVALID_ORDER, TRADE_ERROR),
+        '300012': (INVALID_ORDER, TRADE_ERROR),
+        '330005': (INVALID_ORDER, TRADE_ERROR),
+        '330008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '330012': (INVALID_ORDER, TRADE_ERROR),
+        '400': (INVALID_ORDER, TRADE_ERROR),
+        '400000': (BAD_SYMBOL, GENERAL_ERROR),
+        '400001': (AUTHENTICATION, GENERAL_ERROR),
+        '400003': (AUTHENTICATION, GENERAL_ERROR),
+        '400004': (AUTHENTICATION, GENERAL_ERROR),
+        '400005': (AUTHENTICATION, GENERAL_ERROR),
+        '400006': (AUTHENTICATION, GENERAL_ERROR),
+        '400007': (AUTHENTICATION, GENERAL_ERROR),
+        '400008': (NOT_SUPPORTED, GENERAL_ERROR),
+        '400100': (INVALID_ORDER, TRADE_ERROR),
+        '400200': (INVALID_ORDER, TRADE_ERROR),
+        '400303': (PERMISSION_DENIED, GENERAL_ERROR),
+        '400330': (INVALID_ORDER, TRADE_ERROR),
+        '400350': (INVALID_ORDER, TRADE_ERROR),
+        '400370': (INVALID_ORDER, TRADE_ERROR),
+        '400400': (INVALID_ORDER, TRADE_ERROR),
+        '400401': (AUTHENTICATION, GENERAL_ERROR),
+        '400600': (BAD_SYMBOL, GENERAL_ERROR),
+        '400760': (INVALID_ORDER, TRADE_ERROR),
+        '401': (AUTHENTICATION, GENERAL_ERROR),
+        '401000': (INVALID_ORDER, TRADE_ERROR),
+        '403': (NOT_SUPPORTED, GENERAL_ERROR),
+        '404': (NOT_SUPPORTED, GENERAL_ERROR),
+        '404000': (NOT_SUPPORTED, GENERAL_ERROR),
+        '405': (NOT_SUPPORTED, GENERAL_ERROR),
+        '408000': (INVALID_ORDER, TRADE_ERROR),
+        '411100': (AUTHENTICATION, GENERAL_ERROR),
+        '415': (NOT_SUPPORTED, GENERAL_ERROR),
+        '415000': (INVALID_ORDER, TRADE_ERROR),
+        '600100': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '600101': (INVALID_ORDER, TRADE_ERROR),
+        '900014': (INVALID_ORDER, TRADE_ERROR),
+        'not in the given range!': (INVALID_ORDER, TRADE_ERROR),
+        'order not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Order not exist or not allow to be cancelled': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'order not exist.': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Order size below the minimum requirement.': (INVALID_ORDER, TRADE_ERROR),
+        'Order size increment invalid.': (INVALID_ORDER, TRADE_ERROR),
+        'order_not_exist_or_not_allow_to_cancel': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'pageSize should not greater than 500': (INVALID_ORDER, TRADE_ERROR),
+        'Position does not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'recAccountType not in the given range': (INVALID_ORDER, TRADE_ERROR),
+        'require more permission': (PERMISSION_DENIED, GENERAL_ERROR),
+        'The amount increment is invalid.': (INVALID_ORDER, TRADE_ERROR),
+        'The order does not exist.': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'The quantity is below the minimum requirement.': (INVALID_ORDER, TRADE_ERROR),
+        'Unsuccessful! Exceeded the max. funds out-transfer limit': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+},
 }
 
 class KuCoinSpotSdk(Base):
@@ -49,6 +188,13 @@ class KuCoinSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -95,70 +241,69 @@ class KuCoinSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'place_order' or  func == 'batch_place_orders':
-            if "INSUFFICIENT_BALANCE" in str(error):
-                return self.skip_message
-            if "INVALID_PARAM_VALUE" in str(error):
-                return self.skip_message
-            
-            if "Balance insufficient" in str(error):
-                return self.skip_message
-            if "Order size below the minimum requirement" in str(error):
-                return self.skip_message
-        elif func == 'get_my_trades':
-            None
-        elif func == 'get_market_trades':
-            None
-        elif func == 'get_klines':
-            if  "Unsupported trading pair."   in str(error):
-                return self.skip_message
-            None
-        elif func == 'get_symbol_details':
-            None
-        elif func == 'get_tickers':
-            None
-        elif func == 'get_account_wallet':
-            None
-        elif func == 'get_balance':
-            return 0,0
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            if 'Failed to cancel' in str(error):
-                return self.skip_message
-            if "Order not found" in str(error):
-                return self.skip_message
-            if "order_not_exist" in str(error):
-                return self.skip_message
-
-       
-        elif func == 'get_order':
-            None
-        elif func == 'get_open_orders':
-            None
-        elif func == 'get_history_orders':
-            None
-       
-        elif func == 'open_buy_skip_existing':
-            None
-        elif func == 'open_sell_skip_existing':
-            None
-        
-        # Sleep for network errors
-        if self.debug==False:
-            sleep(random.randint(self.error_waiting, self.error_waiting*2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'place_order' or  func == 'batch_place_orders':
+#             if "INSUFFICIENT_BALANCE" in str(error):
+#                 return self.skip_message
+#             if "INVALID_PARAM_VALUE" in str(error):
+#                 return self.skip_message
+#
+#             if "Balance insufficient" in str(error):
+#                 return self.skip_message
+#             if "Order size below the minimum requirement" in str(error):
+#                 return self.skip_message
+#         elif func == 'get_my_trades':
+#             None
+#         elif func == 'get_market_trades':
+#             None
+#         elif func == 'get_klines':
+#             if  "Unsupported trading pair."   in str(error):
+#                 return self.skip_message
+#             None
+#         elif func == 'get_symbol_details':
+#             None
+#         elif func == 'get_tickers':
+#             None
+#         elif func == 'get_account_wallet':
+#             None
+#         elif func == 'get_balance':
+#             return 0,0
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             if 'Failed to cancel' in str(error):
+#                 return self.skip_message
+#             if "Order not found" in str(error):
+#                 return self.skip_message
+#             if "order_not_exist" in str(error):
+#                 return self.skip_message
+#
+#
+#         elif func == 'get_order':
+#             None
+#         elif func == 'get_open_orders':
+#             None
+#         elif func == 'get_history_orders':
+#             None
+#
+#         elif func == 'open_buy_skip_existing':
+#             None
+#         elif func == 'open_sell_skip_existing':
+#             None
+#
+#         # Sleep for network errors
+#         if self.debug==False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting*2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Convert symbol format to KuCoin standard (with hyphen)"""
         if not symbol:
@@ -731,7 +876,7 @@ self._user_key(''),
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1115,8 +1260,9 @@ if __name__ == "__main__":
     import numpy as np
     
     import json
+    import orjson
     env_account='KUCOIN_MAIN'
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])[env_account]
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])[env_account]
     spot_client =KuCoinSpotSdk({
         'api_key':  account_api['API_KEY'],
         'secret': account_api['API_SECRET'],
@@ -1130,3 +1276,5 @@ if __name__ == "__main__":
     # print (orderbook)
     # print (spot_client.get_orderbook('HOLDUSDT'))
     # print (spot_client.get_precision('HOLDUSDT'))
+
+KuCoinSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

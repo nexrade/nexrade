@@ -12,7 +12,14 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 import json
+import orjson
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import (
+    INSUFFICIENT_FUNDS, INVALID_ORDER, INVALID_ORDER_TYPE, INVALID_COST, INVALID_SIZE,
+    BAD_SYMBOL, ORDER_NOT_FOUND, OPERATION_FAILED, RATE_LIMIT_EXCEEDED,
+    RISK_LIMIT_EXCEEDED, PERMISSION_DENIED, AUTHENTICATION, NOT_SUPPORTED,
+    TRADE_ERROR, CANCEL_ERROR, GENERAL_ERROR,
+)
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.mexc import MexcSpotApi
 from nexrade.utils import common
@@ -25,6 +32,145 @@ _TIMEFRAME_MAP = {
     '1h': '60m', '4h': '4h', '8h': '8h',
     '1d': '1d', '1w': '1W', '1M': '1M',
 }
+
+EXCHANGE_INFO = {
+    'exchange': 'mexc',
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    'exceptions': {
+        # Balance / position
+        'insufficient position':         (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'oversold':                     (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        # Numeric codes (token-anchored) -- see MEXC spot v3 error table
+        '30000':                       (OPERATION_FAILED, TRADE_ERROR),  # suspended transaction for the symbol
+        '30001':                       (INVALID_ORDER, TRADE_ERROR),      # transaction direction not allowed
+        '30002':                       (INVALID_COST, TRADE_ERROR),       # min transaction volume
+        '30003':                       (INVALID_SIZE, TRADE_ERROR),       # max transaction volume
+        '30004':                       (INSUFFICIENT_FUNDS, TRADE_ERROR), # insufficient position
+        '30005':                       (INSUFFICIENT_FUNDS, TRADE_ERROR), # oversold
+        '30016':                       (NOT_SUPPORTED, TRADE_ERROR),      # trading disabled
+        '30018':                       (NOT_SUPPORTED, TRADE_ERROR),      # market order disabled
+        '30019':                       (NOT_SUPPORTED, TRADE_ERROR),      # api market order disabled
+        '30020':                       (PERMISSION_DENIED, GENERAL_ERROR),# no permission for the symbol
+        '30026':                       (INVALID_ORDER, CANCEL_ERROR),     # invalid order ids
+        '30027':                       (OPERATION_FAILED, TRADE_ERROR),   # max position, buying suspended
+        '30028':                       (OPERATION_FAILED, TRADE_ERROR),   # risk control, selling suspended
+        '30029':                       (OPERATION_FAILED, TRADE_ERROR),   # max order limit
+        '30032':                       (RISK_LIMIT_EXCEEDED, TRADE_ERROR),# max position
+        '30041':                       (INVALID_ORDER_TYPE, TRADE_ERROR), # order type cannot place
+        '3109':                        (OPERATION_FAILED, TRADE_ERROR),   # legacy code (kept from original handler)
+        '404':                         (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2011':                       (ORDER_NOT_FOUND, CANCEL_ERROR),   # unknown order sent
+        '401':                         (AUTHENTICATION, GENERAL_ERROR),  # no authority
+        '429':                         (RATE_LIMIT_EXCEEDED, GENERAL_ERROR), # too many requests
+        '602':                         (AUTHENTICATION, GENERAL_ERROR),  # signature verification failed
+        '700001':                      (AUTHENTICATION, GENERAL_ERROR),  # api-key format invalid
+        '700002':                      (AUTHENTICATION, GENERAL_ERROR),  # signature invalid
+        '700004':                      (INVALID_ORDER, CANCEL_ERROR),    # order id required
+        '700006':                      (PERMISSION_DENIED, GENERAL_ERROR),# ip not whitelisted
+        '700007':                      (PERMISSION_DENIED, GENERAL_ERROR),# endpoint permission
+        '70011':                       (PERMISSION_DENIED, GENERAL_ERROR),# apikey trade ban
+        '60005':                       (PERMISSION_DENIED, GENERAL_ERROR),# account abnormal
+        '10007':                       (BAD_SYMBOL, GENERAL_ERROR),      # bad symbol
+        # Text keys
+        'order not found':             (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'invalid symbol':              (BAD_SYMBOL, GENERAL_ERROR),
+        'rate_limit_exceeded':         (RATE_LIMIT_EXCEEDED, GENERAL_ERROR),
+        "'_http_status': 401":         (AUTHENTICATION, GENERAL_ERROR),
+            # derived labels (skip on match):
+        '-1121': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1128': (INVALID_ORDER, TRADE_ERROR),
+        '1000': (AUTHENTICATION, GENERAL_ERROR),
+        '10001': (AUTHENTICATION, GENERAL_ERROR),
+        '1001': (BAD_SYMBOL, GENERAL_ERROR),
+        '10015': (INVALID_ORDER, TRADE_ERROR),
+        '1002': (INVALID_ORDER, TRADE_ERROR),
+        '10072': (INVALID_ORDER, TRADE_ERROR),
+        '10073': (INVALID_ORDER, TRADE_ERROR),
+        '10095': (INVALID_ORDER, TRADE_ERROR),
+        '10096': (INVALID_ORDER, TRADE_ERROR),
+        '10097': (INVALID_ORDER, TRADE_ERROR),
+        '10098': (INVALID_ORDER, TRADE_ERROR),
+        '10099': (INVALID_ORDER, TRADE_ERROR),
+        '10100': (INVALID_ORDER, TRADE_ERROR),
+        '10101': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '10102': (INVALID_ORDER, TRADE_ERROR),
+        '10200': (INVALID_ORDER, TRADE_ERROR),
+        '10201': (INVALID_ORDER, TRADE_ERROR),
+        '10202': (INVALID_ORDER, TRADE_ERROR),
+        '10206': (INVALID_ORDER, TRADE_ERROR),
+        '10211': (INVALID_ORDER, TRADE_ERROR),
+        '10212': (INVALID_ORDER, TRADE_ERROR),
+        '10222': (INVALID_ORDER, TRADE_ERROR),
+        '10232': (INVALID_ORDER, TRADE_ERROR),
+        '10268': (INVALID_ORDER, TRADE_ERROR),
+        '140001': (INVALID_ORDER, TRADE_ERROR),
+        '140002': (AUTHENTICATION, GENERAL_ERROR),
+        '2003': (INVALID_ORDER, TRADE_ERROR),
+        '2005': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '2009': (INVALID_ORDER, TRADE_ERROR),
+        '2011': (INVALID_ORDER, TRADE_ERROR),
+        '22222': (INVALID_ORDER, TRADE_ERROR),
+        '30010': (INVALID_ORDER, TRADE_ERROR),
+        '30014': (INVALID_ORDER, TRADE_ERROR),
+        '30021': (INVALID_ORDER, TRADE_ERROR),
+        '30025': (INVALID_ORDER, TRADE_ERROR),
+        '30087': (INVALID_ORDER, TRADE_ERROR),
+        '33333': (INVALID_ORDER, TRADE_ERROR),
+        '400': (INVALID_ORDER, TRADE_ERROR),
+        '402': (AUTHENTICATION, GENERAL_ERROR),
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),
+        '406': (PERMISSION_DENIED, GENERAL_ERROR),
+        '44444': (INVALID_ORDER, TRADE_ERROR),
+        '511': (PERMISSION_DENIED, GENERAL_ERROR),
+        '513': (INVALID_ORDER, TRADE_ERROR),
+        '600': (INVALID_ORDER, TRADE_ERROR),
+        '601': (INVALID_ORDER, TRADE_ERROR),
+        '603': (INVALID_ORDER, TRADE_ERROR),
+        '700008': (INVALID_ORDER, TRADE_ERROR),
+        '700013': (AUTHENTICATION, GENERAL_ERROR),
+        '701': (PERMISSION_DENIED, GENERAL_ERROR),
+        '702': (PERMISSION_DENIED, GENERAL_ERROR),
+        '703': (PERMISSION_DENIED, GENERAL_ERROR),
+        '704': (PERMISSION_DENIED, GENERAL_ERROR),
+        '730001': (INVALID_ORDER, TRADE_ERROR),
+        '730002': (INVALID_ORDER, TRADE_ERROR),
+        '730101': (INVALID_ORDER, TRADE_ERROR),
+        '730600': (INVALID_ORDER, TRADE_ERROR),
+        '730601': (INVALID_ORDER, TRADE_ERROR),
+        '730602': (INVALID_ORDER, TRADE_ERROR),
+        '730700': (INVALID_ORDER, TRADE_ERROR),
+        '730701': (INVALID_ORDER, TRADE_ERROR),
+        '730702': (INVALID_ORDER, TRADE_ERROR),
+        '730703': (INVALID_ORDER, TRADE_ERROR),
+        '730704': (INVALID_ORDER, TRADE_ERROR),
+        '730705': (INVALID_ORDER, TRADE_ERROR),
+        '730706': (INVALID_ORDER, TRADE_ERROR),
+        '730707': (INVALID_ORDER, TRADE_ERROR),
+        '88004': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '88013': (INVALID_ORDER, TRADE_ERROR),
+        '88015': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'api market order is disabled': (INVALID_ORDER, TRADE_ERROR),
+        'Bid price is great than max allow price': (INVALID_ORDER, TRADE_ERROR),
+        'Combination of optional parameters invalid': (INVALID_ORDER, TRADE_ERROR),
+        'Contract not allow place order!': (INVALID_ORDER, TRADE_ERROR),
+        'Insufficient balance!': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Invalid symbol.': (BAD_SYMBOL, GENERAL_ERROR),
+        'Order quantity error, please try to modify.': (INVALID_ORDER, TRADE_ERROR),
+        'Param error!': (INVALID_ORDER, TRADE_ERROR),
+},
+    # Deliberately omitted -> retry (transient / clock / liquidity):
+    # 30010 (no valid trade price), 30025 (no opponent order),
+    # 700003 (recvWindow), 700008 (illegal chars), 'symbol not support api'.
+}
+# 'symbol not support api' deliberately omitted -> retry (loses the extra-long sleep).
 
 class MexcSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -41,6 +187,13 @@ class MexcSpotSdk(Base):
         self.save_header = config.get('save_header',False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting',self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False) 
@@ -88,74 +241,72 @@ class MexcSpotSdk(Base):
             self.logger.info(message)
         else:
             print(f"{message}")
-
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func=='get_balance':
-            return 0,0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            if 'Insufficient position' in str(error):
-                return self.skip_message
-            if 'Oversold' in str(error):
-                return self.skip_message
-            if '3109' in str(error):
-                return self.skip_message
-            if 'symbol not support api' in str(error):
-                sleep(random.randint(self.error_waiting*2, (self.error_waiting)*4))
-            if 'RATE_LIMIT_EXCEEDED'  in str(error):
-                return self.skip_message
-            if '30016' in str(error):
-                return self.skip_message
-            if "30002" in str(error):
-                return self.skip_message
-            if "30005" in str(error):
-                return self.skip_message
-            if "10007" in str(error):
-                return self.skip_message
-            if "30001" in str(error):
-                return self.skip_message
-            if "30004" in str(error):
-                return self.skip_message
-            if "30029" in str(error):
-                return self.skip_message
-        elif func == 'cancel_order':
-            err = str(error).lower()
-            if 'symbol not support api' in str(error):
-                sleep(random.randint(self.error_waiting*2, (self.error_waiting)*5))
-            if "404" in str(error):
-                return self.skip_message
-            if "-2011" in str(error):
-                return self.skip_message
-            if "order not found" in err:
-                return self.skip_message
-        elif func == 'cancel_orders':
-            err = str(error).lower()
-            if 'symbol not support api' in str(error):
-                sleep(random.randint(self.error_waiting*2, (self.error_waiting)*5))
-            if "404" in str(error):
-                return self.skip_message
-            if "-2011" in str(error):
-                return self.skip_message
-            if "order not found" in err:
-                return self.skip_message
-        elif func == 'get_my_trades':
-            err = str(error).lower()
-            if "invalid symbol" in err:
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, (self.error_waiting+5)*2))
-        return self.error_message
-     
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func=='get_balance':
+#             return 0,0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             if 'Insufficient position' in str(error):
+#                 return self.skip_message
+#             if 'Oversold' in str(error):
+#                 return self.skip_message
+#             if '3109' in str(error):
+#                 return self.skip_message
+#             if 'symbol not support api' in str(error):
+#                 sleep(random.randint(self.error_waiting*2, (self.error_waiting)*4))
+#             if 'RATE_LIMIT_EXCEEDED'  in str(error):
+#                 return self.skip_message
+#             if '30016' in str(error):
+#                 return self.skip_message
+#             if "30002" in str(error):
+#                 return self.skip_message
+#             if "30005" in str(error):
+#                 return self.skip_message
+#             if "10007" in str(error):
+#                 return self.skip_message
+#             if "30001" in str(error):
+#                 return self.skip_message
+#             if "30004" in str(error):
+#                 return self.skip_message
+#             if "30029" in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_order':
+#             err = str(error).lower()
+#             if 'symbol not support api' in str(error):
+#                 sleep(random.randint(self.error_waiting*2, (self.error_waiting)*5))
+#             if "404" in str(error):
+#                 return self.skip_message
+#             if "-2011" in str(error):
+#                 return self.skip_message
+#             if "order not found" in err:
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             err = str(error).lower()
+#             if 'symbol not support api' in str(error):
+#                 sleep(random.randint(self.error_waiting*2, (self.error_waiting)*5))
+#             if "404" in str(error):
+#                 return self.skip_message
+#             if "-2011" in str(error):
+#                 return self.skip_message
+#             if "order not found" in err:
+#                 return self.skip_message
+#         elif func == 'get_my_trades':
+#             err = str(error).lower()
+#             if "invalid symbol" in err:
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, (self.error_waiting+5)*2))
+#         return self.error_message
     def get_price(self, symbol, is_ask=True, delay=-1):
         current_function = inspect.currentframe().f_code.co_name
         delay = delay if delay != -1 else self.delays.get(current_function, 0)
@@ -346,7 +497,7 @@ class MexcSpotSdk(Base):
         try:
             # orders = []
             if not isinstance(order_list, str):
-                order_list = json.dumps(order_list)
+                order_list = orjson.dumps(order_list).decode()
             params={
                 'batchOrders': order_list
             }
@@ -650,7 +801,7 @@ class MexcSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1039,7 +1190,7 @@ if __name__ == "__main__":
     
     import json
    
-    # account_api = json.loads(os.environ['BOT_ACCOUNT'])['MEXC_MAIN']
+    # account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['MEXC_MAIN']
 
 
     # delays = {
@@ -1134,3 +1285,4 @@ if __name__ == "__main__":
     # orderbook=spot_client.get_orderbook("BTCUSDT","150")
     
     # print (orderbook)
+MexcSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -4,6 +4,8 @@ import requests
 from hashlib import sha256
 from urllib.parse import urlencode
 
+import pyureq
+
 
 class BinanceFutureApi:
     """Binance USDⓈ-M Futures REST client.
@@ -25,6 +27,9 @@ class BinanceFutureApi:
         self.passphrase = passphrase  # unused by Binance; kept for signature parity
         self.timeout = timeout
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -63,7 +68,9 @@ class BinanceFutureApi:
         final_url = f"{url}?{query_str}&signature={signature}"
         headers = {"X-MBX-APIKEY": self.api_key}
         try:
-            resp = self.scraping.request(
+            # The URL is hand-built so the signed query string reaches the wire
+            # byte-for-byte — pyureq passes a pre-built query through verbatim.
+            resp = self.session.request(
                 method.upper(), final_url,
                 headers=headers,
                 timeout=self.timeout,

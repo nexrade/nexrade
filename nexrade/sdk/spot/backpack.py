@@ -9,6 +9,8 @@ import requests
 from time import sleep
 from typing import Any, Dict
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -25,6 +27,56 @@ _TIMEFRAME_MAP = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+            # derived labels (skip on match):
+        'ACCOUNT_LIQUIDATING': (INVALID_ORDER, TRADE_ERROR),
+        'BORROW_LIMIT': (INVALID_ORDER, TRADE_ERROR),
+        'BORROW_REQUIRES_LEND_REDEEM': (INVALID_ORDER, TRADE_ERROR),
+        'INSUFFICIENT_FUNDS': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INSUFFICIENT_MARGIN': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INSUFFICIENT_SUPPLY': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INVALID_ASSET': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_CLIENT_REQUEST': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_MARKET': (BAD_SYMBOL, GENERAL_ERROR),
+        'INVALID_ORDER': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_POSITION_ID': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_PRICE': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_QUANTITY': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_RANGE': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_SIGNATURE': (AUTHENTICATION, GENERAL_ERROR),
+        'INVALID_SOURCE': (INVALID_ORDER, TRADE_ERROR),
+        'INVALID_SYMBOL': (BAD_SYMBOL, GENERAL_ERROR),
+        'INVALID_TWO_FACTOR_CODE': (INVALID_ORDER, TRADE_ERROR),
+        'LEND_LIMIT': (INVALID_ORDER, TRADE_ERROR),
+        'LEND_REQUIRES_BORROW_REPAY': (INVALID_ORDER, TRADE_ERROR),
+        'MAX_LEVERAGE_REACHED': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'NOT_IMPLEMENTED': (OPERATION_FAILED, TRADE_ERROR),
+        'PRECONDITION_FAILED': (OPERATION_FAILED, TRADE_ERROR),
+        'UNAUTHORIZED': (AUTHENTICATION, GENERAL_ERROR),
+},
+}
+
 class BackpackSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -40,6 +92,13 @@ class BackpackSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -75,32 +134,31 @@ class BackpackSpotSdk(Base):
         else:
             print(msg)
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            err = str(error).lower()
-            if 'insufficient' in err or 'not enough' in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if 'not found' in err:
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             err = str(error).lower()
+#             if 'insufficient' in err or 'not enough' in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if 'not found' in err:
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Backpack uses underscore format: BTC_USDC"""
         if '_' in symbol:
@@ -468,7 +526,7 @@ class BackpackSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -755,3 +813,5 @@ class BackpackSpotSdk(Base):
             return response
         except Exception as e:
             return self.log_error(e)
+
+BackpackSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

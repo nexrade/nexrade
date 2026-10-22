@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_future import BaseFuture
 import re
 import random
@@ -25,6 +27,95 @@ _TIMEFRAME_MAP = {
     '12h': 'HOUR_12', '1d': 'DAY_1', '1w': 'WEEK_1'
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    #
+    # Full futures error table from https://api-docs.poloniex.com/v3/futures/error
+    # (43 codes), cross-checked against  poloniex map where they overlap
+    # (24101 -> BadSymbol, 24102-24105 -> InvalidOrder, 24106 -> BadRequest).
+    # Error bodies are {'code': <int>, 'msg': <ENUM_TEXT>} so the numeric code
+    # is always present in the raised exception text and matches token-anchored
+    # (11008 never matches 110081, and a 13-digit timestamp can't match by
+    # construction). Deliberately omitted -> retry: 429 TOO_MANY_REQUEST,
+    # 500 SYSTEM_EXCEPTION, 503 DEGRADE_ERROR, 1002 SYSTEM_MAINTENANCE,
+    # 24201 PLEASE TRY AGAIN LATER (waitable server/maintenance states), and
+    # 10003 NO_BID / 10004 NO_ASK (transient book emptiness — the chase loops
+    # re-price or wait for the book instead of giving up).
+    'exceptions': {
+        # General (codes per the official table)
+        '400': (INVALID_ORDER, TRADE_ERROR),                # ILLEGAL_PARAM
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),          # ACCESS_DENY
+        '404': (OPERATION_FAILED, GENERAL_ERROR),           # NOT_FOUND
+        'duplicate': (OPERATION_FAILED, TRADE_ERROR),       # 250 DUPLICATE (code token too generic to match numerically)
+        # Account / user
+        '1000': (AUTHENTICATION, GENERAL_ERROR),            # USER_NOT_EXITS
+        '1001': (OPERATION_FAILED, GENERAL_ERROR),          # SYSTEM_CONFIG_ERROR
+        '1003': (AUTHENTICATION, GENERAL_ERROR),            # USER_IS_FROZEN
+        '10008': (AUTHENTICATION, GENERAL_ERROR),           # USER_STATUS_ABNORMAL
+        '12004': (PERMISSION_DENIED, GENERAL_ERROR),        # NOT_KYC_VERIFIED
+        # Symbol status
+        '10000': (BAD_SYMBOL, GENERAL_ERROR),               # SYMBOL_NOT_IN_TRADING_STATUS
+        '10001': (BAD_SYMBOL, GENERAL_ERROR),               # SYMBOL_NOT_EXISTS
+        '10005': (BAD_SYMBOL, GENERAL_ERROR),               # SYMBOL_STATUS_PAUSED
+        '10006': (BAD_SYMBOL, GENERAL_ERROR),               # SYMBOL_STATUS_CANCEL_ONLY
+        '10007': (BAD_SYMBOL, GENERAL_ERROR),               # SYMBOL_STATUS_NOT_ALLOWED
+        '10015': (BAD_SYMBOL, GENERAL_ERROR),               # SYMBOL_STATUS_CLOSE_POSITION_ONLY
+        # Pricing
+        '10002': (INVALID_PRICE, TRADE_ERROR),              # PRICE_LIMIT
+        '10010': (INVALID_PRICE, TRADE_ERROR),              # PRICE_HIGHER_THAN_BANKRUPT_PRICE
+        '10011': (INVALID_PRICE, TRADE_ERROR),              # PRICE_LOWER_THAN_BANKRUPT_PRICE
+        '10012': (INVALID_PRICE, TRADE_ERROR),              # PRICE_HIGHER_THAN_LIQUIDATION_PRICE
+        '10013': (INVALID_PRICE, TRADE_ERROR),              # PRICE_LOWER_THAN_LIQUIDATION_PRICE
+        '10014': (INVALID_PRICE, TRADE_ERROR),              # PRICE_LIMIT_PARAM
+        # Orders / batches
+        '10009': (OPERATION_FAILED, TRADE_ERROR),           # ALREADY_EXISTS_GRID_STRATEGY
+        '10016': (INVALID_ORDER, TRADE_ERROR),              # BATCH_PLACE_ORDER_SIZE_OVER_LIMIT
+        '10017': (INVALID_ORDER, CANCEL_ERROR),             # BATCH_CANCEL_ORDER_SIZE_OVER_LIMIT
+        '10018': (POSITION_NOT_FOUND, TRADE_ERROR),         # NO_POSITION_TO_CLOSE_ORDER
+        '10019': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),        # ACCOUNT_STATE_OPEN_LIMIT
+        '11003': (OPERATION_FAILED, GENERAL_ERROR),         # UNKNOWN_SOURCE
+        '11004': (ORDER_CLOSED, CANCEL_ERROR),              # ORDER_NOT_CANCELABLE
+        '11008': (ORDER_NOT_FOUND, CANCEL_ERROR),           # ORDER_NOT_EXISTS
+        '21001': (POSITION_NOT_FOUND, TRADE_ERROR),         # POSITION_NOT_EXIST
+        '10014': (INVALID_PRICE, TRADE_ERROR),              # PRICE_LIMIT_PARAM
+        # Request-shape (2200x-era numbering, spaces in the message text)
+        '24101': (BAD_SYMBOL, GENERAL_ERROR),               # INVALID SYMBOL
+        '24102': (INVALID_ORDER, GENERAL_ERROR),            # INVALID K-LINE TYPE
+        '24103': (INVALID_ORDER, GENERAL_ERROR),            # INVALID END TIME
+        '24104': (INVALID_ORDER, GENERAL_ERROR),            # INVALID LIMIT
+        '24105': (INVALID_ORDER, GENERAL_ERROR),            # INVALID START TIME
+        '24106': (INVALID_ORDER, GENERAL_ERROR),            # INVALID MARKET DEPTH
+        # Pre-existing text keys (live-verified, kept exactly as they were)
+        "couldn't locate order": (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'leverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'min qty': (OPERATION_FAILED, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'not enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'order not exist': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'position size': (POSITION_NOT_FOUND, TRADE_ERROR),
+    },
+}
 
 class PoloniexFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -42,6 +133,13 @@ class PoloniexFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -129,37 +227,36 @@ class PoloniexFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        err = str(error).lower()
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            if "insufficient" in err or "not enough" in err or "no position" in err:
-                return self.skip_message
-            if "position size" in err:
-                return self.skip_message
-            if "less than the minimum" in err or "min qty" in err:
-                return self.skip_message
-            if "leverage" in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            if "order not exist" in err or "couldn't locate order" in err or "not found" in err:
-                return self.skip_message
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         err = str(error).lower()
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             if "insufficient" in err or "not enough" in err or "no position" in err:
+#                 return self.skip_message
+#             if "position size" in err:
+#                 return self.skip_message
+#             if "less than the minimum" in err or "min qty" in err:
+#                 return self.skip_message
+#             if "leverage" in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             if "order not exist" in err or "couldn't locate order" in err or "not found" in err:
+#                 return self.skip_message
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.MY_POSITION, self._cache_key(), self._user_key())
@@ -414,7 +511,7 @@ class PoloniexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade ticker schema.
 
         /v3/market/tickers records use short keys: s (symbol), o/l/h/c,
@@ -964,3 +1061,5 @@ class PoloniexFutureSdk(Base):
 
 if __name__ == "__main__":
     import env
+
+PoloniexFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

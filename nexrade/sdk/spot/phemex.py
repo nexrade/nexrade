@@ -13,6 +13,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.phemex import PhemexSpotApi
 from nexrade.utils import common
@@ -24,6 +26,164 @@ _TIMEFRAME_MAP = {
     '1m': 60, '5m': 300, '15m': 900, '30m': 1800,
     '1h': 3600, '4h': 14400,
     '1d': 86400, '1w': 604800, '1M': 2592000, '1S': 7776000,
+}
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'OM_ORDER_NOT_FOUND': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'TE_NO_ENOUGH_AVAILABLE_BALANCE': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'TE_PLACE_ORDER_INSUFFICIENT': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+            # derived labels (skip on match):
+        '10002': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '11001': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11002': (INVALID_ORDER, TRADE_ERROR),
+        '11003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11004': (INVALID_ORDER, TRADE_ERROR),
+        '11005': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11010': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11011': (INVALID_ORDER, TRADE_ERROR),
+        '11012': (INVALID_ORDER, TRADE_ERROR),
+        '11013': (INVALID_ORDER, TRADE_ERROR),
+        '11014': (INVALID_ORDER, TRADE_ERROR),
+        '11015': (INVALID_ORDER, TRADE_ERROR),
+        '11016': (INVALID_ORDER, TRADE_ERROR),
+        '11022': (AUTHENTICATION, GENERAL_ERROR),
+        '11025': (INVALID_ORDER, TRADE_ERROR),
+        '11027': (BAD_SYMBOL, GENERAL_ERROR),
+        '11028': (BAD_SYMBOL, GENERAL_ERROR),
+        '11031': (INVALID_ORDER, TRADE_ERROR),
+        '11032': (INVALID_ORDER, TRADE_ERROR),
+        '11034': (INVALID_ORDER, TRADE_ERROR),
+        '11035': (INVALID_ORDER, TRADE_ERROR),
+        '11036': (INVALID_ORDER, TRADE_ERROR),
+        '11037': (INVALID_ORDER, TRADE_ERROR),
+        '11038': (INVALID_ORDER, TRADE_ERROR),
+        '11039': (INVALID_ORDER, TRADE_ERROR),
+        '11040': (INVALID_ORDER, TRADE_ERROR),
+        '11041': (INVALID_ORDER, TRADE_ERROR),
+        '11042': (INVALID_ORDER, TRADE_ERROR),
+        '11043': (INVALID_ORDER, TRADE_ERROR),
+        '11044': (INVALID_ORDER, TRADE_ERROR),
+        '11045': (INVALID_ORDER, TRADE_ERROR),
+        '11046': (INVALID_ORDER, TRADE_ERROR),
+        '11047': (INVALID_ORDER, TRADE_ERROR),
+        '11048': (INVALID_ORDER, TRADE_ERROR),
+        '11049': (INVALID_ORDER, TRADE_ERROR),
+        '11050': (INVALID_ORDER, TRADE_ERROR),
+        '11051': (INVALID_ORDER, TRADE_ERROR),
+        '11052': (INVALID_ORDER, TRADE_ERROR),
+        '11053': (INVALID_ORDER, TRADE_ERROR),
+        '11054': (INVALID_ORDER, TRADE_ERROR),
+        '11055': (INVALID_ORDER, TRADE_ERROR),
+        '11056': (INVALID_ORDER, TRADE_ERROR),
+        '11057': (INVALID_ORDER, TRADE_ERROR),
+        '11058': (INVALID_ORDER, TRADE_ERROR),
+        '11059': (INVALID_ORDER, TRADE_ERROR),
+        '11060': (INVALID_ORDER, TRADE_ERROR),
+        '11062': (INVALID_ORDER, TRADE_ERROR),
+        '11063': (INVALID_ORDER, TRADE_ERROR),
+        '11064': (INVALID_ORDER, TRADE_ERROR),
+        '11065': (INVALID_ORDER, TRADE_ERROR),
+        '11066': (INVALID_ORDER, TRADE_ERROR),
+        '11067': (INVALID_ORDER, TRADE_ERROR),
+        '11068': (INVALID_ORDER, TRADE_ERROR),
+        '11070': (BAD_SYMBOL, GENERAL_ERROR),
+        '11071': (INVALID_ORDER, TRADE_ERROR),
+        '11072': (INVALID_ORDER, TRADE_ERROR),
+        '11073': (INVALID_ORDER, TRADE_ERROR),
+        '11074': (INVALID_ORDER, TRADE_ERROR),
+        '11075': (INVALID_ORDER, TRADE_ERROR),
+        '11076': (INVALID_ORDER, TRADE_ERROR),
+        '11077': (INVALID_ORDER, TRADE_ERROR),
+        '11078': (INVALID_ORDER, TRADE_ERROR),
+        '11079': (INVALID_ORDER, TRADE_ERROR),
+        '11080': (INVALID_ORDER, TRADE_ERROR),
+        '11081': (INVALID_ORDER, TRADE_ERROR),
+        '11082': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11083': (INVALID_ORDER, TRADE_ERROR),
+        '11084': (INVALID_ORDER, TRADE_ERROR),
+        '11086': (INVALID_ORDER, TRADE_ERROR),
+        '11087': (INVALID_ORDER, TRADE_ERROR),
+        '11088': (INVALID_ORDER, TRADE_ERROR),
+        '11089': (INVALID_ORDER, TRADE_ERROR),
+        '11090': (INVALID_ORDER, TRADE_ERROR),
+        '11091': (INVALID_ORDER, TRADE_ERROR),
+        '11092': (INVALID_ORDER, TRADE_ERROR),
+        '11093': (INVALID_ORDER, TRADE_ERROR),
+        '11094': (INVALID_ORDER, TRADE_ERROR),
+        '11095': (INVALID_ORDER, TRADE_ERROR),
+        '11096': (INVALID_ORDER, TRADE_ERROR),
+        '11097': (INVALID_ORDER, TRADE_ERROR),
+        '11098': (INVALID_ORDER, TRADE_ERROR),
+        '11100': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11101': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11102': (INVALID_ORDER, TRADE_ERROR),
+        '11103': (INVALID_ORDER, TRADE_ERROR),
+        '11104': (INVALID_ORDER, TRADE_ERROR),
+        '11105': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11106': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '11108': (INVALID_ORDER, TRADE_ERROR),
+        '11109': (INVALID_ORDER, TRADE_ERROR),
+        '11110': (INVALID_ORDER, TRADE_ERROR),
+        '11111': (INVALID_ORDER, TRADE_ERROR),
+        '11112': (INVALID_ORDER, TRADE_ERROR),
+        '11113': (INVALID_ORDER, TRADE_ERROR),
+        '11114': (INVALID_ORDER, TRADE_ERROR),
+        '11115': (INVALID_ORDER, TRADE_ERROR),
+        '11116': (INVALID_ORDER, TRADE_ERROR),
+        '11117': (INVALID_ORDER, TRADE_ERROR),
+        '11118': (INVALID_ORDER, TRADE_ERROR),
+        '11119': (INVALID_ORDER, TRADE_ERROR),
+        '11120': (INVALID_ORDER, TRADE_ERROR),
+        '11121': (INVALID_ORDER, TRADE_ERROR),
+        '11122': (INVALID_ORDER, TRADE_ERROR),
+        '11123': (INVALID_ORDER, TRADE_ERROR),
+        '11124': (INVALID_ORDER, TRADE_ERROR),
+        '11125': (INVALID_ORDER, TRADE_ERROR),
+        '11126': (INVALID_ORDER, TRADE_ERROR),
+        '11128': (INVALID_ORDER, TRADE_ERROR),
+        '11129': (INVALID_ORDER, TRADE_ERROR),
+        '11130': (INVALID_ORDER, TRADE_ERROR),
+        '11131': (INVALID_ORDER, TRADE_ERROR),
+        '11132': (INVALID_ORDER, TRADE_ERROR),
+        '11133': (INVALID_ORDER, TRADE_ERROR),
+        '11134': (INVALID_ORDER, TRADE_ERROR),
+        '19999': (INVALID_ORDER, TRADE_ERROR),
+        '30000': (INVALID_ORDER, TRADE_ERROR),
+        '30018': (INVALID_ORDER, TRADE_ERROR),
+        '34003': (PERMISSION_DENIED, GENERAL_ERROR),
+        '35104': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '39996': (PERMISSION_DENIED, GENERAL_ERROR),
+        '39997': (BAD_SYMBOL, GENERAL_ERROR),
+        '401': (AUTHENTICATION, GENERAL_ERROR),
+        '401 Insufficient privilege': (PERMISSION_DENIED, GENERAL_ERROR),
+        '401 Request IP mismatch': (PERMISSION_DENIED, GENERAL_ERROR),
+        '412': (INVALID_ORDER, TRADE_ERROR),
+        '6001': (INVALID_ORDER, TRADE_ERROR),
+        'Api key not found': (AUTHENTICATION, GENERAL_ERROR),
+        'API Signature verification failed': (AUTHENTICATION, GENERAL_ERROR),
+        'Failed to find api-key': (AUTHENTICATION, GENERAL_ERROR),
+        'Missing required parameter': (INVALID_ORDER, TRADE_ERROR),
+},
 }
 
 class PhemexSpotSdk(Base):
@@ -41,6 +201,13 @@ class PhemexSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -89,43 +256,42 @@ class PhemexSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            err = str(error).lower()
-            if 'insufficient' in err:
-                return self.skip_message
-            if 'TE_NO_ENOUGH_AVAILABLE_BALANCE' in str(error):
-                return self.skip_message
-            if 'TE_PLACE_ORDER_INSUFFICIENT' in str(error):
-                return self.skip_message
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            err = str(error).lower()
-            if 'not found' in err:
-                return self.skip_message
-            if 'OM_ORDER_NOT_FOUND' in str(error):
-                return self.skip_message
-            return self.skip_message
-        elif func == 'get_precision':
-            return {}
-        elif func == 'get_symbol_details':
-            return []
-        if self.debug == False:
-            sleep(random.randint(self.error_waiting, (self.error_waiting+5)))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             err = str(error).lower()
+#             if 'insufficient' in err:
+#                 return self.skip_message
+#             if 'TE_NO_ENOUGH_AVAILABLE_BALANCE' in str(error):
+#                 return self.skip_message
+#             if 'TE_PLACE_ORDER_INSUFFICIENT' in str(error):
+#                 return self.skip_message
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             err = str(error).lower()
+#             if 'not found' in err:
+#                 return self.skip_message
+#             if 'OM_ORDER_NOT_FOUND' in str(error):
+#                 return self.skip_message
+#             return self.skip_message
+#         elif func == 'get_precision':
+#             return {}
+#         elif func == 'get_symbol_details':
+#             return []
+#         if self.debug == False:
+#             sleep(random.randint(self.error_waiting, (self.error_waiting+5)))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Convert symbol format (BTC/USDT -> sBTCUSDT)"""
         return 's' + symbol
@@ -827,7 +993,7 @@ f"{self._user_key('')}-{token}",
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1308,7 +1474,8 @@ if __name__ == "__main__":
     import numpy as np
     
     import json
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['PHEMEX_MAIN']
+    import orjson
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['PHEMEX_MAIN']
     spot_client =PhemexSpotSdk({
         'api_key':  account_api['API_KEY'],
         'secret': account_api['API_SECRET'],
@@ -1324,3 +1491,5 @@ if __name__ == "__main__":
     # print (spot_client.get_symbol_details())
     # print (spot_client.get_precision('ARIAIPUSDT'))
     # print (spot_client.get_open_orders('ETHUSDT'))
+
+PhemexSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

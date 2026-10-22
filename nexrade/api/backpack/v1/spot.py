@@ -3,6 +3,8 @@ import time
 import requests
 from typing import Optional
 
+import pyureq
+
 class BackpackSpotApi:
     MAINNET_URL = "https://api.backpack.exchange"
     TESTNET_URL = "https://api.backpack.exchange"
@@ -14,6 +16,9 @@ class BackpackSpotApi:
         self.timeout = timeout
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -85,17 +90,17 @@ class BackpackSpotApi:
         url = self.base_url + path
         try:
             if method == "GET":
-                resp = self.scraping.get(
+                resp = self.session.get(
                     url, params=params, headers=headers,
                     timeout=self.timeout, proxies=self.proxies
                 )
             elif method == "DELETE":
-                resp = self.scraping.delete(
+                resp = self.session.delete(
                     url, params=params, headers=headers,
                     timeout=self.timeout, proxies=self.proxies
                 )
             else:
-                resp = self.scraping.post(
+                resp = self.session.post(
                     url, json=params, headers=headers,
                     timeout=self.timeout, proxies=self.proxies
                 )

@@ -5,6 +5,8 @@ import hashlib
 import requests
 from urllib.parse import urlencode
 
+import pyureq
+
 class PhemexFutureApi:
     MAINNET_URL = "https://api.phemex.com"
     TESTNET_URL = "https://testnet-api.phemex.com"
@@ -18,6 +20,9 @@ class PhemexFutureApi:
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         
     def _generate_signature(self, path, query_string, body_str=""):
         """Generate HMAC SHA256 signature for Phemex API"""
@@ -83,15 +88,15 @@ class PhemexFutureApi:
         url = self.base_url + path + query_string
         
         if method == 'GET' or method == 'DELETE':
-            response = requests.request(
-                method, 
-                url, 
-                headers=headers, 
-                timeout=self.timeout, 
+            response = self.session.request(
+                method,
+                url,
+                headers=headers,
+                timeout=self.timeout,
                 proxies=self.proxies
             )
         else:  # POST, PUT
-            response = requests.request(
+            response = self.session.request(
                 method,
                 url,
                 headers=headers,

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import orjson
 import sys
 import os
 from urllib.parse import urlencode
@@ -80,7 +81,7 @@ class XtFutureApi:
                 query_string = urlencode(sorted(params.items()))
         else:
             if params:
-                body_string = json.dumps(params, separators=(',', ':'))
+                body_string = orjson.dumps(params).decode('utf-8')
 
         fixed_header = f"validate-appkey={self.api_key}&validate-timestamp={timestamp}"
         payload = query_string or body_string

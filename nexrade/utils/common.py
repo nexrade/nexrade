@@ -137,15 +137,13 @@ def random_digits(n):
     range_end = (10**n)-1
     return random.randint(range_start, range_end)
 
-def round_decimals_down(number:float, decimals:int=2):
+def round_decimals_down(number, decimals=2):
         if not isinstance(decimals, int):
             raise TypeError("decimal places must be an integer")
         elif decimals < 0:
             raise ValueError("decimal places has to be 0 or more")
-        elif decimals == 0:
-            return math.floor(number)
-        factor = 10 ** decimals
-        return math.floor(number * factor) / factor
+        quant = Decimal(1).scaleb(-decimals)  # 10**-decimals
+        return float(Decimal(str(number)).quantize(quant, rounding=ROUND_DOWN))
 
 def update_precision(number, precision):
     number= round_decimals_down(number,precision)
@@ -189,9 +187,13 @@ def random_int(n):
     return random.randint(range_start, range_end)
 
 def float_to_str(number):
-    if number == None:
+    if number is None:
         return None
-    return np.format_float_positional(float(number), trim='-')
+    # Decimal(str(...)) avoids the float-formatting artifacts that
+    # np.format_float_positional can introduce (e.g. spurious trailing
+    # digits) and preserves the shortest decimal representation of the
+    # input. Returns a plain positional string (no scientific notation).
+    return format(Decimal(str(number)), 'f')
 
 def get_precision_float(float_number):
     return float_to_str(float_number)[::-1].find('.') if float_to_str(float_number)[::-1].find('.') != -1 else 0 

@@ -1,6 +1,8 @@
 import requests
 from typing import Any, Dict, Optional
 
+import pyureq
+
 
 class DiaApi:
     """
@@ -60,6 +62,8 @@ class DiaApi:
         # repo-wide "swap the public transport" contract still holds.
         self._session = requests.Session() if scraping is requests else None
         self._transport = self._session if self._session is not None else scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern).
+        self.session = pyureq.Session()
 
     def close(self):
         """Release the pooled connection (no-op when a custom transport is used)."""

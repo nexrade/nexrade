@@ -7,6 +7,8 @@ import requests
 import threading
 from urllib.parse import urlencode
 
+import pyureq
+
 class KrakenSpotApi:
     MAINNET_URL = "https://api.kraken.com"
     TESTNET_URL = "https://api.kraken.com"
@@ -29,6 +31,9 @@ class KrakenSpotApi:
         self.header = None
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.enable_time_sync = enable_time_sync
         self._time_offset = 0.0        # Kraken server time − local time (seconds)
         self._last_time_sync = 0.0     # 0 forces a sync before the first nonce when enabled
@@ -137,10 +142,14 @@ class KrakenSpotApi:
         url = self.base_url + path
         
         if do_json:
-            response = requests.request(method, url, headers=headers, json=params, 
+            # Send the EXACT bytes that were signed. pyureq's ``json=`` emits
+            # compact JSON (``{"a":1}``), while Kraken signs
+            # ``json.dumps(params)`` (``{"a": 1}``) — so the signed string
+            # goes on the wire verbatim instead.
+            response = self.session.request(method, url, headers=headers, data=sign_data,
                                     timeout=self.timeout, proxies=self.proxies)
         else:
-            response = requests.request(method, url, headers=headers, data=post_data, 
+            response = self.session.request(method, url, headers=headers, data=post_data,
                                     timeout=self.timeout, proxies=self.proxies)
         
         if self.save_header:

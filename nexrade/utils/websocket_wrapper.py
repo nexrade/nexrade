@@ -42,6 +42,7 @@ import time
 import logging
 from typing import Optional, Callable, Union, List, Dict, Any
 import json
+import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +166,7 @@ class SyncWebSocketWrapper:
             try:
                 self._ws.settimeout(timeout)
                 if isinstance(message, dict):
-                    message = json.dumps(message)
+                    message = orjson.dumps(message).decode()
                 self._ws.send(message)
                 self._messages_sent += 1
 
@@ -222,11 +223,11 @@ class SyncWebSocketWrapper:
 
     def recv_json(self, timeout: Optional[float] = None) -> dict:
         """Receive and parse JSON message."""
-        return json.loads(self.recv(timeout))
+        return orjson.loads(self.recv(timeout))
 
     def send_json(self, data: dict, timeout: Optional[float] = None) -> None:
         """Send JSON message."""
-        self.send(json.dumps(data), timeout)
+        self.send(orjson.dumps(data).decode(), timeout)
 
     def _attempt_reconnect(self):
         """Attempt to reconnect WebSocket."""

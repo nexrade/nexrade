@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -103,7 +104,7 @@ class PhemexSpotApi:
         else:  # POST, PUT
             if params:
                 import json
-                body = json.dumps(params, separators=(',', ':'))
+                body = orjson.dumps(params).decode('utf-8')
         
         # Generate signature
         signature = self._get_signature(path, query_string, expiry, body)

@@ -11,6 +11,8 @@ from typing import Any, Dict
 from datetime import datetime
 import random
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.api.binance import BinanceFutureApi
 from nexrade.utils import common
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
@@ -28,6 +30,50 @@ _ACTIVE_STATUSES = ('NEW', 'PARTIALLY_FILLED', 'FILLED')
 _TERMINAL_STATUSES = ('REJECTED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH')
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _INTERVAL_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'less than the minimum': (INVALID_COST, TRADE_ERROR),
+        'min_notional': (OPERATION_FAILED, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'position is zero': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'precision is over': (OPERATION_FAILED, TRADE_ERROR),
+        'reduce only': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        'reduceonly': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+        'unknown order': (ORDER_NOT_FOUND, TRADE_ERROR),
+        '-1013': (OPERATION_FAILED, TRADE_ERROR),
+        '-1111': (OPERATION_FAILED, TRADE_ERROR),
+        '-2011': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2013': (OPERATION_FAILED, TRADE_ERROR),
+        '-2018': (OPERATION_FAILED, TRADE_ERROR),
+        '-2019': (OPERATION_FAILED, TRADE_ERROR),
+        '-2022': (OPERATION_FAILED, TRADE_ERROR),
+        '-4061': (OPERATION_FAILED, TRADE_ERROR),
+        '-4062': (OPERATION_FAILED, TRADE_ERROR),
+        '-4131': (OPERATION_FAILED, TRADE_ERROR),
+        '-4164': (OPERATION_FAILED, TRADE_ERROR),
+    },
+}
+
 class BinanceFutureSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -44,6 +90,13 @@ class BinanceFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -100,59 +153,58 @@ class BinanceFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        err = str(error).lower()
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            # Match on Binance's error CODES, not message text: the messages
-            # get reworded across API versions, and a permanent rejection
-            # misclassified as retryable makes `loop_order_limit` spin forever.
-            #   -1013 filter failure (PRICE_FILTER / MIN_NOTIONAL / LOT_SIZE)
-            #   -1111 precision over the maximum for this asset
-            #   -2018 balance insufficient      -2019 margin insufficient
-            #   -2022 ReduceOnly order rejected
-            #   -4061 position side doesn't match user's setting
-            #   -4062 invalid or improper reduceOnly value
-            #   -4131 counterparty best price does not meet PERCENT_PRICE
-            #   -4164 order's notional below the minimum
-            for code in ('-1013', '-1111', '-2018', '-2019', '-2022',
-                         '-4061', '-4062', '-4131', '-4164'):
-                if code in err:
-                    return self.skip_message
-            # Message fallbacks for wording that has no stable code.
-            if 'insufficient' in err:
-                return self.skip_message
-            if 'reduceonly' in err or 'reduce only' in err:
-                return self.skip_message
-            if 'position is zero' in err or 'no position' in err:
-                return self.skip_message
-            if 'less than the minimum' in err or 'min_notional' in err:
-                return self.skip_message
-            if 'precision is over' in err:
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            #   -2011 unknown order sent    -2013 order does not exist
-            for code in ('-2011', '-2013'):
-                if code in err:
-                    return self.skip_message
-            if 'unknown order' in err or 'does not exist' in err:
-                return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         err = str(error).lower()
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             # Match on Binance's error CODES, not message text: the messages
+#             # get reworded across API versions, and a permanent rejection
+#             # misclassified as retryable makes `loop_order_limit` spin forever.
+#             #   -1013 filter failure (PRICE_FILTER / MIN_NOTIONAL / LOT_SIZE)
+#             #   -1111 precision over the maximum for this asset
+#             #   -2018 balance insufficient      -2019 margin insufficient
+#             #   -2022 ReduceOnly order rejected
+#             #   -4061 position side doesn't match user's setting
+#             #   -4062 invalid or improper reduceOnly value
+#             #   -4131 counterparty best price does not meet PERCENT_PRICE
+#             #   -4164 order's notional below the minimum
+#             for code in ('-1013', '-1111', '-2018', '-2019', '-2022',
+#                          '-4061', '-4062', '-4131', '-4164'):
+#                 if code in err:
+#                     return self.skip_message
+#             # Message fallbacks for wording that has no stable code.
+#             if 'insufficient' in err:
+#                 return self.skip_message
+#             if 'reduceonly' in err or 'reduce only' in err:
+#                 return self.skip_message
+#             if 'position is zero' in err or 'no position' in err:
+#                 return self.skip_message
+#             if 'less than the minimum' in err or 'min_notional' in err:
+#                 return self.skip_message
+#             if 'precision is over' in err:
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             #   -2011 unknown order sent    -2013 order does not exist
+#             for code in ('-2011', '-2013'):
+#                 if code in err:
+#                     return self.skip_message
+#             if 'unknown order' in err or 'does not exist' in err:
+#                 return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(
@@ -525,7 +577,7 @@ self._user_key(''), response, 30,
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1056,3 +1108,5 @@ self._user_key(''), response, 9999,
 
 if __name__ == "__main__":
     import env
+
+BinanceFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

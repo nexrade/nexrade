@@ -177,12 +177,12 @@ def test_get_kline_normalize(delivery: GateDeliverySdk,
 
 
 @pytest.mark.integration
-def test_get_ticker_normalize(delivery: GateDeliverySdk) -> None:
+def test_get_tickers_normalize(delivery: GateDeliverySdk) -> None:
     """Unified nexrade ticker schema: same 13 keys per record.
 
     Doesn't need a specific contract — iterates all of them.
     """
-    tickers = delivery.get_ticker_normalize()
+    tickers = delivery.get_tickers_normalize()
     if not tickers:
         pytest.skip("delivery tickers empty (network / offline)")
     for t in tickers:

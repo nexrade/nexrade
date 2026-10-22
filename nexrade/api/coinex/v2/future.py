@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -14,6 +15,8 @@ project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(c
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
+import pyureq
+
 
 class CoinexFutureApi:
     MAINNET_URL = "https://api.coinex.com"
@@ -26,6 +29,9 @@ class CoinexFutureApi:
         self.passphrase = passphrase or ""
         self.timeout = timeout
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -64,7 +70,7 @@ class CoinexFutureApi:
             request_body = None
         else:
             if isinstance(data, dict):
-                body_str = json.dumps(data, separators=(',', ':'), sort_keys=True)
+                body_str = orjson.dumps(data, option=orjson.OPT_SORT_KEYS).decode('utf-8')
             else:
                 body_str = data
             prepared_str = method + request_path + body_str + timestamp
@@ -88,12 +94,18 @@ class CoinexFutureApi:
 
         try:
             if method in ['GET', 'DELETE']:
-                resp = self.scraping.request(
-                    method, url, headers=headers, params=params,
+                # The signature covers ``path?query`` — build the URL by hand so
+                # the query string on the wire is byte-for-byte the one that
+                # was signed.
+                if params:
+                    url = f'{url}?{query_string}'
+                resp = self.session.request(
+                    method, url, headers=headers,
                     timeout=self.timeout, proxies=self.proxies,
                 )
             else:
-                resp = self.scraping.request(
+                # ``data=`` a string sends the exact bytes that were signed.
+                resp = self.session.request(
                     method, url, headers=headers, data=request_body,
                     timeout=self.timeout, proxies=self.proxies,
                 )

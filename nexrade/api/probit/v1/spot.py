@@ -88,12 +88,12 @@ class ProbitSpotApi:
         url = self.base_url + path
         
         if method == 'GET':
-            response = requests.request(method, url, params=params, 
-                                            headers=headers, timeout=self.timeout, 
+            response = self.session.request(method, url, params=params,
+                                            headers=headers, timeout=self.timeout,
                                             proxies=self.proxies)
         else:
-            response = requests.request(method, url, json=params, 
-                                            headers=headers, timeout=self.timeout, 
+            response = self.session.request(method, url, json=params,
+                                            headers=headers, timeout=self.timeout,
                                             proxies=self.proxies)
         
         return response.json()

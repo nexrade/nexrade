@@ -59,16 +59,15 @@ class CryptocomFutureApi:
             'Content-Type': 'application/json',
             'Accept': 'application/json',
         }
-        try:
-            response = self.scraping.request(
-                method, url, headers=headers, params=params,
-                timeout=self.timeout, proxies=self.proxies,
-            )
-            if self.save_header:
-                self.header = dict(response.headers)
-            return response.json()
-        except Exception as e:
-            return {'error': str(e)}
+       
+        response = self.scraping.request(
+            method, url, headers=headers, params=params,
+            timeout=self.timeout, proxies=self.proxies,
+        )
+        if self.save_header:
+            self.header = dict(response.headers)
+        return response.json()
+       
 
     def sign_request(self, method, path, params=None):
         request_id = random.randint(1, 9223372036854775807)
@@ -103,23 +102,20 @@ class CryptocomFutureApi:
 
         url = self.base_url + path
         headers = {'Content-Type': 'application/json'}
-        data = {'msg': 'failed'}
-        try:
-            response = self.session.post(
-                url, json=request_body, headers=headers,
-                timeout=self.timeout, proxies=self.proxies,
-            )
-            if self.save_header:
-                self.header = dict(response.headers)
-            try:
-                data = response.json()
-            except Exception:
-                if self.save_header:
-                    self.last_text = response.text
-            return data
-        except Exception as e:
-            return {'error': str(e)}
+      
 
+        response = self.session.post(
+            url, json=request_body, headers=headers,
+            timeout=self.timeout, proxies=self.proxies,
+        )
+        if self.save_header:
+            self.header = dict(response.headers)
+        return response.json()
+        # except Exception:
+        #     if self.save_header:
+        #         self.last_text = response.text
+        # return data
+     
     # -- Market data (unauthenticated) --
 
     def get_instruments(self, params=None):

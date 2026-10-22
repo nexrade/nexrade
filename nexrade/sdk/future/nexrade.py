@@ -1,5 +1,6 @@
 import atexit
 import json
+import orjson
 import os
 import sys
 from pathlib import Path
@@ -142,7 +143,7 @@ class Futures(Base):
         env_data = config.get('env_data') or {}
         if not env_data:
             try:
-                env_data = json.loads(os.environ.get('BOT_ACCOUNT', '{}'))
+                env_data = orjson.loads(os.environ.get('BOT_ACCOUNT', '{}'))
             except Exception:
                 env_data = {}
 
@@ -333,8 +334,8 @@ class Futures(Base):
         fail (network / not loaded / no method) are silently omitted.
         """
         targets = [self._resolve(e) for e in candidates] if candidates else list(self._clients)
-        valid = [n for n in targets if n in self._clients and hasattr(self._clients[n], 'get_ticker_normalize')]
-        return self._run_parallel(lambda client, _: client.get_ticker_normalize(), valid)
+        valid = [n for n in targets if n in self._clients and hasattr(self._clients[n], 'get_tickers_normalize')]
+        return self._run_parallel(lambda client, _: client.get_tickers_normalize(), valid)
 
     def all_positions_normalize(self, candidates: list = None) -> dict:
         """Returns ``{exchange: [normalized_position, ...]}`` across auth exchanges.

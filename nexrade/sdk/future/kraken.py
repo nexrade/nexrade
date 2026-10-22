@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 import re
 import random
 from nexrade.api.kraken import KrakenFutureApi
@@ -32,6 +34,45 @@ _TIMEFRAME_MAP = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'FUTURE',
+    'supports_hedge': 'true',
+    'supports_testnet': 'true',
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_price': 0,
+        'get_bid_ask': (0, 0),
+        'get_balance': (0, 0),
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'already canceled': (ORDER_CLOSED, CANCEL_ERROR),
+        'alreadycancelled': (ORDER_CLOSED, CANCEL_ERROR),
+        'belowminimum': (INVALID_COST, TRADE_ERROR),
+        'insufficient funds': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficientfunds': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalidprice': (INVALID_PRICE, TRADE_ERROR),
+        'invalidSize': (INVALID_SIZE, TRADE_ERROR),
+        'minimum size': (INVALID_COST, TRADE_ERROR),
+        'no position': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'nopositions': (POSITION_NOT_FOUND, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'ordernotfound': (OPERATION_FAILED, TRADE_ERROR),
+        'postwouldexecute': (OPERATION_FAILED, TRADE_ERROR),
+        'tick': (OPERATION_FAILED, TRADE_ERROR),
+        'wouldcausedeleverage': (INVALID_LEVERAGE, TRADE_ERROR),
+        'wouldnotreduce': (REDUCE_ONLY_REJECTED, TRADE_ERROR),
+    },
+}
+
 class KrakenFutureSdk(Base):
 
     def __init__(self, config: Dict[str, Any]):
@@ -47,6 +88,13 @@ class KrakenFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -138,49 +186,48 @@ class KrakenFutureSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order':
-            err = str(error).lower()
-            if 'insufficientfunds' in err or 'insufficient funds' in err:
-                return self.skip_message
-            if 'wouldcausedeleverage' in err or 'wouldnotreduce' in err:
-                return self.skip_message
-            if 'nopositions' in err or 'no position' in err:
-                return self.skip_message
-            if 'belowminimum' in err or 'minimum size' in err:
-                return self.skip_message
-            if 'invalidprice' in err and 'tick' in err:
-                return self.skip_message
-            if 'postwouldexecute' in err:
-                return self.skip_message
-            if 'invalidSize' in err:
-                return self.skip_message
-            # if 'rejected' in err:
-            #     return self.skip_message
-
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if 'ordernotfound' in err or 'order not found' in err:
-                return self.skip_message
-            if 'alreadycancelled' in err or 'already canceled' in err:
-                return self.skip_message
-        if self.debug is False:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order':
+#             err = str(error).lower()
+#             if 'insufficientfunds' in err or 'insufficient funds' in err:
+#                 return self.skip_message
+#             if 'wouldcausedeleverage' in err or 'wouldnotreduce' in err:
+#                 return self.skip_message
+#             if 'nopositions' in err or 'no position' in err:
+#                 return self.skip_message
+#             if 'belowminimum' in err or 'minimum size' in err:
+#                 return self.skip_message
+#             if 'invalidprice' in err and 'tick' in err:
+#                 return self.skip_message
+#             if 'postwouldexecute' in err:
+#                 return self.skip_message
+#             if 'invalidSize' in err:
+#                 return self.skip_message
+#             # if 'rejected' in err:
+#             #     return self.skip_message
+#
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if 'ordernotfound' in err or 'order not found' in err:
+#                 return self.skip_message
+#             if 'alreadycancelled' in err or 'already canceled' in err:
+#                 return self.skip_message
+#         if self.debug is False:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def my_position(self, delay=-1):
         if delay > 0:
             cacheDict = self.redis_cache.get_data(
@@ -743,7 +790,7 @@ self._user_key(''), response, 30,
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1351,3 +1398,5 @@ self._user_key(''), response, 9999,
 
 if __name__ == "__main__":
     import env
+
+KrakenFutureSdk.EXCHANGE_INFO = EXCHANGE_INFO

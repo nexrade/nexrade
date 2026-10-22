@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -24,6 +26,142 @@ _TIMEFRAME_MAP = {
     '1d': '1d', '1w': '1w', '1M': '1M',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance_not_enough': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'invalid': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid_params': (OPERATION_FAILED, TRADE_ERROR),
+        'invalid_price': (INVALID_PRICE, TRADE_ERROR),
+        'invalid_quantity': (INVALID_SIZE, TRADE_ERROR),
+        'not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'on_board_30_minutes': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'ORDER_002': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'ORDER_F0201': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0301': (INVALID_ORDER, TRADE_ERROR),
+        'quantity error': (INVALID_SIZE, TRADE_ERROR),
+        'SYMBOL_002': (BAD_SYMBOL, GENERAL_ERROR),
+        'SYMBOL_005': (BAD_SYMBOL, GENERAL_ERROR),
+        'symbol_is_not_trading': (OPERATION_FAILED, TRADE_ERROR),
+        'user_can_not_trade': (OPERATION_FAILED, TRADE_ERROR),
+            # derived labels (skip on match):
+        'AUTH_001': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_002': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_003': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_004': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_005': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_006': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_007': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_101': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_102': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_103': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_104': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_105': (AUTHENTICATION, GENERAL_ERROR),
+        'AUTH_106': (PERMISSION_DENIED, GENERAL_ERROR),
+        'COMMON_003': (INVALID_ORDER, TRADE_ERROR),
+        'CURRENCY_001': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_001': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_002': (PERMISSION_DENIED, GENERAL_ERROR),
+        'DEPOSIT_003': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_004': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_005': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_006': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_007': (INVALID_ORDER, TRADE_ERROR),
+        'DEPOSIT_008': (INVALID_ORDER, TRADE_ERROR),
+        'Exceeds the minimum notional value of a single order': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_001': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_002': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'FUND_003': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_005': (PERMISSION_DENIED, GENERAL_ERROR),
+        'FUND_014': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_015': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_016': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_017': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_018': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_019': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_020': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_021': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_022': (INVALID_ORDER, TRADE_ERROR),
+        'FUND_044': (INVALID_ORDER, TRADE_ERROR),
+        'insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'insufficient_balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'open_order_min_nominal_value_limit': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_001': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_003': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_004': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_005': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_006': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_007': (PERMISSION_DENIED, GENERAL_ERROR),
+        'ORDER_F0101': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0102': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0103': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0202': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0203': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0401': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0501': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0502': (INVALID_ORDER, TRADE_ERROR),
+        'ORDER_F0601': (INVALID_ORDER, TRADE_ERROR),
+        'SYMBOL_001': (BAD_SYMBOL, GENERAL_ERROR),
+        'SYMBOL_003': (BAD_SYMBOL, GENERAL_ERROR),
+        'SYMBOL_004': (BAD_SYMBOL, GENERAL_ERROR),
+        'symbol_not_support_trading_via_api': (BAD_SYMBOL, GENERAL_ERROR),
+        'The symbol does not support trading via API': (BAD_SYMBOL, GENERAL_ERROR),
+        'TRANSFER_001': (INVALID_ORDER, TRADE_ERROR),
+        'TRANSFER_002': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'TRANSFER_003': (INVALID_ORDER, TRADE_ERROR),
+        'TRANSFER_004': (PERMISSION_DENIED, GENERAL_ERROR),
+        'TRANSFER_005': (PERMISSION_DENIED, GENERAL_ERROR),
+        'TRANSFER_006': (PERMISSION_DENIED, GENERAL_ERROR),
+        'TRANSFER_008': (INVALID_ORDER, TRADE_ERROR),
+        'TRANSFER_009': (INVALID_ORDER, TRADE_ERROR),
+        'TRANSFER_010': (PERMISSION_DENIED, GENERAL_ERROR),
+        'TRANSFER_011': (PERMISSION_DENIED, GENERAL_ERROR),
+        'TRANSFER_012': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_001': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_002': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_003': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_004': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_005': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_006': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_008': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_009': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_010': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_011': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'WITHDRAW_012': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_013': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_014': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_015': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_016': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_017': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_018': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_019': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_020': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_021': (PERMISSION_DENIED, GENERAL_ERROR),
+        'WITHDRAW_022': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_023': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_024': (INVALID_ORDER, TRADE_ERROR),
+        'WITHDRAW_025': (INVALID_ORDER, TRADE_ERROR),
+},
+}
 
 class XtSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -40,6 +178,13 @@ class XtSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -104,58 +249,57 @@ class XtSpotSdk(Base):
 
     # ── Error handling ────────────────────────────────────────────────────────
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            err = str(error).lower()
-            if 'balance_not_enough' in err or 'insufficient' in err:
-                return self.skip_message
-            if 'invalid_quantity' in err or 'invalid_price' in err:
-                return self.skip_message
-            if 'invalid_params' in err or 'invalid' in err:
-                return self.skip_message
-            if 'symbol_is_not_trading' in err or 'user_can_not_trade' in err:
-                return self.skip_message
-            if 'on_board_30_minutes' in err:
-                return self.skip_message
-            if "ORDER_F0201" in str(error):
-                return self.skip_message
-            if "quantity error" in err:
-                return self.skip_message
-            if "ORDER_002" in str(error):
-                return self.skip_message
-            if "ORDER_F0301" in str(error):
-                return self.skip_message
-            if "SYMBOL_005" in str(error):
-                return self.skip_message
-            if "SYMBOL_002" in str(error):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if 'order not found' in err or 'not exist' in err:
-                return self.skip_message
-        elif func in ('get_my_trades', 'get_market_trades', 'get_klines',
-                      'get_symbol_details', 'get_tickers', 'get_account_wallet',
-                      'get_order', 'get_open_orders', 'get_history_orders'):
-            return None
-
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             err = str(error).lower()
+#             if 'balance_not_enough' in err or 'insufficient' in err:
+#                 return self.skip_message
+#             if 'invalid_quantity' in err or 'invalid_price' in err:
+#                 return self.skip_message
+#             if 'invalid_params' in err or 'invalid' in err:
+#                 return self.skip_message
+#             if 'symbol_is_not_trading' in err or 'user_can_not_trade' in err:
+#                 return self.skip_message
+#             if 'on_board_30_minutes' in err:
+#                 return self.skip_message
+#             if "ORDER_F0201" in str(error):
+#                 return self.skip_message
+#             if "quantity error" in err:
+#                 return self.skip_message
+#             if "ORDER_002" in str(error):
+#                 return self.skip_message
+#             if "ORDER_F0301" in str(error):
+#                 return self.skip_message
+#             if "SYMBOL_005" in str(error):
+#                 return self.skip_message
+#             if "SYMBOL_002" in str(error):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if 'order not found' in err or 'not exist' in err:
+#                 return self.skip_message
+#         elif func in ('get_my_trades', 'get_market_trades', 'get_klines',
+#                       'get_symbol_details', 'get_tickers', 'get_account_wallet',
+#                       'get_order', 'get_open_orders', 'get_history_orders'):
+#             return None
+#
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     # ── Symbol formatting ─────────────────────────────────────────────────────
 
     def reformat_symbol(self, symbol):
@@ -527,7 +671,7 @@ class XtSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1196,8 +1340,9 @@ self._user_key(''),
 
 if __name__ == "__main__":
     import json
+    import orjson
     import env
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['XT_MAIN']
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['XT_MAIN']
     client = XtSpotSdk({
         'api_key': account_api['API_KEY'],  
         'secret':account_api['API_SECRET'],
@@ -1206,3 +1351,5 @@ if __name__ == "__main__":
     # print(client.get_bid_ask("BTCUSDT"))
     # print(client.get_balance("USDT"))
     print(client.total_assets())
+
+XtSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

@@ -4,6 +4,8 @@ import time
 import requests
 from urllib.parse import urlencode
 
+import pyureq
+
 
 class LBankSpotApi:
     BASE_URL = "https://api.lbkex.com"
@@ -14,6 +16,9 @@ class LBankSpotApi:
         self.secret = secret
         self.timeout = timeout
         self.scraping = scraping
+        # pyureq.Session for authenticated traffic (repo-wide pattern);
+        # self.scraping stays configurable for public reads.
+        self.session = pyureq.Session()
         self.proxies = proxies or {}
         self.save_header = save_header
         self.header = {}
@@ -79,13 +84,13 @@ class LBankSpotApi:
         try:
             headers = {'Content-Type': 'application/x-www-form-urlencoded'}
             if method == "GET":
-                resp = self.scraping.get(url, params=params_with_key, headers=headers,
+                resp = self.session.get(url, params=params_with_key, headers=headers,
+                                        timeout=self.timeout,
+                                        proxies=self.proxies)
+            else:
+                resp = self.session.post(url, data=params_with_key, headers=headers,
                                          timeout=self.timeout,
                                          proxies=self.proxies)
-            else:
-                resp = self.scraping.post(url, data=params_with_key, headers=headers,
-                                          timeout=self.timeout,
-                                          proxies=self.proxies)
             if self.save_header:
                 self.header = dict(resp.headers)
             return resp.json()

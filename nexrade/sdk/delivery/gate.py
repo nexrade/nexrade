@@ -1,5 +1,6 @@
 import inspect
 import json
+import orjson
 import os
 import sys
 
@@ -105,7 +106,8 @@ class GateDeliverySdk(Base):
             print(f"{message}")
 
     def _default_handle_error(self,func,error,*args, **kwargs):
-        mess =f"*ERROR* {func} {error} {kwargs} {args}"
+        venue = f"{getattr(self, 'exchange', '')}-{getattr(self, 'market_type', '')}"
+        mess =f"*ERROR* {func} | {venue} | {error} {kwargs} {args}"
         self.log(mess)
         if func=='get_price':
             return 0
@@ -380,7 +382,7 @@ class GateDeliverySdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """Unified nexrade ticker schema for Gate.io delivery contracts."""
         try:
             raw = self.get_tickers(delay)
@@ -928,7 +930,7 @@ if __name__ == "__main__":
     import numpy as np
     from  utils import indicator
     
-    account_api = json.loads(os.environ['NEXRADE_ACCOUNT'])['GATE_MAIN']
+    account_api = orjson.loads(os.environ['NEXRADE_ACCOUNT'])['GATE_MAIN']
     # print (spot_client.get_precision("BTCUSDT"))
     spot_client =GateDeliverySdk({
         'api_key':  account_api['API_KEY'],

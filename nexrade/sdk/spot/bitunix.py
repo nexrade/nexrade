@@ -13,6 +13,8 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 from nexrade.api.bitunix import BitunixSpotApi
 from nexrade.utils import common
@@ -20,6 +22,61 @@ from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cac
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': {},
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'cancelled': (ORDER_CLOSED, CANCEL_ERROR),
+        'does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Insufficient balance': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'not found': (OPERATION_FAILED, TRADE_ERROR),
+        'rate limit': (RATE_LIMIT_EXCEEDED, TRADE_ERROR),
+            # venue-doc labels:
+        '20001': (BAD_SYMBOL, GENERAL_ERROR),
+        '20002': (RISK_LIMIT_EXCEEDED, TRADE_ERROR),
+        '20003': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '20005': (INVALID_LEVERAGE, TRADE_ERROR),
+        '20007': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '20008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '20011': (PERMISSION_DENIED, GENERAL_ERROR),
+        '20012': (NOT_SUPPORTED, GENERAL_ERROR),
+        '20013': (PERMISSION_DENIED, GENERAL_ERROR),
+        '20014': (AUTHENTICATION, GENERAL_ERROR),
+        '20015': (NOT_SUPPORTED, GENERAL_ERROR),
+        '30013': (INVALID_SIZE, TRADE_ERROR),
+        '30014': (INVALID_PRICE, TRADE_ERROR),
+        '30015': (INVALID_PRICE, TRADE_ERROR),
+        '30016': (INVALID_SIZE, TRADE_ERROR),
+        '30017': (INVALID_SIZE, TRADE_ERROR),
+        '30039': (INVALID_SIZE, TRADE_ERROR),
+        '30040': (PERMISSION_DENIED, GENERAL_ERROR),
+        '403': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10002': (INVALID_ORDER, TRADE_ERROR),
+        '10003': (AUTHENTICATION, GENERAL_ERROR),
+        '10004': (PERMISSION_DENIED, GENERAL_ERROR),
+        '10007': (AUTHENTICATION, GENERAL_ERROR),
+        '10008': (INVALID_ORDER, TRADE_ERROR),
+        '40008': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+},
+}
 
 class BitunixSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -36,6 +93,13 @@ class BitunixSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -104,35 +168,34 @@ class BitunixSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, *args, **kwargs):
-        """Handle errors based on function type"""
-        mess = f"*ERROR* {func} {error} {kwargs} {args}"
-        self.log(mess)
-        print(mess)
-        
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            # Handle common trading errors
-            error_str = str(error)
-            err = error_str.lower()
-            if any(x in error_str for x in ['Insufficient balance', 'insufficient', 'balance']):
-                return self.skip_message
-            if 'rate limit' in err:
-                sleep(random.randint(self.error_waiting * 2, self.error_waiting * 5))
-                return self.skip_message
-        elif func == 'cancel_order' or func == 'cancel_orders':
-            err = str(error).lower()
-            if any(x in err for x in ['not found', 'does not exist', 'cancelled']):
-                return self.skip_message
-        
-        sleep(random.randint(self.error_waiting, (self.error_waiting + 10) * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, *args, **kwargs):
+#         """Handle errors based on function type"""
+#         mess = f"*ERROR* {func} {error} {kwargs} {args}"
+#         self.log(mess)
+#         print(mess)
+#
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             # Handle common trading errors
+#             error_str = str(error)
+#             err = error_str.lower()
+#             if any(x in error_str for x in ['Insufficient balance', 'insufficient', 'balance']):
+#                 return self.skip_message
+#             if 'rate limit' in err:
+#                 sleep(random.randint(self.error_waiting * 2, self.error_waiting * 5))
+#                 return self.skip_message
+#         elif func == 'cancel_order' or func == 'cancel_orders':
+#             err = str(error).lower()
+#             if any(x in err for x in ['not found', 'does not exist', 'cancelled']):
+#                 return self.skip_message
+#
+#         sleep(random.randint(self.error_waiting, (self.error_waiting + 10) * 2))
+#         return self.error_message
     def get_price(self, symbol, is_ask=True, delay=-1):
         """Get best bid or ask price for a symbol"""
         current_function = inspect.currentframe().f_code.co_name
@@ -545,7 +608,7 @@ class BitunixSpotSdk(Base):
         except Exception as e:
             return self.handle_error(current_function, e, self.exchange)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1199,3 +1262,5 @@ if __name__ == "__main__":
               
     for item in sortArr:
         print (f"{item[0]} {item[1]}")
+
+BitunixSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

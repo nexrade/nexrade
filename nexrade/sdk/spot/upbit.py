@@ -14,6 +14,8 @@ from typing import Dict, Any, Tuple
 from datetime import datetime, timedelta, timezone
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import random
 from nexrade.api.upbit import UpbitSpotApi
@@ -36,6 +38,44 @@ _TIMEFRAME_MAP = {
 }
 
 
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'insufficient_funds': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'min_total': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'under_min_total_ask': (OPERATION_FAILED, TRADE_ERROR),
+        'under_min_total_bid': (OPERATION_FAILED, TRADE_ERROR),
+            # derived labels (skip on match):
+        'invalid_access_key': (AUTHENTICATION, GENERAL_ERROR),
+        'invalid_funds': (INVALID_ORDER, TRADE_ERROR),
+        'jwt_verification': (AUTHENTICATION, GENERAL_ERROR),
+        'Missing request parameter error. Check the required parameters!': (INVALID_ORDER, TRADE_ERROR),
+        'order_not_found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'out_of_scope': (PERMISSION_DENIED, GENERAL_ERROR),
+        'side is missing, side does not have a valid value': (INVALID_ORDER, TRADE_ERROR),
+        'thirdparty_agreement_required': (PERMISSION_DENIED, GENERAL_ERROR),
+        'This key has expired.': (AUTHENTICATION, GENERAL_ERROR),
+        'volume_too_large': (INVALID_ORDER, TRADE_ERROR),
+},
+}
+
 class UpbitSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
@@ -51,6 +91,13 @@ class UpbitSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -142,44 +189,43 @@ class UpbitSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        """Default error handler"""
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func == 'place_order' or func == 'batch_place_orders':
-            err = str(error).lower()
-            if "insufficient_funds" in err:
-                return self.skip_message
-            if "min_total" in err:
-                return self.skip_message
-            if "under_min_total_ask" in err:
-                return self.skip_message
-            if "under_min_total_bid" in err:
-                return self.skip_message
-        elif func == 'cancel_order':
-            err = str(error).lower()
-            if "order not found" in err:
-                return self.skip_message
-        elif func == 'cancel_orders':
-            err = str(error).lower()
-            if "order not found" in err:
-                return self.skip_message
-
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         """Default error handler"""
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func == 'place_order' or func == 'batch_place_orders':
+#             err = str(error).lower()
+#             if "insufficient_funds" in err:
+#                 return self.skip_message
+#             if "min_total" in err:
+#                 return self.skip_message
+#             if "under_min_total_ask" in err:
+#                 return self.skip_message
+#             if "under_min_total_bid" in err:
+#                 return self.skip_message
+#         elif func == 'cancel_order':
+#             err = str(error).lower()
+#             if "order not found" in err:
+#                 return self.skip_message
+#         elif func == 'cancel_orders':
+#             err = str(error).lower()
+#             if "order not found" in err:
+#                 return self.skip_message
+#
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def get_bid_ask(self, symbol: str, delay=-1) -> Tuple[float, float]:
         """Get best bid/ask prices for a symbol"""
         current_function = inspect.currentframe().f_code.co_name
@@ -631,7 +677,7 @@ class UpbitSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1140,3 +1186,5 @@ if __name__ == "__main__":
     a = spot.get_price("BTCKRW", True, 0)
     print(a)
     print(b)
+
+UpbitSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

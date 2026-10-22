@@ -1,4 +1,5 @@
 import json
+import orjson
 import time
 import hmac
 import hashlib
@@ -110,7 +111,7 @@ class WhiteBitSpotApi:
         params['nonceWindow'] = True
         
         # Convert to JSON string
-        body_json = json.dumps(params, separators=(',', ':'))
+        body_json = orjson.dumps(params).decode('utf-8')
         
         # Base64 encode the payload
         payload = base64.b64encode(body_json.encode('utf-8')).decode('utf-8')

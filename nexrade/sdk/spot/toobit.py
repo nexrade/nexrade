@@ -10,6 +10,8 @@ from time import sleep
 from typing import Any, Dict
 from nexrade.utils import common
 from nexrade.sdk.base import Base
+from nexrade.sdk.errors import *
+
 from nexrade.sdk.base_spot import BaseSpot
 import re
 import random
@@ -24,6 +26,146 @@ _TIMEFRAME_MAP = {
     '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
 }
 
+
+# ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
+# Metadata + error policy. `exceptions` maps an error key to
+# (PRECISE_CLASS, COARSE_TYPE); the handler returns self.skip_message on a
+# match and self.error_message (after `error_waiting`) otherwise. Numeric
+# keys match token-anchored, text keys case-insensitively (see Base._classify_error).
+EXCHANGE_INFO = {
+    'exchange': EXCHANGE,
+    'type': 'CEX',
+    'market_type': 'SPOT',
+    'supports_testnet': True,
+    'timeframes': _TIMEFRAME_MAP,
+    'sentinels': {
+        'get_balance': (0, 0),
+        'get_bid_ask': (0, 0),
+        'get_price': 0,
+    },
+    # Generic handler: matched -> skip_message; unmatched -> sleep + error_message.
+    # Key order = match order; specific keys must precede broad text keys.
+    'exceptions': {
+        'Balance insufficient': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'INVALID_PARAM_VALUE': (OPERATION_FAILED, TRADE_ERROR),
+        'LOT_SIZE': (INVALID_SIZE, TRADE_ERROR),
+        'MIN_NOTIONAL': (OPERATION_FAILED, TRADE_ERROR),
+        'Order does not exist': (OPERATION_FAILED, TRADE_ERROR),
+        'order not found': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'PRICE_FILTER': (INVALID_PRICE, TRADE_ERROR),
+            # derived labels (skip on match):
+        '-1000': (OPERATION_FAILED, TRADE_ERROR),
+        '-1001': (OPERATION_FAILED, TRADE_ERROR),
+        '-1002': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1004': (INVALID_ORDER, TRADE_ERROR),
+        '-1005': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1006': (OPERATION_FAILED, TRADE_ERROR),
+        '-1007': (OPERATION_FAILED, TRADE_ERROR),
+        '-1014': (OPERATION_FAILED, TRADE_ERROR),
+        '-1023': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1100': (INVALID_ORDER, TRADE_ERROR),
+        '-1101': (INVALID_ORDER, TRADE_ERROR),
+        '-1102': (INVALID_ORDER, TRADE_ERROR),
+        '-1103': (INVALID_ORDER, TRADE_ERROR),
+        '-1104': (INVALID_ORDER, TRADE_ERROR),
+        '-1105': (INVALID_ORDER, TRADE_ERROR),
+        '-1106': (INVALID_ORDER, TRADE_ERROR),
+        '-1107': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1111': (INVALID_ORDER, TRADE_ERROR),
+        '-1114': (INVALID_ORDER, TRADE_ERROR),
+        '-1115': (INVALID_ORDER, TRADE_ERROR),
+        '-1116': (INVALID_ORDER, TRADE_ERROR),
+        '-1117': (INVALID_ORDER, TRADE_ERROR),
+        '-1118': (INVALID_ORDER, TRADE_ERROR),
+        '-1119': (INVALID_ORDER, TRADE_ERROR),
+        '-1120': (INVALID_ORDER, TRADE_ERROR),
+        '-1121': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1128': (INVALID_ORDER, TRADE_ERROR),
+        '-1129': (INVALID_ORDER, TRADE_ERROR),
+        '-1130': (INVALID_ORDER, TRADE_ERROR),
+        '-1131': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-1141': (INVALID_ORDER, TRADE_ERROR),
+        '-1142': (INVALID_ORDER, TRADE_ERROR),
+        '-1143': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-1146': (OPERATION_FAILED, TRADE_ERROR),
+        '-1147': (OPERATION_FAILED, TRADE_ERROR),
+        '-1148': (INVALID_ORDER, TRADE_ERROR),
+        '-1149': (OPERATION_FAILED, TRADE_ERROR),
+        '-1150': (OPERATION_FAILED, TRADE_ERROR),
+        '-1153': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1156': (INVALID_ORDER, TRADE_ERROR),
+        '-1158': (INVALID_ORDER, TRADE_ERROR),
+        '-1165': (INVALID_ORDER, TRADE_ERROR),
+        '-1166': (INVALID_ORDER, TRADE_ERROR),
+        '-1172': (OPERATION_FAILED, TRADE_ERROR),
+        '-1181': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1182': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-120041': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-120072': (INVALID_ORDER, TRADE_ERROR),
+        '-120078': (INVALID_ORDER, TRADE_ERROR),
+        '-1204': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1205': (INVALID_ORDER, TRADE_ERROR),
+        '-120510': (INVALID_ORDER, TRADE_ERROR),
+        '-120511': (INVALID_ORDER, TRADE_ERROR),
+        '-120512': (INVALID_ORDER, TRADE_ERROR),
+        '-1207': (INVALID_ORDER, TRADE_ERROR),
+        '-1208': (INVALID_ORDER, TRADE_ERROR),
+        '-1209': (INVALID_ORDER, TRADE_ERROR),
+        '-1210': (INVALID_ORDER, TRADE_ERROR),
+        '-1211': (INVALID_ORDER, TRADE_ERROR),
+        '-1212': (INVALID_ORDER, TRADE_ERROR),
+        '-1213': (BAD_SYMBOL, GENERAL_ERROR),
+        '-1214': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1215': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1217': (INVALID_ORDER, TRADE_ERROR),
+        '-1300': (INVALID_ORDER, TRADE_ERROR),
+        '-1400': (INVALID_ORDER, TRADE_ERROR),
+        '-1401': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-1402': (OPERATION_FAILED, TRADE_ERROR),
+        '-1403': (OPERATION_FAILED, TRADE_ERROR),
+        '-1408': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-1410': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-1413': (INVALID_ORDER, TRADE_ERROR),
+        '-1414': (INVALID_ORDER, TRADE_ERROR),
+        '-1415': (INVALID_ORDER, TRADE_ERROR),
+        '-1416': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-2010': (OPERATION_FAILED, TRADE_ERROR),
+        '-2011': (OPERATION_FAILED, TRADE_ERROR),
+        '-2013': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        '-2014': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-2015': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-2016': (INVALID_ORDER, TRADE_ERROR),
+        '-2017': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-2018': (PERMISSION_DENIED, GENERAL_ERROR),
+        '-3000': (INVALID_ORDER, TRADE_ERROR),
+        '-3002': (INVALID_ORDER, TRADE_ERROR),
+        '-3052': (INVALID_ORDER, TRADE_ERROR),
+        '-3103': (INVALID_ORDER, TRADE_ERROR),
+        '-3110': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        '-3127': (OPERATION_FAILED, TRADE_ERROR),
+        '-3129': (INVALID_ORDER, TRADE_ERROR),
+        '-3131': (NOT_SUPPORTED, GENERAL_ERROR),
+        '-3132': (INVALID_ORDER, TRADE_ERROR),
+        '-3133': (INVALID_ORDER, TRADE_ERROR),
+        '-3141': (INVALID_ORDER, TRADE_ERROR),
+        '-3142': (INVALID_ORDER, TRADE_ERROR),
+        '-3143': (INVALID_ORDER, TRADE_ERROR),
+        '-3144': (INVALID_ORDER, TRADE_ERROR),
+        '-3145': (INVALID_ORDER, TRADE_ERROR),
+        '-3148': (INVALID_ORDER, TRADE_ERROR),
+        '-3149': (INVALID_ORDER, TRADE_ERROR),
+        '-3150': (NOT_SUPPORTED, GENERAL_ERROR),
+        '-3151': (NOT_SUPPORTED, GENERAL_ERROR),
+        '-3152': (INVALID_ORDER, TRADE_ERROR),
+        '-3153': (INVALID_ORDER, TRADE_ERROR),
+        'Account has insufficient balance for requested action': (INSUFFICIENT_FUNDS, TRADE_ERROR),
+        'Duplicate order sent': (INVALID_ORDER, TRADE_ERROR),
+        'QTY is zero or less': (INVALID_ORDER, TRADE_ERROR),
+        'This action disabled is on this account': (PERMISSION_DENIED, GENERAL_ERROR),
+        'Unknown order sent': (ORDER_NOT_FOUND, CANCEL_ERROR),
+        'Unsupported order combination': (INVALID_ORDER, TRADE_ERROR),
+},
+}
 
 class ToobitSpotSdk(Base):
     def __init__(self, config: Dict[str, Any]):
@@ -40,6 +182,13 @@ class ToobitSpotSdk(Base):
         self.save_header = config.get('save_header', False)
         self.redis_cache = resolve_cache(config)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
+        self.EXCHANGE_INFO = EXCHANGE_INFO
+        _extra = config.get('exceptions')
+        if isinstance(_extra, dict):
+            merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
+            merged.update(_extra)
+            self.EXCHANGE_INFO = dict(self.EXCHANGE_INFO)
+            self.EXCHANGE_INFO['exceptions'] = merged
         self.handle_error = config.get('handle_error', None) or self._default_handle_error
         self.create_symbol_details = config.get('create_symbol_details', False)
         self.testnet = config.get('testnet', False)
@@ -119,44 +268,43 @@ class ToobitSpotSdk(Base):
         else:
             print(f"{message}")
 
-    def _default_handle_error(self, func, error, params=None, *args, **kwargs):
-        if self.is_show_error:
-            mess = f"*ERROR* {func} | {error}"
-            if html_error := self.extract_html_error(error):
-                mess += f" | html_error={html_error}"
-            if params:
-                mess += f" | params={params}"
-            self.log(mess)
-        if func == 'get_price':
-            return 0
-        elif func == 'get_bid_ask':
-            return 0, 0
-        elif func == 'get_balance':
-            return 0, 0
-        elif func in ('place_order', 'batch_place_orders'):
-            err = str(error).lower()
-            if "Balance insufficient" in str(error):
-                return self.skip_message
-            if "balance insufficient" in err:
-                return self.skip_message
-            if "MIN_NOTIONAL" in str(error):
-                return self.skip_message
-            if "LOT_SIZE" in str(error):
-                return self.skip_message
-            if "PRICE_FILTER" in str(error):
-                return self.skip_message
-            if "INVALID_PARAM_VALUE" in str(error):
-                return self.skip_message
-        elif func in ('cancel_order', 'cancel_orders'):
-            err = str(error).lower()
-            if "order not found" in err:
-                return self.skip_message
-            if "Order does not exist" in str(error):
-                return self.skip_message
-        if not self.debug:
-            sleep(random.randint(self.error_waiting, self.error_waiting * 2))
-        return self.error_message
-
+#     def _default_handle_error(self, func, error, params=None, *args, **kwargs):
+#         if self.is_show_error:
+#             mess = f"*ERROR* {func} | {error}"
+#             if html_error := self.extract_html_error(error):
+#                 mess += f" | html_error={html_error}"
+#             if params:
+#                 mess += f" | params={params}"
+#             self.log(mess)
+#         if func == 'get_price':
+#             return 0
+#         elif func == 'get_bid_ask':
+#             return 0, 0
+#         elif func == 'get_balance':
+#             return 0, 0
+#         elif func in ('place_order', 'batch_place_orders'):
+#             err = str(error).lower()
+#             if "Balance insufficient" in str(error):
+#                 return self.skip_message
+#             if "balance insufficient" in err:
+#                 return self.skip_message
+#             if "MIN_NOTIONAL" in str(error):
+#                 return self.skip_message
+#             if "LOT_SIZE" in str(error):
+#                 return self.skip_message
+#             if "PRICE_FILTER" in str(error):
+#                 return self.skip_message
+#             if "INVALID_PARAM_VALUE" in str(error):
+#                 return self.skip_message
+#         elif func in ('cancel_order', 'cancel_orders'):
+#             err = str(error).lower()
+#             if "order not found" in err:
+#                 return self.skip_message
+#             if "Order does not exist" in str(error):
+#                 return self.skip_message
+#         if not self.debug:
+#             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
+#         return self.error_message
     def reformat_symbol(self, symbol):
         """Toobit uses Binance-style uppercase symbols: BTCUSDT"""
         return symbol.upper()
@@ -530,7 +678,7 @@ class ToobitSpotSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_ticker_normalize(self, delay=-1):
+    def get_tickers_normalize(self, delay=-1):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
@@ -1015,8 +1163,9 @@ self._user_key(''),
 
 if __name__ == "__main__":
     import json
+    import orjson
     import os
-    account_api = json.loads(os.environ['BOT_ACCOUNT'])['TOOBIT_MAIN']
+    account_api = orjson.loads(os.environ['BOT_ACCOUNT'])['TOOBIT_MAIN']
     client = ToobitSpotSdk({
         'api_key': account_api['API_KEY'],
         'secret': account_api['API_SECRET'],
@@ -1025,3 +1174,5 @@ if __name__ == "__main__":
     print(client.get_bid_ask("BTCUSDT"))
     print(client.get_balance("USDT"))
     print(client.total_assets())
+
+ToobitSpotSdk.EXCHANGE_INFO = EXCHANGE_INFO

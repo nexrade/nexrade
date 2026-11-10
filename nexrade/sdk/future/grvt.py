@@ -15,6 +15,7 @@ from nexrade.sdk.errors import *
 
 from nexrade.sdk.base_future import BaseFuture
 import re
+import inspect
 import random
 from nexrade.api.grvt import GrvtFutureApi
 from nexrade.utils import common
@@ -33,6 +34,23 @@ _TIMEFRAME_MAP = {
     '1d': 'CI_1_D', '1w': 'CI_1_W',
 }
 
+# /full/v1/book only accepts fixed depth levels (verified live 2026-10-26:
+# 10, 50, 100, 500 — any other value answers 3031 "Depth is invalid",
+# including 1/2/5/20/150 which used to work). Requests snap up to the
+# nearest accepted level.
+_BOOK_DEPTHS = (10, 50, 100, 500)
+
+
+def _snap_book_depth(limit):
+    try:
+        want = int(limit)
+    except (TypeError, ValueError):
+        want = 10
+    for d in _BOOK_DEPTHS:
+        if want <= d:
+            return d
+    return _BOOK_DEPTHS[-1]
+
 
 # ── EXCHANGE_INFO ─────────────────────────────────────────────────────────────
 # Metadata + error policy. `exceptions` maps an error key to
@@ -45,7 +63,11 @@ EXCHANGE_INFO = {
     'market_type': 'FUTURE',
     'supports_hedge': 'true',
     'supports_testnet': 'false',
-    'timeframes': _TIMEFRAME_MAP,
+       'timeframes': _TIMEFRAME_MAP,
+    # GRVT retired the bulk ticker endpoint — /full/v1/ticker requires a
+    # per-instrument body (empty body → 1004/404) and there is no bulk
+    # alternative on the live host.
+    'unsupported_methods': ('get_tickers', 'get_tickers_normalize'),
     'sentinels': {
         'get_price': 0,
         'get_bid_ask': (0, 0),
@@ -260,7 +282,7 @@ class GrvtFutureSdk(Base):
                 return cacheDict['value']
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'instrument': re_symbol, 'depth': limit}
+            params = {'instrument': re_symbol, 'depth': _snap_book_depth(limit)}
             response = self.session_unauth.get_orderbook(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
@@ -272,7 +294,7 @@ class GrvtFutureSdk(Base):
     def get_orderbook_normalize(self, symbol, limit=20):
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'instrument': re_symbol, 'depth': limit}
+            params = {'instrument': re_symbol, 'depth': _snap_book_depth(limit)}
             response = self.session_unauth.get_orderbook(params)
 
             if not self.is_success(response):
@@ -309,7 +331,9 @@ class GrvtFutureSdk(Base):
                 return float(v['ask']) if is_ask else float(v['bid'])
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'instrument': re_symbol, 'depth': 1}
+            # 10 is the shallowest accepted depth (1 is rejected with 3031);
+            # only the first level is read either way.
+            params = {'instrument': re_symbol, 'depth': 10}
             response = self.session_unauth.get_orderbook(params)
             if self.is_success(response):
                 data = response.get('result', response) if isinstance(response, dict) else {}
@@ -346,7 +370,9 @@ class GrvtFutureSdk(Base):
                 return float(v['bid']), float(v['ask'])
         try:
             re_symbol = self.reformat_symbol(symbol)
-            params = {'instrument': re_symbol, 'depth': 1}
+            # 10 is the shallowest accepted depth (1 is rejected with 3031);
+            # only the first level is read either way.
+            params = {'instrument': re_symbol, 'depth': 10}
             response = self.session_unauth.get_orderbook(params)
             if self.is_success(response):
                 data = response.get('result', response) if isinstance(response, dict) else {}
@@ -548,61 +574,24 @@ class GrvtFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers(self, delay=-1):
+        current_function = inspect.currentframe().f_code.co_name
+        delay = delay if delay != -1 else self.delays.get(current_function, 0)
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "")
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
-        try:
-            params = {}
-            response = self.session_unauth.get_tickers(params)
-            if self.is_success(response):
-                self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "", response, 9999)
-                return response
-            raise Exception(response)
-        except Exception as e:
-            return self.log_error(e)
+        # GRVT retired the empty-body bulk form of POST /full/v1/ticker — it
+        # now answers {'code': 1004, 'status': 404} ("Data Not Found") and the
+        # docs list `instrument` as required. Per-instrument fan-out was tried
+        # and rejected (blocked for minutes at 184 instruments); declared
+        # unsupported here instead. Use get_price / get_bid_ask per symbol.
+        # Declared unsupported in EXCHANGE_INFO['unsupported_methods'].
+        return self.unsupported_method(current_function)
 
     def get_tickers_normalize(self, delay=-1):
-        """
-        Return all 24h tickers in the unified nexrade ticker schema.
-
-        GRVT tickers use snake_case fields: ``instrument`` (e.g. BTC_USDT_Perp),
-        ``last_price``, ``best_bid_price`` / ``best_ask_price``,
-        ``high_price_24h`` / ``low_price_24h``, ``volume_24h`` (base),
-        ``volume_24h_quote`` (quote), ``mark_price``, and a nanosecond
-        ``event_time``. ``clean_symbol`` strips the '_' separators and
-        '_Perp' becomes 'PERP' in the unified symbol (matches the pattern
-        used by other perpetual-suffixed exchanges like crypto.com).
-
-        Returns:
-            list[dict]: one dict per symbol, in the format described by
-                nexrade.utils.normalize._UNIFIED_TICKER_KEYS.
-                Empty list on error.
-        """
-        try:
-            raw = self.get_tickers(delay)
-            records = self.unwrap_tickers_response(raw, candidate_paths=[('result',), ('result', 'tickers')])
-            normalized = [
-                self.normalize_ticker_record(
-                    r,
-                    symbol_keys=('instrument', 'symbol'),
-                    last_keys=('last_price', 'mark_price'),
-                    bid_keys=('best_bid_price', 'bid_price'),
-                    ask_keys=('best_ask_price', 'ask_price'),
-                    open_keys=('open_price_24h', 'open_price'),
-                    high_keys=('high_price_24h', 'high_price'),
-                    low_keys=('low_price_24h', 'low_price'),
-                    vol_keys=('volume_24h', 'volume'),
-                    quote_vol_keys=('volume_24h_quote', 'quote_volume'),
-                    change_keys=('price_change_24h', 'change_24h'),
-                    change_pct_keys=('price_change_percent_24h', 'change_percent_24h'),
-                    ts_keys=('event_time', 'timestamp'),
-                )
-                for r in records
-            ]
-            return [r for r in normalized if r]
-        except Exception as e:
-            return self.log_error(e) or []
+        # The underlying get_tickers is declared unsupported, so the
+        # normalized view has nothing to normalize. Never raises.
+        return self.unsupported_method('get_tickers_normalize')
 
     def get_precision(self, symbol=None, delay=999):
         """Precision map keyed by the unified symbol (BTCUSDT — derived

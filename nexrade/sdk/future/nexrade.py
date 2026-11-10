@@ -46,10 +46,11 @@ _REGISTRY = {
     'blofin':  ('nexrade.sdk.future.blofin',  'BlofinFutureSdk'),
     'coinw':   ('nexrade.sdk.future.coinw',   'CoinwFutureSdk'),
     'extended': ('nexrade.sdk.future.extended', 'ExtendedFutureSdk'),
+    'deepcoin': ('nexrade.sdk.future.deepcoin', 'DeepcoinFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs
-_MIXED_ONLY = {'exchanges', 'account_map', 'env_data'}
+_MIXED_ONLY = {'exchanges', 'account_map', 'env_data', 'skip_exchanges', 'skip_exchange'}
 
 # Extra fields to pull from the env account dict per exchange.
 # Standard fields (api_key, secret, passphrase) are always extracted automatically.
@@ -62,6 +63,16 @@ _ACCOUNT_FIELD_MAP: Dict[str, Dict[str, str]] = {
                  'vault_id': 'VAULT_ID'},
 }
 
+# Venues excluded from exchanges='all' in the Futures aggregator. Mirrors the
+# spot aggregator's default-skip concept: these futures endpoints are broken
+# at the network level right now, so loading them only produces per-cycle
+# error logs and empty boards.
+#   bitmart  — api-cloud-v2.bitmart.com does not resolve from some networks.
+#   coinex   — futures board returns an empty list; the venue answers other
+#              paths but tickers come back nothing usable.
+# Pass skip_exchanges=[] to opt back in explicitly.
+_DEFAULT_SKIP_EXCHANGES = {'bitmart', 'coinex'}
+
 
 class Futures(Base):
     """
@@ -72,7 +83,17 @@ class Futures(Base):
     -----------
     exchanges     : list of exchange names, or 'all' to load every registered exchange.
                     Default: 'all'
-                    Available: bybit, gate, mexc, bitget, phemex, kucoin
+    skip_exchanges: list/string of exchange names to exclude after resolving exchanges.
+                    Default: ['bitmart', 'coinex'] — venues whose public futures API
+                    is currently unreachable (BitMart's host is unresolvable from
+                    some networks; CoinEx's board returns nothing usable). The
+                    default only applies when 'exchanges' is 'all': an explicitly
+                    named exchange is never dropped, so
+                    Futures({'exchanges': ['bitmart']}) loads bitmart. Pass
+                    skip_exchanges=[] to opt every default-skipped venue back in
+                    for 'all'. 'skip_exchange' is accepted as an alias, and an
+                    explicitly supplied skip list always applies — including to
+                    an explicitly named exchange.
     account_map   : dict controlling which env account key maps to which exchange.
                     'prefix'  — suffix appended to exchange name to build env key.
                                 e.g. prefix='_MAIN' → looks for 'BYBIT_MAIN', 'GATE_MAIN', ...
@@ -151,8 +172,34 @@ class Futures(Base):
         exchanges_cfg = config.get('exchanges', 'all')
         if exchanges_cfg == 'all' or exchanges_cfg == ['all']:
             exchanges = list(_REGISTRY.keys())
+            # 'all' is a bulk request — the default skip set applies.
+            is_explicit = False
         else:
-            exchanges = [e.lower() for e in exchanges_cfg]
+            exchanges = [self._resolve(e) for e in self._as_list(exchanges_cfg)]
+            # The caller named these exchanges, so they are asking for them
+            # by name and the default skip set must not silently drop them.
+            is_explicit = True
+
+        # An explicitly supplied skip_exchanges / skip_exchange is the
+        # caller's own instruction and always applies, to an explicit
+        # request as well as to 'all'. Only the DEFAULT set yields to an
+        # explicit request: without that, ``Futures(exchanges=['coinex'])``
+        # would resolve to a missing client and ``futures['coinex']`` would
+        # raise, because coinex is in _DEFAULT_SKIP_EXCHANGES.
+        # The default set exists to keep ``exchanges='all'`` quiet, not to
+        # make a named venue unreachable.
+        #
+        # Presence of the key is what counts, not its value: passing
+        # skip_exchanges=None (or skip_exchange=None) means "skip nothing",
+        # and must keep meaning that.
+        if 'skip_exchanges' in config:
+            skip_cfg = config['skip_exchanges']
+        elif 'skip_exchange' in config:
+            skip_cfg = config['skip_exchange']
+        else:
+            skip_cfg = [] if is_explicit else _DEFAULT_SKIP_EXCHANGES
+        skip_exchanges = {self._resolve(e) for e in self._as_list(skip_cfg)}
+        exchanges = [e for e in exchanges if e not in skip_exchanges]
 
         # ── Build shared config (strip aggregator-only keys) ──────────────
         shared = {k: v for k, v in config.items() if k not in _MIXED_ONLY}
@@ -198,6 +245,15 @@ class Futures(Base):
     def _resolve(self, key: str) -> str:
         """Normalize 'gate_future' → 'gate', 'BYBIT' → 'bybit'."""
         return key.lower().removesuffix('_future')
+
+    @staticmethod
+    def _as_list(value):
+        """Normalize scalar/list config values into a list."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        return list(value)
 
     @staticmethod
     def _expected_credential_keys(account_map, exchange, prefix):

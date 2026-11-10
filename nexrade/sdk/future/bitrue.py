@@ -15,6 +15,7 @@ from nexrade.sdk.errors import *
 
 from nexrade.sdk.base_future import BaseFuture
 import re
+import inspect
 import random
 from concurrent.futures import ThreadPoolExecutor
 from nexrade.api.bitrue import BitrueFutureApi
@@ -70,6 +71,11 @@ EXCHANGE_INFO = {
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
+    # /fapi/v1/ticker requires a per-contract contractName; there is no bulk
+    # route. The hundreds-of-requests fan-out tripped Bitrue's CDN into
+    # transient {'msg': 'failed'} / 403 responses, so it is declared
+    # unsupported rather than silently degrading.
+    'unsupported_methods': ('get_tickers', 'get_tickers_normalize'),
     'sentinels': {
         'get_price': 0,
         'get_bid_ask': (0, 0),
@@ -582,139 +588,24 @@ class BitrueFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers(self, delay=-1):
-        """All 24h tickers, assembled by fan-out.
-
-        Bitrue has no bulk ticker endpoint — ``/fapi/v1/ticker`` needs a
-        ``contractName`` — so this issues one request per contract in a thread
-        pool and returns a synthetic ``{'code': '0', 'data': [...]}`` envelope
-        with ``symbol`` injected into each row. Cached for 60s by default
-        because it is ~713 requests.
-        """
+        current_function = inspect.currentframe().f_code.co_name
+        delay = delay if delay != -1 else self.delays.get(current_function, 0)
         if delay > 0:
             cacheDict = self.redis_cache.get_data(self.redis_cache.TICKER, self._cache_key(), "")
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
-        try:
-            details = self.get_symbol_details(9999)
-            if not self.is_success(details):
-                raise Exception(details)
-            rows = details if isinstance(details, list) else details.get('data') or []
-            natives = [r['symbol'] for r in rows
-                       if isinstance(r, dict) and r.get('symbol')
-                       and int(r.get('status') or 0) == 1]
-            if not natives:
-                raise Exception(details)
-
-            # One pooled session for the whole sweep. The bare `requests`
-            # module opens a fresh TCP+TLS connection per call, which measured
-            # ~4x slower over 700 symbols (35s vs 9s). Only built when the
-            # caller left `scraping` as the default module; a caller-supplied
-            # session already pools.
-            fanout_api = self.session_unauth
-            own_session = None
-            if self.scraping is requests:
-                own_session = requests.Session()
-                fanout_api = BitrueFutureApi("", "", None, self.timeout,
-                                             scraping=own_session, testnet=self.testnet)
-
-            def one(native):
-                try:
-                    t = fanout_api.get_ticker({'contractName': native})
-                    if isinstance(t, dict) and 'last' in t:
-                        return {**t, 'symbol': native}
-                except Exception:
-                    return None
-                return None
-
-            try:
-                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                    results = [r for r in pool.map(one, natives) if r]
-            finally:
-                if own_session is not None:
-                    own_session.close()
-            if not results:
-                raise Exception('no tickers returned')
-            # A partial sweep is still useful, but flag it: sustained fan-out
-            # can trip Bitrue's CDN into 403-blocking the IP for a while, and
-            # silently returning 3 of 713 symbols would look like a market
-            # that mostly stopped trading.
-            if len(results) < len(natives) * 0.9:
-                self.log(f"*WARN* get_tickers: only {len(results)}/{len(natives)} "
-                         f"contracts returned (possible rate-block)")
-            response = {'code': '0', 'msg': 'Success', 'data': results}
-            self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "", response, 300)
-            return response
-        except Exception as e:
-            return self.log_error(e)
+        # Bitrue has no bulk ticker endpoint — /fapi/v1/ticker requires a
+        # contractName. The per-contract fan-out (hundreds of requests, and
+        # sustained sweeps trip Bitrue's CDN into 403-blocking the IP, plus
+        # transient {'msg': 'failed'} bodies) is declared unsupported in
+        # EXCHANGE_INFO['unsupported_methods']. Use get_price / get_bid_ask
+        # per symbol. Never raises.
+        return self.unsupported_method(current_function)
 
     def get_tickers_normalize(self, delay=-1):
-        """Return all 24h tickers in the unified nexrade ticker schema.
-
-        Two Bitrue quirks are corrected here:
-
-        * ``vol`` is a **contract count**, so it is scaled by the contract
-          multiplier to give base-coin volume, and ``quoteVolume`` is derived
-          as ``base × last`` (the ticker feed carries no quote total).
-        * ``rose`` is a **fraction** (0.0076 = +0.76%), while the unified
-          schema wants percent — so it is scaled by 100.
-
-        Bitrue's ticker has no ``open``; it is derived from
-        ``last / (1 + rose)`` so ``priceChange`` reconciles.
-        """
-        try:
-            raw = self.get_tickers(delay)
-            if not self.is_success(raw):
-                return []
-            records = self.unwrap_tickers_response(raw, candidate_paths=[('data',)])
-            normalized = []
-            for r in records:
-                if not isinstance(r, dict):
-                    continue
-                native = r.get('symbol')
-                rec = dict(r)
-                mult = self._multiplier(native) if native else 1.0
-                try:
-                    last = float(rec.get('last') or 0)
-                except (TypeError, ValueError):
-                    last = 0.0
-                # Contracts -> base coin.
-                try:
-                    base_vol = float(rec.get('vol') or 0) * mult
-                except (TypeError, ValueError):
-                    base_vol = 0.0
-                rec['vol'] = base_vol
-                rec['quoteVolume'] = base_vol * last
-                # Fraction -> percent, and derive the 24h open.
-                try:
-                    rose = float(rec.get('rose') or 0)
-                except (TypeError, ValueError):
-                    rose = 0.0
-                rec['priceChangePercent'] = rose * 100.0
-                if rose != -1 and last:
-                    open_price = last / (1.0 + rose)
-                    rec['open'] = open_price
-                    rec['priceChange'] = last - open_price
-                if native:
-                    rec['symbol'] = self.canonical_symbol(native)
-                out = self.normalize_ticker_record(
-                    rec,
-                    last_keys=('last',),
-                    bid_keys=('buy',),
-                    ask_keys=('sell',),
-                    open_keys=('open',),
-                    high_keys=('high',),
-                    low_keys=('low',),
-                    vol_keys=('vol',),
-                    quote_vol_keys=('quoteVolume',),
-                    change_keys=('priceChange',),
-                    change_pct_keys=('priceChangePercent',),
-                    ts_keys=('time',),
-                )
-                if out:
-                    normalized.append(out)
-            return normalized
-        except Exception as e:
-            return self.log_error(e) or []
+        # The underlying get_tickers is declared unsupported, so the
+        # normalized view has nothing to normalize. Never raises.
+        return self.unsupported_method('get_tickers_normalize')
 
     def get_market_trades(self, symbol, limit=100, delay=-1):
         """Recent trades for ``symbol``.

@@ -200,8 +200,7 @@ Runtime dependencies (auto-installed with `pip install nexrade`):
 | `requests` | `>=2.28` | Legacy HTTP client (being migrated to pyureq) |
 | `redis` | `>=4.0,<=7.4.1` | Caching backend (on by default; disable per-SDK with `enable_cache=False`) |
 | `orjson` | `>=3.8` | Fast JSON serialization |
-| `numpy` | `>=1.24` | Numeric helpers |
-| `pandas` | `>=2.0` | Kline normalization helpers |
+| `numpy` | `>=1.24` | Numeric helpers (indicators) |
 | `websocket-client` | `>=1.6,<2.0` | WebSocket streams (`nexrade.utils.websocket_wrapper`) |
 | `PyJWT` | `>=2.0,<3.0` | Auth-token signing (Upbit) |
 

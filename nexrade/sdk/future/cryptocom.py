@@ -601,7 +601,7 @@ class CryptocomFutureSdk(Base):
         Return all 24h tickers in the unified nexrade ticker schema.
 
         Crypto.com "/v1/public/get-tickers" wraps records in
-        {"result": {"data": [...]}}. Symbols are like BTCUSD-PERP; the
+        {"result": {"data": []}}. Symbols are like BTCUSD-PERP; the
         shared helper strips - via clean_symbol so the unified symbol is
         BTCUSDPERP. Note that Crypto.com perpetuals settle in USD (not
         USDT), so BTCUSD-PERP becomes BTCUSDPERP rather than BTCUSDT.
@@ -609,7 +609,11 @@ class CryptocomFutureSdk(Base):
         Crypto.com uses single-letter field names where a means the
         latest trade price, b is best bid, k is best ask, h/l are 24h
         high/low, v is base volume, vv is quote volume (value), c is
-        the 24h change percentage, t is timestamp.
+        the 24h change as a FRACTION (0.0065 = +0.65%; scaled by 100
+        here so the unified priceChangePercent is in percent units),
+        t is timestamp. There is no open field in this feed (c is a
+        rolling 24h move, not vs the daily open), so openPrice /
+        priceChange stay 0.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -621,24 +625,33 @@ class CryptocomFutureSdk(Base):
             records = self.unwrap_tickers_response(
                 raw, candidate_paths=[("result", "data"), ("data",), ("result",)]
             )
-            normalized = [
-                self.normalize_ticker_record(
-                    r,
-                    symbol_keys=("i", "symbol", "instrument_name"),
-                    last_keys=("lastPrice", "a", "last", "price"),
-                    bid_keys=("bidPrice", "b", "bid", "best_bid"),
-                    ask_keys=("askPrice", "k", "ask", "best_ask"),
-                    high_keys=("highPrice", "h", "high"),
-                    low_keys=("lowPrice", "l", "low"),
-                    vol_keys=("volume", "v", "vol"),
-                    quote_vol_keys=("quoteVolume", "vv", "quote_volume",
-                                    "volValue"),
-                    change_pct_keys=("priceChangePercent", "c", "changePct",
-                                     "change_percent", "changeRate"),
-                    ts_keys=("timestamp", "t", "time"),
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                record = dict(r)
+                if record.get('c') is not None:
+                    try:
+                        record['c'] = float(record['c']) * 100.0
+                    except (TypeError, ValueError):
+                        record.pop('c', None)
+                normalized.append(
+                    self.normalize_ticker_record(
+                        record,
+                        symbol_keys=("i", "symbol", "instrument_name"),
+                        last_keys=("lastPrice", "a", "last", "price"),
+                        bid_keys=("bidPrice", "b", "bid", "best_bid"),
+                        ask_keys=("askPrice", "k", "ask", "best_ask"),
+                        high_keys=("highPrice", "h", "high"),
+                        low_keys=("lowPrice", "l", "low"),
+                        vol_keys=("volume", "v", "vol"),
+                        quote_vol_keys=("quoteVolume", "vv", "quote_volume",
+                                        "volValue"),
+                        change_pct_keys=("priceChangePercent", "c", "changePct",
+                                         "change_percent", "changeRate"),
+                        ts_keys=("timestamp", "t", "time"),
+                    )
                 )
-                for r in records
-            ]
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

@@ -152,6 +152,10 @@ class XtFutureApi:
         """Best bid/ask (ap/aq/bp/bq). Params: symbol."""
         return self.public_request('GET', '/future/market/v1/public/q/ticker/book', params)
 
+    def get_ticker_books(self, params=None):
+        """Best bid/ask for EVERY contract (bulk; no symbol param needed)."""
+        return self.public_request('GET', '/future/market/v1/public/q/ticker/books', params)
+
     def get_instruments_info(self, params=None):
         """Contract configuration for all listed symbols."""
         return self.public_request('GET', '/future/market/v3/public/symbol/list', params)

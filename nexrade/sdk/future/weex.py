@@ -13,6 +13,7 @@ from nexrade.sdk.errors import *
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.weex import WeexFutureApi
 from nexrade.utils import common
+from nexrade.utils.parallel import run_parallel
 from nexrade.utils.normalize import normalize_ticker_record, unwrap_tickers_response
 from nexrade.utils.redis_cache import RedisCache, resolve_cache
 
@@ -799,10 +800,30 @@ class WeexFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers_normalize(self, delay=-1):
-        """All 24h tickers in the unified schema (empty list on error)."""
+        """All 24h tickers in the unified schema (empty list on error).
+
+        The 24h feed carries NO top-of-book (bid/ask absent). The board is
+        merged with the bulk ``/capi/v3/market/ticker/bookTicker`` feed
+        (one extra symbol-less request) which is Weex's only source of
+        bid/ask for the whole board.
+        """
         try:
-            raw = self.get_tickers(delay)
+            def _book():
+                try:
+                    return self.session_unauth.get_book_ticker({})
+                except Exception:
+                    return []
+
+            raw, book_resp = run_parallel(
+                lambda: self.get_tickers(delay),
+                _book,
+            )
             records = unwrap_tickers_response(raw)
+            book = {
+                b.get('symbol'): b
+                for b in (book_resp if isinstance(book_resp, list) else [])
+                if isinstance(b, dict) and b.get('symbol')
+            }
             normalized = []
             for r in records:
                 if not isinstance(r, dict):
@@ -810,7 +831,9 @@ class WeexFutureSdk(Base):
                 # v3 keys: symbol/lastPrice/openPrice/highPrice/lowPrice/
                 # volume/quoteVolume/priceChange/priceChangePercent/markPrice/
                 # indexPrice — all covered by the default key tuples.
-                rec = normalize_ticker_record(r)
+                sym = r.get('symbol')
+                merged = {**r, **book.get(sym, {})} if sym and book else r
+                rec = normalize_ticker_record(merged)
                 if rec:
                     normalized.append(rec)
             return normalized

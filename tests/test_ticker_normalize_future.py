@@ -152,6 +152,12 @@ def test_get_tickers_normalize(module_path: str, class_name: str) -> None:
     mod = importlib.import_module(module_path)
     cls = getattr(mod, class_name)
     sdk = cls({"is_show_error": False, "timeout": 15})
+    # Venues that declare get_tickers unsupported (no bulk endpoint and no
+    # viable fan-out — see EXCHANGE_INFO['unsupported_methods']) have nothing
+    # to normalize.
+    if sdk.is_unsupported('get_tickers_normalize') or sdk.is_unsupported('get_tickers'):
+        pytest.skip(f"{class_name}: get_tickers declared unsupported")
+        return
     tickers = sdk.get_tickers_normalize()
 
     # Shape — must always be a list (possibly empty when offline / rate-limited).

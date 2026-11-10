@@ -7,6 +7,7 @@ root_dir = Path(__file__).resolve().parents[3]  # Project root
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 from time import sleep
+import time
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
@@ -17,6 +18,7 @@ import re
 import random
 from nexrade.api.xt import XtFutureApi
 from nexrade.utils import common
+from nexrade.utils.parallel import run_parallel
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -668,12 +670,17 @@ class XtFutureSdk(Base):
         ``s`` symbol, ``c`` last, ``o`` open, ``h``/``l`` high/low,
         ``a`` base volume, ``v`` quote turnover, ``r`` 24h change, ``t`` ms.
 
-        Two XT-specific traps:
+        The 24h feed carries no top-of-book, so the board is merged with the
+        bulk ``/future/market/v1/public/q/ticker/books`` feed (one extra
+        request; the singular ``ticker/book`` requires a symbol). A failed
+        book leg must not blank the board — bid/ask just fall back to 0.
+
+        Three XT-specific traps:
 
         * ``a`` (volume) collides with the shared helper's default
-          ``ask_keys``, so bid/ask are pinned off — this feed carries no
-          top-of-book at all (use ``get_price`` for that) and would otherwise
-          report the 24h volume as ``askPrice``.
+          ``ask_keys``, so bid/ask are pinned to the book merge's
+          ``bp``/``ap`` — the 24h feed would otherwise report the 24h
+          volume as ``askPrice``.
         * ``r`` is a *fraction* (``0.0092`` = +0.92%), while the unified
           ``priceChangePercent`` is in percent units. It is scaled by 100 here
           so both the percent field and the absolute ``priceChange`` the helper
@@ -681,15 +688,43 @@ class XtFutureSdk(Base):
         * ``a`` is a **contract count**, not a base-coin amount
           (``v == a * contractSize * last`` holds across all symbols), so it is
           scaled by ``contractSize`` to stay comparable with other exchanges.
+
+        The bulk book also still lists delisted contracts whose books stopped
+        moving months ago, so only books seen in the last 10 minutes are
+        merged — dead symbols keep bid/ask 0 instead of a phantom spread.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _book():
+                try:
+                    resp = self.session_unauth.get_ticker_books({})
+                    if isinstance(resp, dict):
+                        return resp.get('result') or []
+                    return resp if isinstance(resp, list) else []
+                except Exception:
+                    return []
+
+            raw, book_resp = run_parallel(
+                lambda: self.get_tickers(delay),
+                _book,
+            )
             records = self.unwrap_tickers_response(raw, candidate_paths=[('result',)])
+            now_ms = time.time() * 1000
+            book = {
+                b.get('s'): b
+                for b in (book_resp if isinstance(book_resp, list) else [])
+                if isinstance(b, dict) and b.get('s')
+                and isinstance(b.get('t'), (int, float))
+                and now_ms - b['t'] <= 10 * 60 * 1000   # skip delisted phantoms
+            }
             normalized = []
             for r in records:
                 if not isinstance(r, dict):
                     continue
                 record = dict(r)
+                b = book.get(record.get('s'))
+                if b:
+                    record['bp'] = b.get('bp')
+                    record['ap'] = b.get('ap')
                 if record.get('r') is not None:
                     try:
                         record['r'] = float(record['r']) * 100.0
@@ -704,8 +739,8 @@ class XtFutureSdk(Base):
                     self.normalize_ticker_record(
                         record,
                         last_keys=('c',),
-                        bid_keys=(),   # not in this feed; 'a'/'b' mean volume/…
-                        ask_keys=(),
+                        bid_keys=('bp',),   # only ever present via the book merge
+                        ask_keys=('ap',),
                         open_keys=('o',),
                         high_keys=('h',),
                         low_keys=('l',),

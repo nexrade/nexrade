@@ -1,0 +1,430 @@
+"""
+Bulk-ticker bid/ask regressions — five venues whose boards came back with
+``bidPrice``/``askPrice`` pinned to 0, silent-killing any cross-venue
+top-of-book consumer (anything that groups venues per symbol and needs a
+real book).
+
+Per venue the root cause differed:
+
+* **gate**      — the feed DOES carry a book under gate's own names
+                  (``highest_bid`` / ``lowest_ask``; also ``high_24h`` /
+                  ``low_24h`` for the ranges) and the normalize call never
+                  overrode the key candidates, so every field defaulted to 0.
+* **htx**       — the feed carries the top of book as [price, size] LISTS
+                  (``bid: [38.03, 2]``); the normalizer coerced the list to 0.
+* **binance / toobit / weex** — the 24hr feed carries NO book at all; the
+                  only source is the venue's separate bulk bookTicker
+                  endpoint, which the SDK now merges (one extra symbol-less
+                  request, failure-tolerant).
+
+These are offline unit tests: the network layer is stubbed, nothing is hit.
+
+Run with:
+    pytest --ignore=tests/termplot tests/test_book_ticker_regressions.py -v
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from nexrade.sdk.future.aster import AsterFutureSdk
+from nexrade.sdk.future.binance import BinanceFutureSdk
+from nexrade.sdk.future.cryptocom import CryptocomFutureSdk
+from nexrade.sdk.future.gate import GateFutureSdk
+from nexrade.sdk.future.htx import HTXFutureSdk
+from nexrade.sdk.future.kucoin import KuCoinFutureSdk
+from nexrade.sdk.future.phemex import PhemexFutureSdk
+from nexrade.sdk.future.toobit import ToobitFutureSdk
+from nexrade.sdk.future.weex import WeexFutureSdk
+from nexrade.sdk.future.xt import XtFutureSdk
+from nexrade.utils.parallel import run_parallel
+
+
+def _sdk(cls):
+    """Caching off, precision load off — no API, no Redis."""
+    return cls({'create_symbol_details': False, 'debug': True,
+                'enable_cache': False})
+
+
+def _stub(sdk, **returns):
+    """Replace ``session_unauth`` with a stub answering each named method
+    with the given payload (called with whatever params the SDK passes)."""
+
+    def _make(name, payload):
+        def _call(*args, **kwargs):
+            if isinstance(payload, Exception):
+                raise payload
+            return payload
+        return staticmethod(_call)
+
+    methods = {name: _make(name, value) for name, value in returns.items()}
+    sdk.session_unauth = type('_Stub', (), methods)()
+    return sdk
+
+
+BID, ASK = 38.03, 38.17
+
+
+# --------------------------------------------------------------------------
+# gate — feed has a book under gate's own key names
+# --------------------------------------------------------------------------
+
+def test_gate_tickers_normalize_maps_highest_bid_lowest_ask():
+    raw = [{
+        'contract': 'KWEB_USDT',
+        'last': '23.3',
+        'highest_bid': str(BID), 'lowest_ask': str(ASK),
+        'high_24h': '24.1', 'low_24h': '22.9',
+        'volume_24h': '1000', 'volume_24h_base': '10',
+        'volume_24h_quote': '23300', 'change_percentage': '-1.44',
+    }]
+    sdk = _stub(_sdk(GateFutureSdk), get_tickers=raw)
+    tickers = sdk.get_tickers_normalize()
+    assert tickers, 'gate board must not be empty'
+    rec = next(t for t in tickers if t['symbol'] == 'KWEBUSDT')
+    assert rec['bidPrice'] == pytest.approx(BID)
+    assert rec['askPrice'] == pytest.approx(ASK)
+    assert rec['highPrice'] == pytest.approx(24.1)
+    assert rec['lowPrice'] == pytest.approx(22.9)
+    assert rec['quoteVolume'] == pytest.approx(23300)
+
+
+# --------------------------------------------------------------------------
+# htx — book carried as [price, size] lists
+# --------------------------------------------------------------------------
+
+def test_htx_tickers_normalize_flattens_bid_ask_lists():
+    raw = {
+        'status': 'ok',
+        'ticks': [{
+            'contract_code': 'QNT-USDT',
+            'close': '38.17',
+            'bid': ['38.03', '2'], 'ask': ['38.3', '6215'],
+            'vol': '2566', 'amount': '25.66', 'trade_turnover': '942.6',
+            'high': '40.0', 'low': '37.0',
+            'ts': 1793033795357,
+        }],
+    }
+    sdk = _stub(_sdk(HTXFutureSdk), get_tickers=raw)
+    tickers = sdk.get_tickers_normalize()
+    assert tickers, 'htx board must not be empty'
+    rec = next(t for t in tickers if t['symbol'] == 'QNTUSDT')
+    assert rec['bidPrice'] == pytest.approx(38.03)
+    assert rec['askPrice'] == pytest.approx(38.3)
+
+
+# --------------------------------------------------------------------------
+# binance — 24hr feed has no book; merged from bulk bookTicker
+# --------------------------------------------------------------------------
+
+_BINANCE_24H = [{
+    'symbol': 'BTCUSDT', 'lastPrice': '80111.1', 'openPrice': '80753.6',
+    'highPrice': '80917.8', 'lowPrice': '79337.0', 'volume': '2',
+    'quoteVolume': '166100521', 'priceChangePercent': '-0.0076',
+}]
+_BINANCE_BOOK = [{
+    'symbol': 'BTCUSDT', 'bidPrice': '80111.6', 'bidQty': '9.4',
+    'askPrice': '80111.7', 'askQty': '0.7',
+}]
+
+
+def test_binance_tickers_normalize_merges_book_ticker():
+    sdk = _stub(_sdk(BinanceFutureSdk),
+                get_tickers=list(_BINANCE_24H),
+                get_book_ticker=list(_BINANCE_BOOK))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['bidPrice'] == pytest.approx(80111.6)
+    assert rec['askPrice'] == pytest.approx(80111.7)
+    assert rec['lastPrice'] == pytest.approx(80111.1)
+
+
+def test_binance_tickers_normalize_survives_book_failure():
+    # A dead bookTicker must not blank the board — bid/ask fall back to 0.
+    sdk = _stub(_sdk(BinanceFutureSdk),
+                get_tickers=list(_BINANCE_24H),
+                get_book_ticker=ConnectionError('dead'))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['bidPrice'] == 0 and rec['askPrice'] == 0
+    assert rec['lastPrice'] == pytest.approx(80111.1)
+
+
+# --------------------------------------------------------------------------
+# toobit — 24hr feed has no book; merged from bulk bookTicker
+# --------------------------------------------------------------------------
+
+_TOOBIT_24H = [{
+    's': 'BTC-SWAP-USDT', 'o': '80753.6', 'h': '80917.8', 'l': '79337.0',
+    'c': '80111.1', 'pc': '-11', 'pcp': '-0.0076', 'v': '2', 'qv': '166',
+}]
+_TOOBIT_BOOK = [{
+    'E': 0, 's': 'BTC-SWAP-USDT', 'b': '80111.6', 'bq': '3',
+    'a': '80111.7', 'aq': '1', 't': 1793033795357,
+}]
+
+
+def test_toobit_tickers_normalize_merges_book_ticker():
+    sdk = _stub(_sdk(ToobitFutureSdk),
+                get_tickers=list(_TOOBIT_24H),
+                get_book_tickers=list(_TOOBIT_BOOK))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['symbol'] == 'BTCUSDT'          # '-SWAP' infix stripped
+    assert rec['bidPrice'] == pytest.approx(80111.6)
+    assert rec['askPrice'] == pytest.approx(80111.7)
+    assert rec['lastPrice'] == pytest.approx(80111.1)
+
+
+# --------------------------------------------------------------------------
+# weex — 24hr feed has no book; merged from bulk bookTicker
+# --------------------------------------------------------------------------
+
+_WEEX_24H = [{
+    'symbol': 'ALABUSDT', 'lastPrice': '266.0', 'openPrice': '250.0',
+    'highPrice': '270.0', 'lowPrice': '248.0', 'volume': '10',
+    'quoteVolume': '2600', 'priceChangePercent': '6.4',
+}]
+_WEEX_BOOK = [{
+    'symbol': 'ALABUSDT', 'bidPrice': '265.5', 'bidQty': '0.1',
+    'askPrice': '265.7', 'askQty': '0.02',
+}]
+
+
+def test_weex_tickers_normalize_merges_book_ticker():
+    sdk = _stub(_sdk(WeexFutureSdk),
+                get_ticker=list(_WEEX_24H),
+                get_book_ticker=list(_WEEX_BOOK))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'ALABUSDT')
+    assert rec['bidPrice'] == pytest.approx(265.5)
+    assert rec['askPrice'] == pytest.approx(265.7)
+    assert rec['lastPrice'] == pytest.approx(266.0)
+
+
+def test_weex_tickers_normalize_survives_book_failure():
+    sdk = _stub(_sdk(WeexFutureSdk),
+                get_ticker=list(_WEEX_24H),
+                get_book_ticker=ConnectionError('dead'))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'ALABUSDT')
+    assert rec['bidPrice'] == 0 and rec['askPrice'] == 0
+    assert rec['lastPrice'] == pytest.approx(266.0)
+
+
+# --------------------------------------------------------------------------
+# aster — 24hr feed has no book; merged from bulk bookTicker
+# --------------------------------------------------------------------------
+
+def test_aster_tickers_normalize_merges_book_ticker():
+    day = [{'symbol': 'BTCUSDT', 'lastPrice': '80111.1', 'openPrice': '80753.6',
+            'highPrice': '80917.8', 'lowPrice': '79337.0', 'volume': '2',
+            'quoteVolume': '166100521', 'priceChangePercent': '-0.0076'}]
+    book = [{'symbol': 'BTCUSDT', 'bidPrice': '80111.6', 'bidQty': '2.1',
+             'askPrice': '80111.7', 'askQty': '0.7'}]
+    sdk = _stub(_sdk(AsterFutureSdk), get_tickers=day, get_book_ticker=book)
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['bidPrice'] == pytest.approx(80111.6)
+    assert rec['askPrice'] == pytest.approx(80111.7)
+    assert rec['lastPrice'] == pytest.approx(80111.1)
+
+
+# --------------------------------------------------------------------------
+# xt — 24hr feed has no book; merged from the bulk ``ticker/books`` feed
+# (plural!). The singular ``ticker/book`` requires a symbol, and the bulk
+# feed still lists delisted contracts whose books stopped moving months
+# ago — those must NOT become phantom bid/asks.
+# --------------------------------------------------------------------------
+
+import time as _time
+
+
+_XT_OK = {'returnCode': 0, 'msgInfo': 'success', 'error': None}
+
+
+def _xt_day():
+    return [{'s': 'btc_usdt', 'c': '80111.1', 'o': '80753.6',
+             'h': '80917.8', 'l': '79337.0', 'a': '2', 'v': '166',
+             'r': '0.0074', 't': 1793033795357}]
+
+
+def _xt_book(now_ms):
+    return [
+        # fresh book — merged
+        {'s': 'btc_usdt', 't': int(now_ms) - 1000,
+         'ap': '80111.7', 'aq': '152086', 'bp': '80111.3', 'bq': '19443'},
+        # delisted phantom: book last moved months ago — dropped
+        {'s': 'old_usdt', 't': 1600000000000,
+         'ap': '9.99', 'aq': '1', 'bp': '9.98', 'bq': '1'},
+    ]
+
+
+def test_xt_tickers_normalize_merges_bulk_books():
+    day = _xt_day()
+    day.append({'s': 'dead_usdt', 'c': '1.0', 'o': '1.0', 'h': '1.0',
+                'l': '1.0', 'a': '1', 'v': '1', 'r': '0', 't': 1793033795357})
+    book = _xt_book(_time.time() * 1000)
+    sdk = _stub(_sdk(XtFutureSdk),
+                get_tickers={**_XT_OK, 'result': day},
+                get_ticker_books={**_XT_OK, 'result': book})
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['bidPrice'] == pytest.approx(80111.3)
+    assert rec['askPrice'] == pytest.approx(80111.7)
+    assert rec['lastPrice'] == pytest.approx(80111.1)
+    assert rec['priceChangePercent'] == pytest.approx(0.74)   # fraction * 100
+    # stale-book symbol keeps bid/ask 0 (no phantom spread)
+    dead = next(t for t in tickers if t['symbol'] == 'DEADUSDT')
+    assert dead['bidPrice'] == 0 and dead['askPrice'] == 0
+
+
+def test_xt_tickers_normalize_survives_book_failure():
+    sdk = _stub(_sdk(XtFutureSdk), get_tickers={**_XT_OK, 'result': _xt_day()},
+                get_ticker_books=ConnectionError('dead'))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['bidPrice'] == 0 and rec['askPrice'] == 0
+    assert rec['lastPrice'] == pytest.approx(80111.1)
+
+
+# --------------------------------------------------------------------------
+# kucoin — allTickers is a level-1 snapshot (book only, NO 24h stats);
+# volume/change merged from the bulk contracts/active feed
+# --------------------------------------------------------------------------
+
+def test_kucoin_tickers_normalize_merges_contract_stats():
+    snapshot = [{
+        'sequence': 1, 'symbol': 'XBTUSDTM', 'side': 'buy', 'size': 495,
+        'tradeId': '1738726042521', 'price': '80232.7',
+        'bestBidPrice': '80230', 'bestBidSize': 10963,
+        'bestAskPrice': '80235', 'bestAskSize': 5720,
+        'ts': 1793062410793000000,       # NANOSECONDS
+    }]
+    contracts = [{'symbol': 'XBTUSDTM', 'volumeOf24h': 4092.026,
+                  'turnoverOf24h': 327380339.7, 'priceChgPct': 0.0027}]
+    sdk = _stub(_sdk(KuCoinFutureSdk), get_tickers={'data': snapshot},
+                get_contracts={'data': contracts})
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['bidPrice'] == pytest.approx(80230)
+    assert rec['askPrice'] == pytest.approx(80235)
+    assert rec['quoteVolume'] == pytest.approx(327380339.7)
+    assert rec['volume'] == pytest.approx(4092.026)
+    assert rec['priceChangePercent'] == pytest.approx(0.27)   # fraction * 100
+    # ns -> ms; int(float(ns)) loses ~1ms at this magnitude, hence 792 not 793
+    assert rec['timestamp'] == 1793062410792
+
+
+def test_kucoin_tickers_normalize_survives_contracts_failure():
+    snapshot = [{'symbol': 'XBTUSDTM', 'price': '80232.7',
+                 'bestBidPrice': '80230', 'bestAskPrice': '80235',
+                 'ts': 1793062410793000000}]
+    sdk = _stub(_sdk(KuCoinFutureSdk), get_tickers={'data': snapshot},
+                get_contracts=ConnectionError('dead'))
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    # book survives, stats fall back to 0
+    assert rec['bidPrice'] == pytest.approx(80230)
+    assert rec['askPrice'] == pytest.approx(80235)
+    assert rec['quoteVolume'] == 0
+
+
+# --------------------------------------------------------------------------
+# cryptocom — the 24h feed HAS a book (b/k) but 'c' is a change FRACTION
+# (0.0065 = +0.65%); passed through unscaled it understated the unified
+# priceChangePercent by 100x (same trap as xt's 'r', kucoin's priceChgPct).
+# --------------------------------------------------------------------------
+
+def test_cryptocom_tickers_normalize_scales_change_fraction():
+    data = [{'i': 'BTCUSD-PERP', 'h': '78159.5', 'l': '77323.7',
+             'a': '78019.4', 'v': '1418.4373', 'vv': '110330626.04',
+             'c': '0.0065', 'b': '78016.6', 'k': '78016.7',
+             't': 1793553945146}]
+    # real envelope: {'id': ..., 'method': 'public/get-tickers', 'code': 0,
+    #                'result': {'data': [...]}} -- is_success keys on code==0
+    sdk = _stub(_sdk(CryptocomFutureSdk),
+                get_tickers={'id': -1, 'method': 'public/get-tickers',
+                             'code': 0, 'result': {'data': data}})
+    tickers = sdk.get_tickers_normalize()
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDPERP')
+    assert rec['priceChangePercent'] == pytest.approx(0.65)   # fraction * 100
+    assert rec['lastPrice'] == pytest.approx(78019.4)
+    assert rec['bidPrice'] == pytest.approx(78016.6)          # 'b'
+    assert rec['askPrice'] == pytest.approx(78016.7)          # 'k'
+    assert rec['quoteVolume'] == pytest.approx(110330626.04)  # 'vv'
+    # no open field in this feed — openPrice/priceChange stay 0
+    assert rec['openPrice'] == 0 and rec['priceChange'] == 0
+
+
+# --------------------------------------------------------------------------
+# phemex — the v3 24hr feed's Rv/Rq suffixes LIE: volumeRq is the BASE coin
+# amount and turnoverRv is the QUOTE (USDT) turnover (volumeRq * last ==
+# turnoverRv across symbols). Mapped suffix-first, volume/quoteVolume were
+# swapped (phemex BTC showed quoteVolume=606 instead of 47.4M, starving the
+# scanner's liquidity filter). ALSO: timestamp is NANOSECONDS.
+# --------------------------------------------------------------------------
+
+_PHEMEX_RAW = {
+    'error': None, 'id': 0,
+    'result': [{
+        'askRp': '78285.5', 'bidRp': '78285.4', 'fundingRateRr': '0.00006004',
+        'highRp': '78844.4', 'indexRp': '78318.48693213', 'lastRp': '78282.9',
+        'lowRp': '77597.8', 'markRp': '78282.9', 'openInterestRv': '2284.1079331',
+        'openRp': '78192', 'predFundingRateRr': '0.00006004',
+        'symbol': 'BTCUSDT',
+        'timestamp': 1793610278891073724,          # nanoseconds
+        'turnoverRv': '47402268.21828',            # QUOTE (USDT)
+        'volumeRq': '606.6161',                    # BASE (BTC)
+    }],
+}
+
+
+def test_phemex_tickers_normalize_volume_not_swapped():
+    sdk = _stub(_sdk(PhemexFutureSdk), get_ticker_24hr_all=dict(_PHEMEX_RAW))
+    tickers = sdk.get_tickers_normalize()
+    assert tickers, 'phemex board must not be empty'
+    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDT')
+    assert rec['volume'] == pytest.approx(606.6161)               # base BTC
+    assert rec['quoteVolume'] == pytest.approx(47402268.21828)    # USDT
+    assert rec['lastPrice'] == pytest.approx(78282.9)
+    assert rec['bidPrice'] == pytest.approx(78285.4)              # bidRp
+    assert rec['askPrice'] == pytest.approx(78285.5)              # askRp
+    assert rec['openPrice'] == pytest.approx(78192)
+    # ns -> ms
+    assert rec['timestamp'] == 1793610278891
+
+
+# --------------------------------------------------------------------------
+# run_parallel helper (the concurrent two-request fetch used by the merges)
+# --------------------------------------------------------------------------
+
+def test_run_parallel_runs_both_legs_concurrently():
+    import threading
+    a_in = threading.Event()
+    b_in = threading.Event()
+
+    def _a():
+        a_in.set()
+        # Fails the leg (and the test) if B is not already in flight --
+        # a sequential pool would block here until the 2s timeout.
+        assert b_in.wait(2.0), 'leg B did not run concurrently'
+
+    def _b():
+        b_in.set()
+
+    assert run_parallel(_a, _b) == (None, None)
+
+
+def test_run_parallel_propagates_exceptions():
+    def _boom():
+        raise RuntimeError('leg failed')
+    with pytest.raises(RuntimeError, match='leg failed'):
+        run_parallel(lambda: 1, _boom)

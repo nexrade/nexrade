@@ -262,6 +262,18 @@ class AsterFutureApi:
         else:
             return self.public_request("GET", "/fapi/v3/ticker/24hr", {})
 
+    def get_book_ticker(self, params):
+        """Get best bid/ask (top of book).
+
+        Symbol-less = the whole board (Binance-compatible bulk form); the
+        24hr ticker feed carries NO book fields, so this is the only
+        top-of-book source for the board.
+        """
+        symbol = params.get('symbol')
+        if symbol:
+            return self.public_request("GET", "/fapi/v3/ticker/bookTicker", params)
+        return self.public_request("GET", "/fapi/v3/ticker/bookTicker", {})
+
     def get_instruments_info(self, params):
         """Get exchange information (symbols, trading rules)"""
         return self.public_request("GET", "/fapi/v3/exchangeInfo", params)

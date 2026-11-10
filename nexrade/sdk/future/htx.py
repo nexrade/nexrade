@@ -843,8 +843,9 @@ class HTXFutureSdk(Base):
         ``{"status": "ok", "ticks": [...], "ts": ...}``. The symbol lives at
         ``contract_code`` (e.g. ``BTC-USDT``) — the shared helper strips ``-``
         via ``clean_symbol`` so the unified symbol is ``BTCUSDT``. HTX uses
-        ``close`` for last price, ``amount`` for quote volume, and ``vol``
-        for base volume.
+        ``close`` for last price; ``vol``/``amount`` carry base volume
+        (contract count / base units) and ``trade_turnover`` the quote
+        turnover.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -856,19 +857,37 @@ class HTXFutureSdk(Base):
             records = self.unwrap_tickers_response(
                 raw, candidate_paths=[("ticks",), ("data",), ("result",)]
             )
-            normalized = [
-                self.normalize_ticker_record(
-                    r,
-                    symbol_keys=("symbol", "contract_code"),
-                    last_keys=("lastPrice", "close", "last", "price"),
-                    vol_keys=("volume", "vol", "amount", "v"),
-                    quote_vol_keys=("quoteVolume", "amount", "trade_turnover",
-                                    "volValue", "qv"),
-                    ts_keys=("timestamp", "ts", "t"),
-                    count_keys=("count", "n"),
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                # HTX's batch_merged detail carries the top of book as
+                # [price, size] lists (e.g. bid: [38.03, 2]) which the
+                # shared normalizer would coerce to 0. Flatten to the
+                # price element before normalizing.
+                flat = {**r}
+                for key in ('bid', 'ask'):
+                    val = flat.get(key)
+                    if isinstance(val, (list, tuple)) and val:
+                        flat[key] = val[0]
+                normalized.append(
+                    self.normalize_ticker_record(
+                        flat,
+                        symbol_keys=("symbol", "contract_code"),
+                        last_keys=("lastPrice", "close", "last", "price"),
+                        vol_keys=("volume", "vol", "amount", "v"),
+                        # trade_turnover is the QUOTE turnover and must be
+                        # probed before `amount`: HTX's batch_merged detail
+                        # carries `amount` in BASE units (its docstring's
+                        # "quote volume" claim doesn't match the live feed),
+                        # so reading it first undercounts volume (942 USDT
+                        # came back as 25.66).
+                        quote_vol_keys=("quoteVolume", "trade_turnover",
+                                        "amount", "volValue", "qv"),
+                        ts_keys=("timestamp", "ts", "t"),
+                        count_keys=("count", "n"),
+                    )
                 )
-                for r in records
-            ]
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

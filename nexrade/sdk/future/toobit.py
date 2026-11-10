@@ -16,6 +16,7 @@ from nexrade.sdk.errors import *
 from nexrade.sdk.base_future import BaseFuture
 from nexrade.api.toobit import ToobitFutureApi
 from nexrade.utils import common
+from nexrade.utils.parallel import run_parallel
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -570,14 +571,34 @@ class ToobitFutureSdk(Base):
         ``normalize_ticker_record`` defaults (s/o/h/l/v/qv/c/t); only the
         change fields differ (pc/pcp), and the '-SWAP' infix is stripped so
         symbols come back unified (BTCUSDT).
+
+        The 24hr feed carries NO top-of-book. The board is merged with the
+        bulk bookTicker endpoint (one extra symbol-less request) which is
+        Toobit's only source of bid/ask for the whole board.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _book():
+                try:
+                    return self.session_unauth.get_book_tickers({})
+                except Exception:
+                    return []
+
+            raw, book_resp = run_parallel(
+                lambda: self.get_tickers(delay),
+                _book,
+            )
             records = self.unwrap_tickers_response(raw)
+            book = {
+                b.get('s'): b
+                for b in (book_resp if isinstance(book_resp, list) else [])
+                if isinstance(b, dict) and b.get('s')
+            }
             normalized = []
             for r in records:
+                sym = r.get('s')
+                merged = {**r, **book.get(sym, {})} if sym and book else r
                 rec = self.normalize_ticker_record(
-                    r,
+                    merged,
                     change_keys=('pc',),
                     change_pct_keys=('pcp',),
                 )

@@ -611,8 +611,16 @@ class PhemexFutureSdk(Base):
         scale them by 10 ** (-price_scale[symbol]) when they need
         human-readable numbers.
 
-        Field-name suffixes follow Phemex's Rp/Rv/Rq/Rr convention (price /
-        volume / quote-volume / rate).
+        Two live-verified traps in the v3 24hr feed (2026-11-02):
+
+        * The Rv/Rq suffixes LIE here. Despite the "Rv = volume /
+          Rq = quote-volume" convention, ``volumeRq`` is the BASE coin
+          amount and ``turnoverRv`` is the QUOTE (USDT) turnover —
+          ``volumeRq * last == turnoverRv`` holds across symbols
+          (BTC: 606.6 BTC vs 47.4M USDT). Mapping them the way the
+          suffixes suggest swaps the two.
+        * ``timestamp`` is NANOSECONDS (1.79e18); normalized to ms here
+          like kucoin's ts guard.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -630,21 +638,28 @@ class PhemexFutureSdk(Base):
                     or raw["data"].get("products")
                     or []
                 )
-            normalized = [
-                self.normalize_ticker_record(
-                    r,
-                    last_keys=("lastPrice", "lastRp", "last", "price"),
-                    bid_keys=("bidPrice", "bidRp", "bestBidPrice", "bid"),
-                    ask_keys=("askPrice", "askRp", "bestAskPrice", "ask"),
-                    open_keys=("openPrice", "openRp", "open"),
-                    high_keys=("highPrice", "highRp", "high"),
-                    low_keys=("lowPrice", "lowRp", "low"),
-                    vol_keys=("volume", "turnoverRv", "v"),
-                    quote_vol_keys=("quoteVolume", "volumeRq", "amount", "qv"),
-                    ts_keys=("timestamp", "ts", "t"),
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                record = dict(r)
+                ts = record.get('timestamp')
+                if isinstance(ts, (int, float)) and ts > 10 ** 17:
+                    record['timestamp'] = int(ts) // 10 ** 6   # ns -> ms
+                normalized.append(
+                    self.normalize_ticker_record(
+                        record,
+                        last_keys=("lastPrice", "lastRp", "last", "price"),
+                        bid_keys=("bidPrice", "bidRp", "bestBidPrice", "bid"),
+                        ask_keys=("askPrice", "askRp", "bestAskPrice", "ask"),
+                        open_keys=("openPrice", "openRp", "open"),
+                        high_keys=("highPrice", "highRp", "high"),
+                        low_keys=("lowPrice", "lowRp", "low"),
+                        vol_keys=("volume", "volumeRq", "v"),
+                        quote_vol_keys=("quoteVolume", "turnoverRv", "amount", "qv"),
+                        ts_keys=("timestamp", "ts", "t"),
+                    )
                 )
-                for r in records
-            ]
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

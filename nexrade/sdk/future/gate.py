@@ -647,6 +647,20 @@ class GateFutureSdk(Base):
                 rec = self.normalize_ticker_record(
                     r,
                     symbol_keys=('symbol', 'contract'),
+                    # Gate futures names top-of-book/24h-ranges differently
+                    # from every other venue: highest_bid / lowest_ask /
+                    # high_24h / low_24h. Neither defaults nor 'bid'/'ask'
+                    # style keys exist in this feed, so without these
+                    # overrides bidPrice/askPrice come back 0 and the board
+                    # is useless for cross-venue pairing.
+                    bid_keys=('highest_bid', 'bidPrice', 'bid', 'b',
+                              'bestBidPrice', 'best_bid', 'buy',
+                              'bid1Price', 'bidPx', 'bidPr', 'bestBid'),
+                    ask_keys=('lowest_ask', 'askPrice', 'ask', 'a',
+                              'bestAskPrice', 'best_ask', 'sell',
+                              'ask1Price', 'askPx', 'askPr', 'bestAsk'),
+                    high_keys=('high_24h', 'highPrice', 'high', 'h'),
+                    low_keys=('low_24h', 'lowPrice', 'low', 'l'),
                     vol_keys=('volume', 'volume_24h_base', 'volume_24h', 'v'),
                     quote_vol_keys=('quoteVolume', 'volume_24h_quote',
                                     'amount', 'qv'),

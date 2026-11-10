@@ -15,6 +15,7 @@ from nexrade.sdk.errors import *
 
 from nexrade.api.binance import BinanceFutureApi
 from nexrade.utils import common
+from nexrade.utils.parallel import run_parallel
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -582,8 +583,10 @@ self._user_key(''), response, 30,
         Return all 24h tickers in the unified nexrade ticker schema.
 
         Binance Futures ``/fapi/v1/ticker/24hr`` returns a plain list (no
-        envelope). Field names match the canonical schema so the shared
-        ``normalize_ticker_record`` maps them without override.
+        envelope) but carries NO top-of-book — bid/ask are absent from that
+        feed entirely. The board is therefore merged with the bulk
+        ``/fapi/v1/ticker/bookTicker`` feed (one extra request, symbol-less)
+        which is the only source of bid/ask for the whole board.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -591,9 +594,27 @@ self._user_key(''), response, 30,
                 Empty list on error.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _book():
+                try:
+                    return self.session_unauth.get_book_ticker({})
+                except Exception:
+                    return []
+
+            raw, book_resp = run_parallel(
+                lambda: self.get_tickers(delay),
+                _book,
+            )
             records = self.unwrap_tickers_response(raw)
-            normalized = [self.normalize_ticker_record(r) for r in records]
+            book = {
+                b.get('symbol'): b
+                for b in (book_resp if isinstance(book_resp, list) else [])
+                if isinstance(b, dict) and b.get('symbol')
+            }
+            normalized = []
+            for r in records:
+                sym = r.get('symbol')
+                merged = {**r, **book.get(sym, {})} if sym and book else r
+                normalized.append(self.normalize_ticker_record(merged))
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

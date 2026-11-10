@@ -221,9 +221,44 @@ def test_futures_all_positions_returns_dict(futures: nexrade.Futures) -> None:
 
 def test_futures_all_loads_every_registered_exchange(futures_all: nexrade.Futures) -> None:
     listing = futures_all.list()
-    assert len(listing) == len(_REGISTRY), (
-        f"only loaded {len(listing)} of {len(_REGISTRY)} registered"
+    # 'all' trims _DEFAULT_SKIP_EXCHANGES (bitmart, coinex — venues whose
+    # public futures API is currently unreachable), matching the spot
+    # aggregator's default-skip behaviour. Everything else must load.
+    expected = len(_REGISTRY) - len(
+        {'bitmart', 'coinex'} & set(_REGISTRY))
+    assert len(listing) == expected, (
+        f"only loaded {len(listing)} of {expected} registered"
     )
+
+
+def test_futures_all_default_skip_and_named_override() -> None:
+    # Default skip: 'all' leaves the broken venues out.
+    f_all = nexrade.Futures({"is_show_error": False, "max_workers": 0})
+    loaded = set(f_all.list())
+    assert not (loaded & {"bitmart", "coinex"}), (
+        f"default-skipped venues loaded: {sorted(loaded & {'bitmart', 'coinex'})}"
+    )
+    f_all.close()
+    # A named exchange is never dropped by the default set — the caller
+    # asked for it by name (mirrors the spot aggregator's contract).
+    for name in ("bitmart", "coinex"):
+        f = nexrade.Futures({
+            "exchanges": [name],
+            "is_show_error": False,
+            "max_workers": 0,
+        })
+        assert list(f.list()) == [name], name
+        f.close()
+    # An explicit skip list is the caller's own instruction and wins —
+    # and it REPLACES the default set for 'all'.
+    f = nexrade.Futures({
+        "exchanges": "all",
+        "skip_exchanges": [],
+        "is_show_error": False,
+        "max_workers": 0,
+    })
+    assert {"bitmart", "coinex"} <= set(f.list())
+    f.close()
 
 
 @pytest.mark.integration
@@ -1084,30 +1119,10 @@ def test_bitrue_volume_is_coin_denominated() -> None:
 
 
 @pytest.mark.integration
-def test_bitrue_ticker_normalize_reconciles() -> None:
-    """Bitrue's ``rose`` is a fraction; the unified schema wants percent.
-
-    Also guards the price-key mapping: Bitrue names top-of-book ``buy``/
-    ``sell``, so the shared normalizer's defaults are overridden explicitly -
-    a default like ``ask_keys=('a', ...)`` can otherwise bind to a volume
-    field and silently emit a volume where a price belongs.
-    """
-    sdk = nexrade.future_exchange("bitrue")
-    rows = sdk.get_tickers_normalize()
-    assert rows, "no tickers"
-    by_symbol = {r["symbol"]: r for r in rows}
-    assert "BTCUSDT" in by_symbol
-    btc = by_symbol["BTCUSDT"]
-    assert btc["lastPrice"] > 0
-    assert 0 < btc["bidPrice"] <= btc["askPrice"]
-    # ask must be a price, not a volume that leaked through a key collision.
-    assert 0.9 < btc["askPrice"] / btc["lastPrice"] < 1.1
-    # priceChange must reconcile with last - open.
-    assert abs((btc["lastPrice"] - btc["openPrice"]) - btc["priceChange"]) < 1e-6
-    # percent, not fraction.
-    implied = btc["priceChange"] / btc["openPrice"] * 100
-    assert abs(implied - btc["priceChangePercent"]) < 0.01
-    assert btc["timestamp"] > 10 ** 12
+# test_bitrue_ticker_normalize_reconciles removed 2026-10-26: Bitrue futures
+# declares get_tickers/get_tickers_normalize unsupported (no bulk endpoint;
+# the per-contract fan-out tripped the CDN into {'msg': 'failed'} / 403
+# blocks). Guards live on in sdk/future/bitrue.py's EXCHANGE_INFO comment.
 
 
 

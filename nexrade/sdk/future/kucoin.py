@@ -17,6 +17,7 @@ import re
 import random
 from nexrade.api.kucoin import KuCoinFutureApi
 from nexrade.utils import common
+from nexrade.utils.parallel import run_parallel
 from nexrade.utils.redis_cache import RedisCache, RedisCacheManager, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -646,21 +647,40 @@ self._user_key(''),
         Return all 24h tickers in the unified nexrade ticker schema.
 
         KuCoin futures ``/api/v1/allTickers`` wraps records in ``{"data": [...]}``.
-        Symbols are like ``XBTUSDTM`` — we map ``XBT`` → ``BTC`` and the shared
+        Symbols are like ``XBTUSDTM`` - we map ``XBT`` to ``BTC`` and the shared
         ``clean_symbol`` strips the trailing ``M`` so we land on canonical
         ``BTCUSDT``.
 
-        ``lastTradePrice`` is the last price, ``bestBidPrice`` / ``bestAskPrice``
-        are top-of-book, ``price24hBefore`` is the open 24h ago, ``priceChg`` is
-        the absolute 24h change, and ``priceChgPercent`` is the percent change.
+        The allTickers feed is a level-1 snapshot: ``bestBidPrice`` /
+        ``bestAskPrice`` top-of-book and ``lastTradePrice`` - it carries NO
+        24h volume or change fields. Those live on the bulk
+        ``/api/v1/contracts/active`` feed (``volumeOf24h`` base,
+        ``turnoverOf24h`` quote, ``priceChgPct`` as a fraction), merged in
+        below (one extra symbol-less request, failure-tolerant).
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
-                ``nexrade.utils.normalize._UNIFIED_TICKER_KEYS``.
+                nexrade.utils.normalize._UNIFIED_TICKER_KEYS.
                 Empty list on error.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _contracts():
+                try:
+                    resp = self.session_unauth.get_contracts()
+                    if not isinstance(resp, dict):
+                        return {}
+                    return {
+                        c.get('symbol'): c
+                        for c in (resp.get('data') or [])
+                        if isinstance(c, dict) and c.get('symbol')
+                    }
+                except Exception:
+                    return {}
+
+            raw, contracts = run_parallel(
+                lambda: self.get_tickers(delay),
+                _contracts,
+            )
             records = self.unwrap_tickers_response(raw)
             normalized = []
             for r in records:
@@ -671,13 +691,27 @@ self._user_key(''),
                 # BTCUSDT. The anchor matters: an unanchored replace rewrote
                 # AIXBTUSDTM to the non-existent AIBTCUSDT.
                 native = r.get('symbol')
+                merged = r
+                contract = contracts.get(native) if native else None
                 if native:
                     mapped = re.sub(r"^XBT", "BTC", native)
                     if mapped.endswith('M'):
                         mapped = mapped[:-1]
-                    r = {**r, 'symbol': self.clean_symbol(mapped)}
+                    merged = {**r, 'symbol': self.clean_symbol(mapped)}
+                if contract is not None:
+                    # Aliases the key lists below already probe. priceChgPct
+                    # is a FRACTION (0.0027 = 0.27%) - pre-convert, same as
+                    # Bybit's price24hPcnt.
+                    merged = {**merged,
+                              'volume24h': contract.get('volumeOf24h'),
+                              'turnover24h': contract.get('turnoverOf24h')}
+                    if 'priceChangePercent' not in merged:
+                        try:
+                            merged['priceChangePercent'] =                                 float(contract['priceChgPct']) * 100
+                        except (TypeError, ValueError, KeyError):
+                            pass
                 rec = self.normalize_ticker_record(
-                    r,
+                    merged,
                     last_keys=('lastPrice', 'lastTradePrice', 'last', 'price'),
                     bid_keys=('bidPrice', 'bestBidPrice', 'bid'),
                     ask_keys=('askPrice', 'bestAskPrice', 'ask'),
@@ -690,6 +724,9 @@ self._user_key(''),
                     ts_keys=('timestamp', 'ts', 't'),
                 )
                 if rec:
+                    # The snapshot ts is NANOSECONDS; the unified schema is ms.
+                    if rec.get('timestamp', 0) > 10**17:
+                        rec['timestamp'] //= 1_000_000
                     normalized.append(rec)
             return normalized
         except Exception as e:

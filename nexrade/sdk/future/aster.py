@@ -17,6 +17,7 @@ import random
 import re
 from nexrade.api.aster import AsterFutureApi
 from nexrade.utils import common
+from nexrade.utils.parallel import run_parallel
 from nexrade.utils.redis_cache import resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
@@ -471,17 +472,43 @@ class AsterFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers_normalize(self, delay=-1):
-        """Get normalized tickers for all symbols"""
+        """Get normalized tickers for all symbols
+
+        The 24hr feed carries NO top-of-book. The board is merged with the
+        bulk ``/fapi/v3/ticker/bookTicker`` feed (one extra symbol-less
+        request, failure-tolerant) which is Aster's only source of bid/ask
+        for the whole board.
+        """
         try:
-            raw = self.get_tickers(delay)
+            def _book():
+                # Auxiliary leg: failure-tolerant on purpose — a dead
+                # bookTicker must not blank the board (bid/ask fall back 0).
+                try:
+                    return self.session_unauth.get_book_ticker({})
+                except Exception:
+                    return []
+
+            # The two requests are independent; fire them concurrently so
+            # the board costs max(24hr, book) latency instead of the sum.
+            raw, book_resp = run_parallel(
+                lambda: self.get_tickers(delay),
+                _book,
+            )
             if not self.is_success(raw):
                 return []
 
             records = self.unwrap_tickers_response(raw)
+            book = {
+                b.get('symbol'): b
+                for b in (book_resp if isinstance(book_resp, list) else [])
+                if isinstance(b, dict) and b.get('symbol')
+            }
             normalized = []
             for r in records:
                 try:
-                    normalized.append(self.normalize_ticker_record(r))
+                    sym = r.get('symbol')
+                    merged = {**r, **book.get(sym, {})} if sym and book else r
+                    normalized.append(self.normalize_ticker_record(merged))
                 except Exception:
                     continue
             return [r for r in normalized if r]

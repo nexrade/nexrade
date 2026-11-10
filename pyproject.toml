@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexrade"
-version = "0.3.2"
+version = "0.3.3"
 description = "Multi-exchange crypto trading SDK with built-in technical indicators — spot markets, futures, data providers, cross-exchange utilities"
 readme = "README.md"
 license = "MIT"
@@ -30,7 +30,6 @@ dependencies = [
     "redis>=4.0,<=7.4.1",
     "orjson>=3.8",
     "numpy>=1.24",
-    "pandas>=2.0",
     "websocket-client>=1.6,<2.0",
     "PyJWT>=2.0,<3.0",
     "eth_account>=0.13.0",

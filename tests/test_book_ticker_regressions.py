@@ -344,17 +344,28 @@ def test_kucoin_tickers_normalize_survives_contracts_failure():
 # --------------------------------------------------------------------------
 
 def test_cryptocom_tickers_normalize_scales_change_fraction():
-    data = [{'i': 'BTCUSD-PERP', 'h': '78159.5', 'l': '77323.7',
-             'a': '78019.4', 'v': '1418.4373', 'vv': '110330626.04',
-             'c': '0.0065', 'b': '78016.6', 'k': '78016.7',
-             't': 1793553945146}]
+    data = [
+        # Spot instrument from the SAME shared /v1/public/get-tickers feed.
+        # A futures board must not carry it (its cleaned name BTCUSDT would
+        # also collide with the perp's canonical key).
+        {'i': 'BTC_USDT', 'h': '78200.0', 'l': '77300.0', 'a': '78011.0',
+         'v': '500.0', 'vv': '39005000.0', 'c': '0.0060',
+         'b': '78010.0', 'k': '78012.0', 't': 1793553945100},
+        {'i': 'BTCUSD-PERP', 'h': '78159.5', 'l': '77323.7',
+         'a': '78019.4', 'v': '1418.4373', 'vv': '110330626.04',
+         'c': '0.0065', 'b': '78016.6', 'k': '78016.7',
+         't': 1793553945146},
+    ]
     # real envelope: {'id': ..., 'method': 'public/get-tickers', 'code': 0,
     #                'result': {'data': [...]}} -- is_success keys on code==0
     sdk = _stub(_sdk(CryptocomFutureSdk),
                 get_tickers={'id': -1, 'method': 'public/get-tickers',
                              'code': 0, 'result': {'data': data}})
     tickers = sdk.get_tickers_normalize()
-    rec = next(t for t in tickers if t['symbol'] == 'BTCUSDPERP')
+    # perps only, and the USD-quoted perp takes the unified USDT form so it
+    # can match other venues' books (get_precision already keys BTCUSDT)
+    assert [t['symbol'] for t in tickers] == ['BTCUSDT']
+    rec = tickers[0]
     assert rec['priceChangePercent'] == pytest.approx(0.65)   # fraction * 100
     assert rec['lastPrice'] == pytest.approx(78019.4)
     assert rec['bidPrice'] == pytest.approx(78016.6)          # 'b'

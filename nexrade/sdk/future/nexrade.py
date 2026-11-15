@@ -47,6 +47,9 @@ _REGISTRY = {
     'coinw':   ('nexrade.sdk.future.coinw',   'CoinwFutureSdk'),
     'extended': ('nexrade.sdk.future.extended', 'ExtendedFutureSdk'),
     'deepcoin': ('nexrade.sdk.future.deepcoin', 'DeepcoinFutureSdk'),
+    'lighter': ('nexrade.sdk.future.lighter', 'LighterFutureSdk'),
+    # trade.xyz — Hyperliquid's `xyz` HIP-3 builder dex (equities/FX/commodities).
+    'tradexyz': ('nexrade.sdk.future.tradexyz', 'TradexyzFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs
@@ -61,6 +64,11 @@ _ACCOUNT_FIELD_MAP: Dict[str, Dict[str, str]] = {
     # raising; reads still work with just API_KEY.
     'extended': {'stark_public_key': 'STARK_PUBLIC_KEY',
                  'vault_id': 'VAULT_ID'},
+    # Lighter has no api-key string — credentials are (account_index,
+    # api_key_index, api_private_key). API_KEY is a placeholder for the
+    # aggregator's auth flag; the real signer inputs are these two.
+    'lighter': {'account_index': 'ACCOUNT_INDEX',
+                'api_key_index': 'API_KEY_INDEX'},
 }
 
 # Venues excluded from exchanges='all' in the Futures aggregator. Mirrors the

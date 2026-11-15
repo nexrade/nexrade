@@ -601,11 +601,27 @@ class OkxFutureSdk(Base):
                     symbol_keys=('symbol',),
                     high_keys=('highPrice', 'high24h', 'high'),
                     low_keys=('lowPrice', 'low24h', 'low'),
-                    vol_keys=('volume', 'vol24h', 'volCcy24h', 'v'),
-                    quote_vol_keys=('quoteVolume', 'vol24h', 'volCcy24h', 'qv'),
+                    # OKX SWAP tickers: vol24h is CONTRACTS, volCcy24h is
+                    # the same volume in base-currency units (contracts x
+                    # ctVal). Base volume is therefore volCcy24h; the quote
+                    # turnover (USDT) is computed below as base units x
+                    # price -- using vol24h understates it by the whole
+                    # notional (e.g. OURAUSDT: 1031 contracts -> 50.1K
+                    # USDT, not 1.0K).
+                    vol_keys=('volume', 'volCcy24h', 'vol24h', 'v'),
+                    quote_vol_keys=('quoteVolume', 'volCcy24h', 'vol24h', 'qv'),
                     ts_keys=('ts', 'timestamp', 't'),
                 )
                 if rec:
+                    # volCcy24h is base-currency volume for derivatives, so
+                    # turnover in quote terms = base units x last price.
+                    try:
+                        base_vol = float(r.get('volCcy24h') or 0)
+                        last_px = float(rec.get('lastPrice') or 0)
+                    except (TypeError, ValueError):
+                        base_vol = last_px = 0.0
+                    if base_vol > 0 and last_px > 0:
+                        rec['quoteVolume'] = base_vol * last_px
                     normalized.append(rec)
             return normalized
         except Exception as e:

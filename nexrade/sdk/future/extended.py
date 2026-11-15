@@ -801,6 +801,16 @@ class ExtendedFutureSdk(Base):
 
         Projects each perpetual's ``marketStats`` out into a flat ticker record
         so callers get the usual list-of-dicts shape.
+
+        Only LIVE markets are projected. The feed also carries DELISTED /
+        PRELISTED / REDUCE_ONLY entries (75 of 416 perpetuals at time of
+        writing) whose ``marketStats`` are frozen and which the venue's own
+        UI hides (``visibleOnUi: false``): ``STORJ-USD`` is delisted at
+        ``0.0436161`` with zero 24h volume while STORJ trades at ``0.0164``
+        elsewhere, and quoting that against live books invents a ~165%
+        "spread" that nothing can be traded on. Records with no ``status``
+        field are kept, so an older feed shape degrades to the old behaviour
+        instead of an empty board.
         """
         if delay > 0:
             cache_dict = self.redis_cache.get_data(
@@ -816,6 +826,11 @@ class ExtendedFutureSdk(Base):
                 if not isinstance(info, dict):
                     continue
                 if str(info.get('type') or '').upper() != 'PERPETUAL':
+                    continue
+                status = str(info.get('status') or '').upper()
+                if status and status != 'ACTIVE':
+                    continue  # DELISTED / PRELISTED / REDUCE_ONLY
+                if info.get('active') is False:
                     continue
                 stats = info.get('marketStats') or {}
                 try:

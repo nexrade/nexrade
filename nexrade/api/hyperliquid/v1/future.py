@@ -91,7 +91,8 @@ class HyperliquidFutureApi:
     TESTNET_URL = "https://api.hyperliquid-testnet.xyz"
 
     def __init__(self, api_key, secret, passphrase="", timeout=20,
-                 scraping=requests, proxies=None, save_header=False, testnet=False):
+                 scraping=requests, proxies=None, save_header=False, testnet=False,
+                 dex="", session=None):
         """
         Hyperliquid uses Ethereum wallet for authentication.
         api_key: Ethereum address (0x...)
@@ -101,6 +102,14 @@ class HyperliquidFutureApi:
         endpoints. Authenticated endpoints route through ``pyureq.Session``
         (same TLS-fingerprint session the Gate client uses) so that the
         SDK keeps a consistent network stack across exchanges.
+
+        ``dex`` selects a HIP-3 builder-deployed perp dex (``"xyz"`` for
+        trade.xyz). Empty string = the main dex. The dex is carried on the
+        read-only ``/info`` requests; write actions encode it in the asset
+        id instead (see ``_dex_offset`` in the SDK wrapper).
+
+        ``session`` lets a subclass supply its own authenticated session
+        instead of paying for a second one.
         """
         self.api_key = api_key  # Ethereum address
         self.secret = secret    # Private key
@@ -110,11 +119,14 @@ class HyperliquidFutureApi:
         self.save_header = save_header
         self.header = {}
         self.base_url = self.TESTNET_URL if testnet else self.MAINNET_URL
+        self.dex = dex or ""
 
         # pyureq.Session is used for authenticated endpoints — keeps TLS
         # fingerprint / connection-pool behaviour consistent with the rest
         # of the SDK (see nexrade/api/gate/v4/future.py).
         self.session = pyureq.Session()
+        if session is not None:
+            self.session = session
 
         # Create wallet from private key (only needed for authenticated
         # endpoints). ``eth_account`` is imported lazily so public-only
@@ -183,6 +195,17 @@ class HyperliquidFutureApi:
             "v": signed.v,
         }
 
+    def _with_dex(self, params):
+        """Attach this client's ``dex`` to an /info request body.
+
+        A caller-supplied ``dex`` wins, so an SDK scoped to one dex can
+        still issue an explicit main-dex call.
+        """
+        body = dict(params or {})
+        if self.dex and not body.get('dex'):
+            body['dex'] = self.dex
+        return body
+
     def public_request(self, path: str, params: dict):
         """Public API request (no authentication) — uses self.scraping."""
         url = self.base_url + path
@@ -232,8 +255,20 @@ class HyperliquidFutureApi:
     # ── Market data (public) ──
 
     def get_meta(self, params):
-        """Get perpetual metadata (symbols, tick sizes, etc.)"""
-        return self.public_request("/info", {"type": "meta", **params})
+        """Get perpetual metadata (symbols, tick sizes, etc.)
+
+        For a builder-deployed dex this returns that dex's universe, whose
+        coin names carry the dex prefix (``xyz:NVDA``).
+        """
+        return self.public_request("/info", {"type": "meta", **self._with_dex(params)})
+
+    def get_perp_dexs(self, params=None):
+        """List every perp dex (``perpDexs``) — ``[null, {name: 'xyz', ...}, ...]``.
+
+        Index 0 is the main dex (a ``null`` entry); builder-deployed dexes
+        follow, and their order fixes the asset-id offset.
+        """
+        return self.public_request("/info", {"type": "perpDexs"})
 
     def get_orderbook(self, params):
         """Get L2 orderbook snapshot"""
@@ -246,7 +281,7 @@ class HyperliquidFutureApi:
         and binary-option ids (``#12090``). Prefer ``get_meta_and_asset_ctxs``
         for a clean, name-keyed perp view with real 24h stats.
         """
-        return self.public_request("/info", {"type": "allMids", **(params or {})})
+        return self.public_request("/info", {"type": "allMids", **self._with_dex(params)})
 
     def get_kline(self, params):
         """Get candlestick data"""
@@ -290,7 +325,7 @@ class HyperliquidFutureApi:
         ``openInterest``/``dayNtlVlm``/``dayBaseVlm``/``prevDayPx``.
         Covers the main-dex perps only (no spot ``@N`` or binary ``#N``).
         """
-        return self.public_request("/info", {"type": "metaAndAssetCtxs", **(params or {})})
+        return self.public_request("/info", {"type": "metaAndAssetCtxs", **self._with_dex(params)})
 
     # ── Trading (authenticated) ──
 
@@ -361,7 +396,7 @@ class HyperliquidFutureApi:
         """
         return self.public_request("/info", {
             "type": "clearinghouseState",
-            "user": params.get("user", self.api_key)
+            **self._with_dex({"user": params.get("user", self.api_key)}),
         })
 
     def get_open_orders(self, params):
@@ -373,7 +408,7 @@ class HyperliquidFutureApi:
         """
         return self.public_request("/info", {
             "type": "frontendOpenOrders",
-            "user": params.get("user", self.api_key)
+            **self._with_dex({"user": params.get("user", self.api_key)}),
         })
 
     def set_leverage(self, params):
@@ -394,7 +429,7 @@ class HyperliquidFutureApi:
         """
         return self.public_request("/info", {
             "type": "clearinghouseState",
-            "user": params.get("user", self.api_key)
+            **self._with_dex({"user": params.get("user", self.api_key)}),
         })
 
     def get_close_pnl(self, params):

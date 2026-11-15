@@ -198,6 +198,26 @@ class CryptocomFutureSdk(Base):
             return symbol + '-PERP'
         return symbol + '-PERP'
 
+    @staticmethod
+    def _perp_symbol(instrument):
+        """Native perpetual name -> unified nexrade symbol.
+
+        ``ACHUSD-PERP`` -> ``ACHUSDT``. crypto.com quotes its linear
+        perps in USD, but the unified symbol form is USDT — the same
+        convention ``get_precision`` already uses for its keys, so a
+        ticker's symbol and the contract's precision entry name the same
+        contract.
+        """
+        s = str(instrument or '').upper()
+        for tail in ('-PERP', '_PERP'):
+            if s.endswith(tail):
+                s = s[:-len(tail)]
+                break
+        s = s.replace('-', '').replace('_', '')
+        if s.endswith('USD') and len(s) > 3:
+            s = s[:-3] + 'USDT'
+        return s
+
     # ── Market data ──────────────────────────────────────────────────────────
     def my_position(self, delay=-1):
         if delay > 0:
@@ -601,10 +621,14 @@ class CryptocomFutureSdk(Base):
         Return all 24h tickers in the unified nexrade ticker schema.
 
         Crypto.com "/v1/public/get-tickers" wraps records in
-        {"result": {"data": []}}. Symbols are like BTCUSD-PERP; the
-        shared helper strips - via clean_symbol so the unified symbol is
-        BTCUSDPERP. Note that Crypto.com perpetuals settle in USD (not
-        USDT), so BTCUSD-PERP becomes BTCUSDPERP rather than BTCUSDT.
+        {"result": {"data": []}}. That feed is SHARED: it also returns
+        spot instruments (ACH_USD) and dated futures (BTCUSD-270326),
+        so this normalizer keeps only the ``-PERP`` swaps this SDK trades
+        (a futures ticker board carrying spot books would be wrong on its
+        own terms, and the spot BTC_USDT record would collide with the
+        BTCUSDT perp key). Perp symbols are canonicalized by
+        ``_perp_symbol``: ``ACHUSD-PERP`` -> ``ACHUSDT`` (USD-quoted perps
+        take the unified USDT form).
 
         Crypto.com uses single-letter field names where a means the
         latest trade price, b is best bid, k is best ask, h/l are 24h
@@ -629,30 +653,35 @@ class CryptocomFutureSdk(Base):
             for r in records:
                 if not isinstance(r, dict):
                     continue
+                instrument = str(r.get('i') or r.get('instrument_name')
+                                 or r.get('symbol') or '')
+                if not instrument.upper().endswith('-PERP'):
+                    continue  # spot / dated / options — not this board
                 record = dict(r)
                 if record.get('c') is not None:
                     try:
                         record['c'] = float(record['c']) * 100.0
                     except (TypeError, ValueError):
                         record.pop('c', None)
-                normalized.append(
-                    self.normalize_ticker_record(
-                        record,
-                        symbol_keys=("i", "symbol", "instrument_name"),
-                        last_keys=("lastPrice", "a", "last", "price"),
-                        bid_keys=("bidPrice", "b", "bid", "best_bid"),
-                        ask_keys=("askPrice", "k", "ask", "best_ask"),
-                        high_keys=("highPrice", "h", "high"),
-                        low_keys=("lowPrice", "l", "low"),
-                        vol_keys=("volume", "v", "vol"),
-                        quote_vol_keys=("quoteVolume", "vv", "quote_volume",
-                                        "volValue"),
-                        change_pct_keys=("priceChangePercent", "c", "changePct",
-                                         "change_percent", "changeRate"),
-                        ts_keys=("timestamp", "t", "time"),
-                    )
+                rec = self.normalize_ticker_record(
+                    record,
+                    symbol_keys=("i", "symbol", "instrument_name"),
+                    last_keys=("lastPrice", "a", "last", "price"),
+                    bid_keys=("bidPrice", "b", "bid", "best_bid"),
+                    ask_keys=("askPrice", "k", "ask", "best_ask"),
+                    high_keys=("highPrice", "h", "high"),
+                    low_keys=("lowPrice", "l", "low"),
+                    vol_keys=("volume", "v", "vol"),
+                    quote_vol_keys=("quoteVolume", "vv", "quote_volume",
+                                    "volValue"),
+                    change_pct_keys=("priceChangePercent", "c", "changePct",
+                                     "change_percent", "changeRate"),
+                    ts_keys=("timestamp", "t", "time"),
                 )
-            return [r for r in normalized if r]
+                if rec:
+                    rec['symbol'] = self._perp_symbol(instrument)
+                    normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

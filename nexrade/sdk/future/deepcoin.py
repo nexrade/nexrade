@@ -492,21 +492,39 @@ class DeepcoinFutureSdk(Base):
              "mark_price": 0.0}
 
         or ``self.error_message`` on failure.
+
+        The current-rate routes hang on a venue-side funding service that
+        has outage windows (nginx 502s after ~10s, or code 50 with the
+        upstream timeout leaked in ``msg``). ``fund-rate/history`` is served
+        independently of that service, so on current-rate failure the latest
+        settled row — at most one 8h period old in normal operation — is
+        returned instead.
         """
         try:
             raw = self.get_funding_rate(symbol)
-            if not self.is_success(raw):
-                return self.error_message
-            data = raw.get('data') or {}
-            rates = data.get('current_fund_rates', []) if isinstance(data, dict) else []
-            if not rates:
-                return self.error_message
-            item = rates[0]
-            return {
-                'funding_rate': float(item.get('fundingRate', 0)),
-                'next_funding_time': 0,
-                'mark_price': 0.0,
-            }
+            if self.is_success(raw):
+                data = raw.get('data') or {}
+                rates = data.get('current_fund_rates', []) if isinstance(data, dict) else []
+                if rates:
+                    item = rates[0]
+                    return {
+                        'funding_rate': float(item.get('fundingRate', 0)),
+                        'next_funding_time': 0,
+                        'mark_price': 0.0,
+                    }
+            # Fallback: last settled rate from history (latest-first rows).
+            re_symbol = self.reformat_symbol(symbol)
+            hist = self.session_unauth.get_funding_rate_history(
+                {'instType': self._product_group(re_symbol), 'instId': re_symbol})
+            if self.is_success(hist):
+                rows = (hist.get('data') or {}).get('rows') or []
+                if rows:
+                    return {
+                        'funding_rate': float(rows[0].get('rate', 0)),
+                        'next_funding_time': 0,
+                        'mark_price': 0.0,
+                    }
+            return self.error_message
         except Exception as e:
             return self.log_error(e)
 

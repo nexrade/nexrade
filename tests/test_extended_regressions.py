@@ -460,6 +460,52 @@ def test_get_precision_single_lookup_accepts_both_spellings():
     assert sdk.get_precision('NOPEUSDT') == {}
 
 
+def test_get_tickers_drops_non_active_markets():
+    """The markets feed also quotes markets nothing can be traded on.
+
+    ``/info/markets`` carries DELISTED / PRELISTED / REDUCE_ONLY perpetuals
+    whose ``marketStats`` are frozen and which the venue's own UI hides
+    (``visibleOnUi: false``). ``STORJ-USD`` is delisted at ``0.0436161`` while
+    STORJ trades near ``0.0164`` elsewhere, so projecting it quoted a phantom
+    ~165% spread against live books. A record with no ``status`` field is kept:
+    the filter should degrade to the old behaviour on an older feed shape
+    rather than empty the board.
+    """
+    frozen = {'markPrice': '0.043742', 'bidPrice': '0.0436161',
+              'askPrice': '0.043742', 'lastPrice': '0.043742',
+              'dailyHigh': '0', 'dailyLow': '0', 'dailyVolume': '0',
+              'dailyVolumeBase': '0', 'dailyPriceChange': '0',
+              'dailyPriceChangePercentage': '0'}
+    feed = _markets_feed(
+        _BTC_USD_MARKET,
+        {'name': 'STORJ-USD', 'type': 'PERPETUAL', 'status': 'DELISTED',
+         'active': False, 'visibleOnUi': False, 'marketStats': frozen},
+        {'name': 'DOGE-USD', 'type': 'PERPETUAL', 'status': 'PRELISTED',
+         'active': False, 'marketStats': frozen},
+        {'name': 'ETH-USD', 'type': 'PERPETUAL', 'status': 'REDUCE_ONLY',
+         'active': True, 'marketStats': frozen},
+        {'name': 'XRP-USD', 'type': 'PERPETUAL', 'status': 'ACTIVE',
+         'active': False, 'marketStats': frozen},
+        {'name': 'LTC-USD', 'type': 'PERPETUAL', 'active': True,
+         'marketStats': dict(frozen, lastPrice='61.2', bidPrice='61.1',
+                             askPrice='61.3', dailyVolumeBase='12',
+                             dailyVolume='740')},
+        {'name': 'BTCSPOT', 'type': 'SPOT', 'status': 'ACTIVE',
+         'active': True, 'marketStats': frozen},
+    )
+    sdk = _sdk()
+    _stub(sdk.session_unauth, get_markets=feed)
+
+    tickers = sdk.get_tickers(delay=0)
+    assert [t['symbol'] for t in tickers['data']] == ['BTCUSDT', 'LTCUSDT']
+
+    normalized = sdk.get_tickers_normalize(delay=0)
+    assert [t['symbol'] for t in normalized] == ['BTCUSDT', 'LTCUSDT']
+    # The live market keeps its real numbers.
+    btc = tickers['data'][0]
+    assert btc['bidPrice'] == 64235.9 and btc['lastPrice'] == 64280.0
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 4. Order placement — routing, settlement, fees, price rounding
 # ═══════════════════════════════════════════════════════════════════════════

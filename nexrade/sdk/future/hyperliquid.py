@@ -22,11 +22,25 @@ from nexrade.utils.redis_cache import RedisCache, resolve_cache
 
 EXCHANGE = os.path.splitext(os.path.basename(__file__))[0]
 
-# Timeframe mapping for Hyperliquid
+# Timeframe mapping for Hyperliquid.
+# Live-verified against the venue (2026-11): 1m/3m/5m/15m/30m/1h/2h/4h/8h/
+# 12h/1d/3d/1w/1M all return candles; `6h` is NOT a valid interval and comes
+# back as HTTP 422 "Failed to deserialize the JSON body" — so it is absent.
+# The same interval set is valid for every HIP-3 builder dex, including
+# trade.xyz's `xyz`.
 _TIMEFRAME_MAP = {
     '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m',
-    '1h': '1h', '2h': '2h', '4h': '4h', '6h': '6h', '12h': '12h',
-    '1d': '1d', '1w': '1w',
+    '1h': '1h', '2h': '2h', '4h': '4h', '8h': '8h', '12h': '12h',
+    '1d': '1d', '3d': '3d', '1w': '1w', '1M': '1M',
+}
+
+# Milliseconds per native interval — used to size the default kline window.
+_TF_MS = {
+    '1m': 60_000, '3m': 180_000, '5m': 300_000, '15m': 900_000,
+    '30m': 1_800_000, '1h': 3_600_000, '2h': 7_200_000,
+    '4h': 14_400_000, '8h': 28_800_000, '12h': 43_200_000,
+    '1d': 86_400_000, '3d': 259_200_000, '1w': 604_800_000,
+    '1M': 2_592_000_000,
 }
 
 
@@ -57,9 +71,18 @@ EXCHANGE_INFO = {
 }
 
 class HyperliquidFutureSdk(Base):
+    # ── Subclass knobs ────────────────────────────────────────────────
+    # A HIP-3 builder-dex SDK (nexrade/sdk/future/tradexyz.py) subclasses
+    # this and overrides the three below: the venue, the signing, the order
+    # schema and the candle set are all identical — only the perp dex (and
+    # therefore the asset-id offset and the native coin names) differs.
+    exchange_name = EXCHANGE          # cache-key prefix / registry name
+    DEX = ''                          # Hyperliquid perp dex ('' = main dex)
+    api_class = HyperliquidFutureApi  # REST client class
+
     def __init__(self, config: Dict[str, Any]):
         super().__init__()
-        BaseFuture.check_subclass(type(self), name=EXCHANGE)
+        BaseFuture.check_subclass(type(self), name=self.exchange_name)
 
         self.api_key = config.get('api_key')  # Ethereum address
         self.secret = config.get('secret')     # Private key
@@ -73,7 +96,7 @@ class HyperliquidFutureSdk(Base):
         self.redis_index = config.get('redis_index', 0)
         self.save_header = config.get('save_header', False)
         self.error_waiting = config.get('error_waiting', self.error_waiting)
-        self.EXCHANGE_INFO = EXCHANGE_INFO
+        self.EXCHANGE_INFO = getattr(type(self), 'EXCHANGE_INFO', None) or EXCHANGE_INFO
         _extra = config.get('exceptions')
         if isinstance(_extra, dict):
             merged = dict(self.EXCHANGE_INFO.get('exceptions', {}))
@@ -92,23 +115,115 @@ class HyperliquidFutureSdk(Base):
         }
         self.delays = config.get('delays', None) or self._delays
         self.market_type = 'FUTURE'
-        self.exchange = EXCHANGE
+        self.exchange = self.exchange_name
+        # Perp dex this instance reads/trades. '' = Hyperliquid's main dex.
+        self.dex = config.get('dex', self.DEX) or ""
+        self._dex_offset_cache = None
         self.redis_cache: RedisCache = resolve_cache({**config, "redis_index": self.redis_index})
 
-        self.session_unauth = HyperliquidFutureApi("", "", "", self.timeout,
-                                                    scraping=self.scraping, testnet=self.testnet)
-        self.session_auth = HyperliquidFutureApi(self.api_key, self.secret, "",
-                                                 self.timeout, proxies=self.proxies, testnet=self.testnet)
+        self.session_unauth = self.api_class("", "", "", self.timeout,
+                                             scraping=self.scraping,
+                                             testnet=self.testnet, dex=self.dex)
+        self.session_auth = self.api_class(self.api_key, self.secret, "",
+                                           self.timeout, proxies=self.proxies,
+                                           testnet=self.testnet, dex=self.dex)
 
         # Symbol to asset ID mapping (will be populated from metadata)
         self.symbol_to_asset = {}
         self.asset_to_symbol = {}
+        # Last raw meta response (universe + margin tables); used for
+        # per-market lookups such as the margin mode.
+        self._symbol_details = None
         if self.create_symbol_details:
             self.load_symbols()
         # Hyperliquid has no hedge mode: clearinghouseState always reports
         # positions as {"type": "oneWay"} and the order schema has no
         # position-side field. One position per asset, full stop.
         self.is_hedge_mode = False
+
+    # ── Symbol helpers ────────────────────────────────────────────────
+    #
+    # nexrade call sites pass unified symbols (``NVDA`` for trade.xyz,
+    # ``BTC`` for the main dex). The wire coin for a builder dex carries
+    # the dex prefix (``xyz:NVDA``) because Hyperliquid names every builder
+    # dex asset ``dex:NAME``.
+
+    def reformat_symbol(self, symbol):
+        """nexrade unified symbol -> the venue-native coin name.
+
+        Identity on the main dex; ``NVDA`` -> ``xyz:NVDA`` for a builder dex.
+        """
+        if not self.dex:
+            return symbol
+        return self._native_symbol(symbol)
+
+    def _native_symbol(self, symbol):
+        """Wire coin name: ``xyz:NAME`` for a builder dex, else ``symbol``."""
+        if not self.dex:
+            return symbol
+        text = str(symbol or '').strip()
+        prefix, sep, rest = text.partition(':')
+        if sep and prefix.lower() == self.dex.lower():
+            return f"{self.dex.lower()}:{rest.upper()}"
+        return f"{self.dex.lower()}:{text.upper()}"
+
+    def _display_symbol(self, native):
+        """Wire coin name -> the bare display name used in normalized data."""
+        if self.dex:
+            prefix, sep, rest = str(native or '').partition(':')
+            if sep and prefix.lower() == self.dex.lower():
+                return rest.upper()
+        return native
+
+    def _asset_key(self, symbol):
+        """Separator-free uppercase lookup key, dex prefix removed.
+
+        ``xyz:NVDA``, ``NVDA`` and ``nvda`` all collapse to ``NVDA``; on the
+        main dex this is just the symbol uppercased with separators dropped.
+        """
+        text = str(symbol or '').upper()
+        prefix, sep, rest = text.partition(':')
+        if sep and prefix.lower() == (self.dex or '').lower() and self.dex:
+            text = rest
+        return (text.replace('_', '').replace('-', '')
+                    .replace('/', '').replace(' ', ''))
+
+    def _dex_offset(self):
+        """Asset-id base for this perp dex.
+
+        The main dex numbers its perps ``0..N``. Builder-deployed dexes
+        start at 110000 and add 10000 per position in the live
+        ``perpDexs`` listing (whose index 0 is the main dex), so the first
+        builder dex is 110000, the second 120000, and so on. The official
+        Hyperliquid SDK computes it the same way from ``perpDexs`` — the
+        dex name alone is not enough.
+
+        Result is cached for the process lifetime; the listing is static
+        except for rare new dex deployments.
+        """
+        if not self.dex:
+            return 0
+        if self._dex_offset_cache is not None:
+            return self._dex_offset_cache
+        offset = None
+        try:
+            resp = self.session_unauth.get_perp_dexs({})
+        except Exception:
+            resp = None
+        if isinstance(resp, list):
+            for pos, item in enumerate(resp[1:], start=1):
+                name = item.get('name') if isinstance(item, dict) else None
+                if name and str(name).lower() == self.dex.lower():
+                    offset = 110000 + (pos - 1) * 10000
+                    break
+        if offset is None:
+            # Unknown/absent listing: assume the first builder dex rather
+            # than failing the lookup. Logs nothing because the caller's
+            # error path already reports the real symptom.
+            offset = 110000
+        self._dex_offset_cache = offset
+        return offset
+
 
     def is_success(self, json):
         """Check if API response is successful"""
@@ -156,12 +271,37 @@ class HyperliquidFutureSdk(Base):
 #             sleep(random.randint(self.error_waiting, self.error_waiting * 2))
 #         return self.error_message
     def _get_asset_id(self, symbol):
-        """Get asset ID from symbol (e.g., 'BTC' -> 0)"""
-        if symbol in self.symbol_to_asset:
-            return self.symbol_to_asset[symbol]
+        """Asset id for a symbol.
+
+        Main dex: ``BTC`` -> 0. Builder dex: ``xyz:NVDA`` / ``NVDA`` ->
+        110002 (see :meth:`_dex_offset`). Either spelling resolves.
+        """
+        key = self._asset_key(symbol)
+        if key in self.symbol_to_asset:
+            return self.symbol_to_asset[key]
+        native = self._native_symbol(symbol)
+        if native in self.symbol_to_asset:
+            return self.symbol_to_asset[native]
         # Refresh metadata if not found
         self.get_symbol_details(999)
-        return self.symbol_to_asset.get(symbol)
+        return self.symbol_to_asset.get(key, self.symbol_to_asset.get(native))
+
+    def _market_meta(self, symbol):
+        """Universe entry (name/szDecimals/maxLeverage/marginMode) for a symbol."""
+        details = self._symbol_details
+        if not isinstance(details, dict):
+            details = self.get_symbol_details(999)
+        if not isinstance(details, dict):
+            return None
+        wanted = self._asset_key(symbol)
+        for item in details.get('universe', []) or []:
+            if isinstance(item, dict) and self._asset_key(item.get('name', '')) == wanted:
+                return item
+        return None
+
+    def _market_margin_mode(self, symbol):
+        """'cross' or 'isolated' for a market. Hyperliquid defaults to cross."""
+        return 'cross'
 
     def get_symbol_details(self, delay=-1):
         """Get perpetual metadata including all symbols and their properties"""
@@ -173,12 +313,18 @@ class HyperliquidFutureSdk(Base):
             params = {}
             response = self.session_unauth.get_meta(params)
             if self.is_success(response):
-                # Build symbol to asset ID mapping
+                # Build symbol to asset ID mapping. Builder dexes do not
+                # number from 0 — the universe index only becomes an asset
+                # id once the dex offset is added.
                 if 'universe' in response:
+                    offset = self._dex_offset()
                     for idx, item in enumerate(response['universe']):
                         symbol = item.get('name', '')
-                        self.symbol_to_asset[symbol] = idx
-                        self.asset_to_symbol[idx] = symbol
+                        asset_id = idx + offset
+                        self.symbol_to_asset[symbol] = asset_id
+                        self.symbol_to_asset[self._asset_key(symbol)] = asset_id
+                        self.asset_to_symbol[asset_id] = symbol
+                self._symbol_details = response
 
                 self.redis_cache.save_data(self.redis_cache.SYMBOL_DETAILS, self._cache_key(), "", response, 9999)
                 return response
@@ -204,9 +350,6 @@ class HyperliquidFutureSdk(Base):
         """
         MAX_DECIMALS = 6
 
-        def _precision_key(native):
-            return str(native or '').upper().replace('_', '').replace('-', '')
-
         def _process_symbol_info(item, sz_decimals):
             price_decimals = max(MAX_DECIMALS - sz_decimals, 0)
             step_qty = 10 ** (-sz_decimals) if sz_decimals > 0 else 1.0
@@ -228,14 +371,14 @@ class HyperliquidFutureSdk(Base):
                 if not isinstance(info, dict):
                     continue
                 native = info.get('name', '')
-                key = _precision_key(native)
+                key = self._asset_key(native)
                 if not key:
                     continue
                 try:
                     entry = _process_symbol_info(info, int(info.get('szDecimals', 0)))
                 except (TypeError, ValueError):
                     continue
-                entry['asset_id'] = idx
+                entry['asset_id'] = idx + offset
                 yield key, native, entry
 
         config = {}
@@ -243,11 +386,12 @@ class HyperliquidFutureSdk(Base):
         if not isinstance(symbol_details, dict) or not self.is_success(symbol_details):
             return config
         items = symbol_details.get('universe', [])
+        offset = self._dex_offset()
         if symbol is None:
             for key, _native, entry in _entries():
                 config[key] = entry
             return config
-        wanted = _precision_key(symbol)
+        wanted = self._asset_key(symbol)
         for key, _native, entry in _entries():
             if key == wanted or str(symbol).upper() == key:
                 config[wanted] = entry
@@ -266,7 +410,7 @@ class HyperliquidFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']['ask'] if is_ask else cacheDict['value']['bid']
         try:
-            params = {'symbol': symbol}
+            params = {'symbol': self._native_symbol(symbol)}
             response = self.session_unauth.get_orderbook(params)
             if self.is_success(response):
                 # Hyperliquid levels format: [[bids], [asks]]
@@ -297,7 +441,7 @@ class HyperliquidFutureSdk(Base):
                     return 0, 0
                 return float(bid), float(ask)
         try:
-            params = {'symbol': symbol}
+            params = {'symbol': self._native_symbol(symbol)}
             response = self.session_unauth.get_orderbook(params)
             if self.is_success(response):
                 # Hyperliquid levels format: [[bids], [asks]]
@@ -325,7 +469,7 @@ class HyperliquidFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'symbol': symbol}
+            params = {'symbol': self._native_symbol(symbol)}
             response = self.session_unauth.get_orderbook(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.ORDERBOOK, self._cache_key(), symbol, response, 30)
@@ -338,7 +482,7 @@ class HyperliquidFutureSdk(Base):
     def get_orderbook_normalize(self, symbol, limit=20):
         """Get normalized orderbook"""
         try:
-            params = {'symbol': symbol}
+            params = {'symbol': self._native_symbol(symbol)}
             response = self.session_unauth.get_orderbook(params)
             if not self.is_success(response):
                 return self.error_message
@@ -368,8 +512,9 @@ class HyperliquidFutureSdk(Base):
         keyed by native coin name, with a full context record per asset
         (``midPx``, ``markPx``, ``prevDayPx``, ``funding``,
         ``openInterest``, ``dayNtlVlm``, ``dayBaseVlm``, ``impactPxs``).
-        HIP-3 builder-dex perps are not included; those need per-dex
-        requests and are addressed as ``'dex:NAME'`` there.
+        On the main-dex SDK builder-deployed perps are not included; those
+        live on their own dex (``nexrade/sdk/future/tradexyz.py``), where
+        this same call returns that dex's universe keyed by bare name.
 
         Returns:
             dict ``{coin_name: ctx_dict}``, or ``self.error_message`` on
@@ -393,7 +538,10 @@ class HyperliquidFutureSdk(Base):
                     for asset, ctx in zip(universe, ctxs):
                         name = asset.get('name', '') if isinstance(asset, dict) else ''
                         if name and isinstance(ctx, dict):
-                            tickers[name] = ctx
+                            # Key by the bare display name so a builder dex
+                            # (xyz:NVDA) matches the symbol callers pass
+                            # (NVDA); on the main dex this is a no-op.
+                            tickers[self._display_symbol(name)] = ctx
 
                 self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "ctx", tickers, 9999)
                 return tickers
@@ -430,7 +578,7 @@ class HyperliquidFutureSdk(Base):
                     change = mid - prev
                     impact = ctx.get('impactPxs') or []
                     normalized.append({
-                        'symbol': self.clean_symbol(symbol),
+                        'symbol': self.clean_symbol(self._display_symbol(symbol)),
                         'lastPrice': mid,
                         'bidPrice': float(impact[0]) if impact else 0,
                         'askPrice': float(impact[1]) if len(impact) > 1 else 0,
@@ -456,7 +604,7 @@ class HyperliquidFutureSdk(Base):
             if self._is_cache_valid(cacheDict, delay):
                 return cacheDict['value']
         try:
-            params = {'symbol': common.get_token_name(symbol) or symbol}
+            params = {'symbol': self._native_symbol(common.get_token_name(symbol) or symbol)}
             response = self.session_unauth.get_trades(params)
             if self.is_success(response):
                 self.redis_cache.save_data(self.redis_cache.MARKET_TRADES, self._cache_key(), symbol, response, 60)
@@ -505,12 +653,11 @@ class HyperliquidFutureSdk(Base):
             # ending "now" so the request doesn't 422.
             if not start_ms and not end_ms:
                 end_ms = int(time.time() * 1000)
-                tf_ms = {'1m': 60_000, '5m': 300_000, '15m': 900_000,
-                         '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000}.get(native_tf, 3_600_000)
+                tf_ms = _TF_MS.get(native_tf, 3_600_000)
                 start_ms = end_ms - tf_ms * limit
 
             params = {
-                'symbol': symbol,
+                'symbol': self._native_symbol(symbol),
                 'interval': native_tf,
                 'startTime': start_ms,
                 'endTime': end_ms,
@@ -539,12 +686,11 @@ class HyperliquidFutureSdk(Base):
             # a 422 "Failed to deserialize" error.
             if not start_ms and not end_ms:
                 end_ms = int(time.time() * 1000)
-                tf_ms = {'1m': 60_000, '5m': 300_000, '15m': 900_000,
-                         '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000}.get(native_tf, 3_600_000)
+                tf_ms = _TF_MS.get(native_tf, 3_600_000)
                 start_ms = end_ms - tf_ms * limit
 
             params = {
-                'symbol': symbol,
+                'symbol': self._native_symbol(symbol),
                 'interval': native_tf,
                 'startTime': start_ms,
                 'endTime': end_ms,
@@ -643,6 +789,9 @@ class HyperliquidFutureSdk(Base):
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('coin',),
+                        # Builder-dex positions report ``xyz:NVDA``; the
+                        # unified schema carries the bare name.
+                        symbol_prefix=(self.dex + ':') if self.dex else '',
                         size_keys=('szi',),
                         side_from_sign=True,
                         entry_keys=('entryPx',),
@@ -674,23 +823,35 @@ class HyperliquidFutureSdk(Base):
             params = {'user': self.api_key}
             response = self.session_auth.get_close_pnl(params)
             if self.is_success(response):
+                # ``userFills`` has no dex parameter — it returns every fill
+                # for the wallet. Keep only this dex's coins when scoped to
+                # a builder dex.
+                if self.dex and isinstance(response, list):
+                    prefix = f"{self.dex.lower()}:"
+                    response = [f for f in response
+                                if str(f.get('coin', '')).lower().startswith(prefix)]
                 self.redis_cache.save_data(self.redis_cache.HISTORICAL_POSITION, self._cache_key(), cache_key, response, 9999)
                 return response
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
-    def set_leverage(self, symbol, leverage):
-        """Set leverage for a symbol"""
+    def set_leverage(self, symbol, leverage, margin_mode='cross'):
+        """Set leverage for a symbol.
+
+        ``margin_mode`` selects cross (default) or isolated. Builder-dex
+        SDKs override the default to read the market's own mode, because a
+        builder dex marks many markets isolated-only.
+        """
         try:
             asset_id = self._get_asset_id(symbol)
             if asset_id is None:
                 raise Exception(f"Unknown symbol: {symbol}")
-            
+
             params = {
                 'asset_id': asset_id,
                 'leverage': int(leverage),
-                'is_cross': True
+                'is_cross': str(margin_mode).lower() != 'isolated'
             }
             response = self.session_auth.set_leverage(params)
             if self.is_success(response):
@@ -707,8 +868,11 @@ class HyperliquidFutureSdk(Base):
                 raise Exception(f"Unknown symbol: {symbol}")
             
             if clientOid is None:
-                prefix = 'MARKET' if orderType.lower() == 'market' else 'LIMIT'
-                clientOid = prefix + symbol + "{:0>2d}".format(datetime.now().hour) + str(common.random_digits(10))
+                # Hyperliquid requires a cloid of exactly "0x" + 32 hex
+                # characters (a 128-bit value). A free-form string such as
+                # "LIMITBTC10..." is rejected by the venue, so generate a
+                # proper random 128-bit hex id.
+                clientOid = '0x' + os.urandom(16).hex()
             
             is_buy = (side.upper() in ('BUY', 'B'))
             
@@ -731,10 +895,10 @@ class HyperliquidFutureSdk(Base):
                 return response
             raise Exception(response)
         except Exception as e:
-            if "insufficient" in str(e).lower():
-                return self.skip_message
-            if "position size" in str(e).lower():
-                return self.skip_message
+            # The venue's rejections (insufficient margin, position size,
+            # …) are classified by EXCHANGE_INFO['exceptions'] — routing
+            # them through log_error keeps one taxonomy for every venue
+            # message and records the precise class for the caller.
             return self.log_error(e)
 
     def get_pending_orders(self, symbol, delay=-1):
@@ -750,7 +914,12 @@ class HyperliquidFutureSdk(Base):
                 # Filter by symbol if needed
                 if symbol and isinstance(response, list):
                     asset_id = self._get_asset_id(symbol)
-                    response = [o for o in response if o.get('coin') == symbol or o.get('asset') == asset_id]
+                    wanted = self._asset_key(symbol)
+                    response = [
+                        o for o in response
+                        if self._asset_key(o.get('coin', '')) == wanted
+                        or o.get('asset') == asset_id
+                    ]
                 
                 self.redis_cache.save_data(self.redis_cache.PENDING_ORDERS, self._cache_key(), self._user_key(symbol), response, 30)
                 return response
@@ -803,8 +972,8 @@ class HyperliquidFutureSdk(Base):
                 return response
             raise Exception(response)
         except Exception as e:
-            if "not found" in str(e).lower():
-                return self.skip_message
+            # "not found" is classified by EXCHANGE_INFO['exceptions'];
+            # everything else is transient and sleeps.
             return self.log_error(e)
 
     def cancel_orders(self, symbol):
@@ -961,7 +1130,7 @@ class HyperliquidFutureSdk(Base):
                 order_price = float(single_order.get('limitPx', 0))
                 order_id = single_order.get('oid')
 
-                if order_coin != symbol:
+                if order_coin != symbol and self._asset_key(order_coin) != self._asset_key(symbol):
                     continue
                 if order_side != side.upper():
                     continue

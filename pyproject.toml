@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexrade"
-version = "0.3.4"
+version = "0.3.5"
 description = "Multi-exchange crypto trading SDK with built-in technical indicators — spot markets, futures, data providers, cross-exchange utilities"
 readme = "README.md"
 license = "MIT"
@@ -45,6 +45,12 @@ dev = [
 # public-data users of the other 30+ exchanges don't install a crypto stack.
 starknet = [
     "starknet-py>=0.14",
+]
+# Polymarket Perps signs every write over keccak256(msgpack(compact_op)) —
+# the MessagePack encoding is part of the signed pre-image, not a wire
+# format. Needed only for trading; public market data works without it.
+perps = [
+    "msgpack>=1.0",
 ]
 
 [project.urls]

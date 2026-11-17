@@ -168,6 +168,7 @@ EIP-712 + L2 contract signatures, or Starknet SNIP-12 settlement signing).
 | Extended   | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Lighter    | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Trade.xyz | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Polymarket Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 
 > **Spot SDK** — Done = full verified support. See [docs/spot.md](docs/spot.md).
 >

@@ -50,6 +50,8 @@ _REGISTRY = {
     'lighter': ('nexrade.sdk.future.lighter', 'LighterFutureSdk'),
     # trade.xyz — Hyperliquid's `xyz` HIP-3 builder dex (equities/FX/commodities).
     'tradexyz': ('nexrade.sdk.future.tradexyz', 'TradexyzFutureSdk'),
+    # Polymarket Perps — pUSD-margined perps on Polygon, EIP-712 signed.
+    'polymarket': ('nexrade.sdk.future.polymarket', 'PolymarketFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs

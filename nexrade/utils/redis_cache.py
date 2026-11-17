@@ -868,17 +868,32 @@ class RedisCache:
             return 0
     
 
+    # A single pipeline above ~12k items (24k+ queued commands) deadlocks on
+    # Windows: the client blocks writing the request while the server's reply
+    # buffer fills, and neither side ever moves. Measured on an 18k-row
+    # board: 12k items -> 2s, 14k items -> never returns.
+    # Bounded batches keep one oversized write from hanging the caller.
+    _PIPELINE_CHUNK = 1000
+
     def save_multiple_data(self, data_list: List[Dict[str, Any]]) -> bool:
         """
         Save multiple data points in a single operation, with optional expiration.
-        
+
         :param data_list: List of dictionaries, each containing 'data_type', 'exchange', 'pair', 'value', optional 'expire' and 'timestamp'
         :return: True if all saves were successful, False otherwise
         """
+        all_ok = True
+        for start in range(0, len(data_list), self._PIPELINE_CHUNK):
+            chunk = data_list[start:start + self._PIPELINE_CHUNK]
+            if not self._save_chunk(chunk):
+                all_ok = False
+        return all_ok
+
+    def _save_chunk(self, chunk: List[Dict[str, Any]]) -> bool:
         pipeline = self.redis_client.pipeline()
         current_timestamp = datetime.now().timestamp()
-        
-        for item in data_list:
+
+        for item in chunk:
             data_type = item['data_type']
             exchange = item['exchange']
             pair = item['pair']
@@ -895,7 +910,7 @@ class RedisCache:
             pipeline.set(key, _safe_dumps(data))
             if expire is not None:
                 pipeline.expire(key, expire)
-        
+
         try:
             pipeline.execute()
             return True

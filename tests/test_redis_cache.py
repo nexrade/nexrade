@@ -362,6 +362,44 @@ class TestRedisCacheBasics:
             assert result is not None
             assert result["value"] == item["value"]
 
+    def test_save_multiple_data_is_written_in_bounded_batches(
+            self, cache: RedisCache, monkeypatch) -> None:
+        """One pipeline per chunk, not one pipeline for everything.
+
+        An unbounded pipeline deadlocks on Windows above ~12k items: the
+        client blocks sending while the server's reply buffer fills, and
+        neither side moves (measured: 12k items -> 2s, 14k -> never
+        returns). A large board writes ~18k rows per cycle, which hung the
+        whole cycle until the writes were chunked.
+        """
+        monkeypatch.setattr(RedisCache, "_PIPELINE_CHUNK", 10)
+        sizes = []
+        real_pipeline = cache.redis_client.pipeline
+
+        def _spy_pipeline(*args, **kwargs):
+            pipe = real_pipeline(*args, **kwargs)
+            real_execute = pipe.execute
+
+            def _execute(*a, **k):
+                sizes.append(len(pipe.command_stack))
+                return real_execute(*a, **k)
+
+            pipe.execute = _execute
+            return pipe
+
+        monkeypatch.setattr(cache.redis_client, "pipeline", _spy_pipeline)
+        items = [{"data_type": RedisCache.TICKER, "exchange": "ex",
+                  "pair": f"P{i}USDT", "value": i, "expire": 30}
+                 for i in range(35)]
+        assert cache.save_multiple_data(items) is True
+        # 35 items / 10 per batch = 4 pipelines (10, 10, 10, 5), each with a
+        # SET plus an EXPIRE per item.
+        assert [n // 2 for n in sizes] == [10, 10, 10, 5]
+        for item in items:
+            got = cache.get_data(item["data_type"], item["exchange"],
+                                 item["pair"])
+            assert got is not None and got["value"] == item["value"]
+
 
 # ──────────────────────────────────────────────────────────── hash methods
 

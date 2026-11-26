@@ -97,7 +97,7 @@ flowchart TD
 ## Supported exchanges
 
 Every SDK in this table is registered and reachable from its aggregator
-(`Spot(exchanges=[...])` / `Futures(exchanges=[...])`). 35 spot + 32 futures
+(`Spot(exchanges=[...])` / `Futures(exchanges=[...])`). 36 spot + 37 futures
 venues, plus 5 data providers and 1 coin-margined delivery venue.
 
 **Status legend**
@@ -151,6 +151,8 @@ venues, plus 5 data providers and 1 coin-margined delivery venue.
 | Ascendex   | ![Maintenance](https://img.shields.io/badge/status-Maintenance-orange) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Bithumb    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Upbit      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Kalshi Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Ondo Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 
 ### DEX — decentralized / on-chain perps
 

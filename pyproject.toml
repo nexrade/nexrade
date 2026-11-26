@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexrade"
-version = "0.3.5"
+version = "0.3.6"
 description = "Multi-exchange crypto trading SDK with built-in technical indicators — spot markets, futures, data providers, cross-exchange utilities"
 readme = "README.md"
 license = "MIT"
@@ -51,6 +51,12 @@ starknet = [
 # format. Needed only for trading; public market data works without it.
 perps = [
     "msgpack>=1.0",
+]
+# Kalshi Perps signs every private call with RSA-PSS-SHA256 (or Ed25519) over a
+# PEM private key. Public market data needs no signing, so the dependency is
+# optional and imported lazily inside the signer.
+kalshi = [
+    "cryptography>=41",
 ]
 
 [project.urls]

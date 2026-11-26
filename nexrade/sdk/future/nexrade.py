@@ -52,6 +52,12 @@ _REGISTRY = {
     'tradexyz': ('nexrade.sdk.future.tradexyz', 'TradexyzFutureSdk'),
     # Polymarket Perps — pUSD-margined perps on Polygon, EIP-712 signed.
     'polymarket': ('nexrade.sdk.future.polymarket', 'PolymarketFutureSdk'),
+    # Kalshi Perps — CFTC-regulated centralized margin market, RSA-PSS/Ed25519
+    # private-key signed (`api_key` is the key id, `secret` the PEM).
+    'kalshi': ('nexrade.sdk.future.kalshi', 'KalshiFutureSdk'),
+    # Ondo Perps — USD-settled perps (crypto + tokenized equities), API-key
+    # HMAC auth; markets addressed as <BASE>-USD.P.
+    'ondoperps': ('nexrade.sdk.future.ondoperps', 'OndoperpsFutureSdk'),
 }
 
 # Keys consumed by Futures itself — NOT forwarded to exchange configs

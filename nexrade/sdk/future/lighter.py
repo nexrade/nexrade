@@ -141,6 +141,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'DEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     'supports_hedge': 'false',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -940,7 +942,10 @@ class LighterFutureSdk(Base):
                 last = float(info.get('last_trade_price') or 0)
             except (TypeError, ValueError):
                 last = 0.0
-            step_qty = 10 ** (-s_dec) if s_dec > 0 else 0.0
+            # `supported_size_decimals == 0` still has a step: one whole base
+            # unit (the encoder scales by 10**0). A 0 step would make every
+            # integer-sized market unsizable.
+            step_qty = 10 ** (-s_dec) if s_dec > 0 else 1.0
             step_px = 10 ** (-p_dec) if p_dec > 0 else 0.0
             return {
                 'nativeSymbol': info.get('symbol') or '',

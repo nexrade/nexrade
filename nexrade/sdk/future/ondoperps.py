@@ -95,6 +95,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     # One signed net quantity per market, no long/short position legs.
     'supports_hedge': 'false',
     'supports_testnet': 'true',

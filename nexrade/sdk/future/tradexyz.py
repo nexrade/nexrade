@@ -85,6 +85,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'DEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     # Hyperliquid's order schema has no position-side field and
     # clearinghouseState always reports oneWay positions.
     'supports_hedge': 'false',
@@ -138,6 +140,36 @@ class TradexyzFutureSdk(HyperliquidFutureSdk):
         Idempotent: ``xyz:NVDA`` maps to itself.
         """
         return self._native_symbol(symbol)
+
+    def get_precision(self, symbol=None, delay=999):
+        """Hyperliquid precision plus the venue's own sizing/spacing rules.
+
+        The inherited entry exposes the two fields Hyperliquid's universe
+        actually publishes — ``szDecimals`` (size step) and the derived
+        price step — but every downstream consumer keys off the unified
+        schema. Add the aliases here rather than in the shared
+        Hyperliquid SDK, because the extra fields below are xyz limits:
+
+        * ``qtyStep`` / ``minQty`` — ``10**-szDecimals`` base units; sizes
+          are base-asset units, so no contract multiplier applies.
+        * ``tickSize`` — the same price step as ``minStepPrice``.
+        * ``priceSigFigs`` — 5. Hyperliquid rejects a price carrying more
+          than five significant figures, so a tick-derived decimal count
+          alone is not a sufficient rounding rule.
+        * ``minTradeUSDT`` / ``mintradeUSDT`` — $10 minimum order value,
+          a hard venue limit (rejections surface as skip errors).
+        """
+        config = super().get_precision(symbol, delay)
+        for entry in config.values():
+            if not isinstance(entry, dict):
+                continue
+            entry.setdefault('minQty', entry.get('minStepQty'))
+            entry.setdefault('qtyStep', entry.get('minStepQty'))
+            entry.setdefault('tickSize', entry.get('minStepPrice'))
+            entry.setdefault('minTradeUSDT', 10.0)
+            entry.setdefault('mintradeUSDT', 10.0)
+            entry.setdefault('priceSigFigs', 5)
+        return config
 
     def _market_margin_mode(self, symbol):
         """'cross' or 'isolated' for a market, from its meta entry.

@@ -7,6 +7,7 @@ import random
 import time
 
 from datetime import datetime, timedelta
+from fractions import Fraction
 from time import sleep
 import re
 
@@ -286,6 +287,265 @@ class Base:
         self.symbol_details = details
         return self.symbol_details
 
+    # ── Order sizing ───────────────────────────────────────────────────────────
+    # `place_order(symbol, size, ...)` means base coins on some venues and
+    # venue contracts/lots on others, and every venue publishes its steps under
+    # different key names. `calculate_qty` is the one call that reads the
+    # SDK's own metadata to turn a USD notional into the number `place_order`
+    # expects, so bots stop hard-coding per-exchange multipliers.
+    @staticmethod
+    def _as_float(value, default=0.0):
+        """Best-effort positive float; non-numeric or <= 0 yields ``default``."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return number if number > 0 else default
+
+    @staticmethod
+    def _as_int(value, default=0):
+        """Best-effort int that keeps the sign (WeeX ships a negative count)."""
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+    @classmethod
+    def _first_positive(cls, entry, *keys):
+        """First key in ``entry`` that holds a positive number."""
+        for key in keys:
+            number = cls._as_float(entry.get(key))
+            if number > 0:
+                return number
+        return 0.0
+
+    @staticmethod
+    def _bare_key(value):
+        return re.sub(r'[^0-9A-Z]', '', str(value or '').upper())
+
+    @classmethod
+    def _quote_less_key(cls, symbol):
+        """Strip a trailing quote currency from a unified symbol.
+
+        Some venues key precision by the bare asset (Hyperliquid: ``BTC``)
+        while callers pass the unified pair (``BTCUSDT``). Only a strict
+        longer-than-quote suffix is stripped, so a symbol that *is* the asset
+        name is left untouched.
+        """
+        bare = cls._bare_key(symbol)
+        for quote in ('USDT', 'USDC', 'USD'):
+            if len(bare) > len(quote) and bare.endswith(quote):
+                return bare[:-len(quote)]
+        return ''
+
+    def _precision_entry(self, symbol):
+        """Return the ``symbol_details`` record for ``symbol``, or ``None``.
+
+        Lookup tries the symbol as given, the SDK's native spelling from
+        ``reformat_symbol``, the quote-stripped bare asset (venues such as
+        Hyperliquid key by asset alone) and a separator-insensitive
+        comparison, because venues key their precision maps by native form
+        (``PF_XBTUSD``) while callers pass the unified one (``XBTUSD``).
+        Populates the map lazily through ``load_symbols`` when it is empty.
+        """
+        details = getattr(self, 'symbol_details', None)
+        if not isinstance(details, dict) or not details:
+            try:
+                self.load_symbols()
+            except Exception:
+                pass
+            details = getattr(self, 'symbol_details', None)
+        if not isinstance(details, dict) or not details:
+            return None
+        candidates = [symbol]
+        reformat = getattr(self, 'reformat_symbol', None)
+        if callable(reformat):
+            try:
+                candidates.append(reformat(symbol))
+            except Exception:
+                pass
+        bare_asset = self._quote_less_key(symbol)
+        if bare_asset:
+            candidates.append(bare_asset)
+        for candidate in candidates:
+            exact = str(candidate or '').upper()
+            if not exact:
+                continue
+            entry = details.get(exact)
+            if isinstance(entry, dict):
+                return entry
+        for candidate in candidates:
+            bare = self._bare_key(candidate)
+            if not bare:
+                continue
+            for detail_key, entry in details.items():
+                if isinstance(entry, dict) and self._bare_key(detail_key) == bare:
+                    return entry
+        return None
+
+    def calculate_qty(self, symbol, usd, price=None):
+        """Convert a USD notional into the quantity ``place_order`` expects.
+
+        Unit-sized venues (``quantity_type == 'unit'``, the default for spot
+        SDKs and for futures venues whose wire size is base coins) return a
+        base-asset quantity. Contract-sized venues divide by the face value
+        named in ``EXCHANGE_INFO['contract_size_field']`` and return a count of
+        venue contracts/lots. A venue that quotes dollars per contract
+        (``EXCHANGE_INFO['price_per_contract']``, Kalshi) prices one step at
+        ``price * step`` and reports notional as ``orderQty * price``, because
+        its quote already has the face baked in.
+
+        The result is always FLOORED to the venue's step, never rounded up, so
+        the notional cannot exceed ``usd``. Minimum quantity and minimum
+        notional are enforced from the venue's own record. ``None`` is
+        returned instead of guessing when the symbol, step, contract face,
+        unit or price cannot be determined -- callers should treat ``None`` as
+        "do not place this order".
+
+        Args:
+            symbol: Unified symbol (``BTCUSDT``) or any spelling the SDK's
+                precision map uses.
+            usd: Notional budget in quote currency.
+            price: Optional quote price. Fetched from ``get_price`` when
+                omitted; a failed fetch (``0``) yields ``None``.
+
+        Returns:
+            dict with ``orderQty`` (what ``place_order`` takes), ``baseQty``
+            (base-asset equivalent), ``notional``, ``quantityType``,
+            ``qtyStep``, ``contractSize`` and the price/qty precisions, or
+            ``None``.
+
+        Never raises and never places an order.
+        """
+        try:
+            budget = float(usd)
+            if not (budget > 0):
+                return None
+            if price is None:
+                get_price = getattr(self, 'get_price', None)
+                if not callable(get_price):
+                    return None
+                price = get_price(symbol)
+            quote = float(price)
+            if not (quote > 0):
+                return None
+            entry = self._precision_entry(symbol)
+            if not entry:
+                return None
+
+            info = getattr(self, 'EXCHANGE_INFO', None) or {}
+            kind = info.get('quantity_type') or 'unit'
+            face_field = info.get('contract_size_field')
+            # Kalshi prices in dollars per CONTRACT, not per base unit: the
+            # quote already has the face baked in (`6.4223` for a 0.0001 BTC
+            # contract). Multiplying by the face again would size the order
+            # 10,000x too large, so those venues price one step as
+            # `quote * step` and report notional as `orderQty * quote`.
+            price_per_contract = (bool(info.get('price_per_contract'))
+                                  and kind == 'contract')
+            qty_precision = self._as_int(entry.get('qtyPrecision'))
+            face = 1.0
+
+            if kind == 'contract':
+                # The face is the venue-declared base units per contract. No
+                # fallback: `sizeMultiplier` is a step on some venues and a
+                # face on others, so an unreadable face is ambiguous.
+                face = self._as_float(entry.get(face_field)) if face_field else 0.0
+                if face <= 0:
+                    return None
+                # `qtyStep`/`lotSize` are the true contract step. `minStepQty`
+                # is only a fallback because Gate/Aden/KuCoin reuse it for the
+                # face, in which case whole contracts are the real step.
+                step = self._first_positive(entry, 'qtyStep', 'lotSize',
+                                            'minStepQty')
+                if step > 0 and abs(step - face) <= 1e-9 * max(1.0, face):
+                    step = 1.0
+                if step <= 0 and qty_precision:
+                    step = 10.0 ** -qty_precision
+            else:
+                # Unit venues: `qtyStep` first (Bybit has no `minStepQty`),
+                # then the shared aliases, then the precision count. The count
+                # can be negative (WeeX: -2 means "multiples of 100").
+                step = self._first_positive(entry, 'qtyStep', 'minStepQty',
+                                            'sizeMultiplier')
+                if step <= 0 and qty_precision:
+                    step = 10.0 ** -qty_precision
+            if step <= 0:
+                return None
+
+            # Floor in exact arithmetic: whole steps costing `price * face *
+            # step` each (or `price * step` when the quote is already per
+            # contract). `str()` round-trips the float into a Fraction, so the
+            # division is not perturbed by binary representation.
+            if price_per_contract:
+                unit_value = Fraction(str(quote)) * Fraction(str(step))
+            else:
+                unit_value = (Fraction(str(quote)) * Fraction(str(face))
+                              * Fraction(str(step)))
+            steps = Fraction(str(budget)) / unit_value
+            count = steps.numerator // steps.denominator
+            if count <= 0:
+                return None
+
+            # Shape in exact arithmetic as well. `float(3) * 1.1` is
+            # 3.3000000000000003, which reads as an overspend of a 3.3 budget
+            # and would drop a whole step that fits; `float(Fraction)` is the
+            # nearest double to the true product, so its repr is also the clean
+            # decimal (`0.3`, never `0.30000000000000004`). `count` was floored
+            # in exact arithmetic, so the notional is <= budget by construction.
+            def _shape(count_):
+                exact_qty = Fraction(count_) * Fraction(str(step))
+                exact_base = (exact_qty * Fraction(str(face))
+                              if kind == 'contract' else exact_qty)
+                if price_per_contract:
+                    exact_notional = exact_qty * Fraction(str(quote))
+                else:
+                    exact_notional = exact_base * Fraction(str(quote))
+                return float(exact_qty), float(exact_base), float(exact_notional)
+
+            order_qty, base_qty, notional = _shape(count)
+
+            if kind == 'contract':
+                # Venues state the minimum in contracts. `mintradeUSDT` is
+                # deliberately not compared: Blofin publishes it in base units
+                # (ctVal * minSize), which would reject valid orders.
+                # Defaulting to the step covers venues that only publish a lot
+                # size (KuCoin, HTX).
+                min_contracts = self._first_positive(
+                    entry, 'minQty', 'minSz', 'minSize', 'minVolume',
+                    'minOrderVolume', 'orderSizeMin') or step
+                if order_qty + 1e-12 < min_contracts:
+                    return None
+            else:
+                # `mintradeQty` is Lighter's base-unit minimum; the rest are
+                # the shared aliases.
+                min_base = self._first_positive(
+                    entry, 'minQty', 'mintradingQty', 'mintradeQty',
+                    'orderSizeMin')
+                if min_base and base_qty + 1e-12 < min_base:
+                    return None
+                # Only trust a USDT-named floor as USD. Binance spot's
+                # `mintradeAmount` is a base quantity, so small values are
+                # ignored; a real venue minimum ($5-$10) is always >= 1.
+                declared = self._first_positive(
+                    entry, 'minTradeUSDT', 'mintradeUSDT')
+                if declared >= 1.0 and notional + 1e-12 < declared:
+                    return None
+
+            return {
+                'symbol': str(symbol),
+                'price': float(quote),
+                'orderQty': float(order_qty),
+                'baseQty': float(base_qty),
+                'notional': float(notional),
+                'quantityType': kind,
+                'qtyStep': float(step),
+                'contractSize': float(face) if kind == 'contract' else None,
+                'pricePrecision': self._as_int(entry.get('pricePrecision')),
+                'qtyPrecision': qty_precision,
+            }
+        except Exception:
+            return None
 
     # ── Cache-key helpers ──────────────────────────────────────────────────────
     # `api_key` must NEVER appear in plaintext in Redis cache keys. Anyone with

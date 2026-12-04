@@ -36,6 +36,8 @@ EXCHANGE_INFO = {
     'exchange': 'gate',
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'sizeMultiplier',  # base-asset units per contract
     'supports_hedge': False,
     'supports_testnet': True,
     'timeframes': _TIMEFRAME_MAP,

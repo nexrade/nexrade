@@ -1659,6 +1659,37 @@ def test_weex_order_normalize_reads_the_flat_v3_object() -> None:
     assert WeexFutureSdk.order_normalize("x") is None
 
 
+def test_orangex_order_normalize_reads_both_envelope_shapes() -> None:
+    """OrangeX is Deribit-lineage: ``get_order_state`` returns
+    ``{result: {order_id, order_state, ...}}`` while a place ack nests the
+    order under ``result.order``. ``open_position_fill`` reads the first
+    shape and ``close_position_fill`` the second, so the normalizer must
+    accept both instead of returning None for a live order.
+    """
+    from nexrade.sdk.future.orangex import OrangexFutureSdk
+
+    state = {"jsonrpc": "2.0", "result": {
+        "order_id": "2382939", "order_state": "filled",
+        "average_price": "50000.5", "price": "50000"}}
+    assert OrangexFutureSdk.order_normalize(state) == {
+        "orderId": "2382939", "avgPrice": "50000.5", "status": "filled"}
+
+    ack = {"jsonrpc": "2.0", "result": {
+        "order": {"order_id": "2382940", "order_state": "open"}}}
+    assert OrangexFutureSdk.order_normalize(ack) == {
+        "orderId": "2382940", "avgPrice": None, "status": "open"}
+
+    # camelCase / stepped spellings from the sibling variants.
+    assert OrangexFutureSdk.order_normalize({"result": {
+        "orderId": "x", "avg_price": "1.5", "state": "open"}}) == {
+            "orderId": "x", "avgPrice": "1.5", "status": "open"}
+
+    # Not an order envelope.
+    assert OrangexFutureSdk.order_normalize({"result": {"positions": []}}) is None
+    assert OrangexFutureSdk.order_normalize({"error": {"code": 1}}) is None
+    assert OrangexFutureSdk.order_normalize(None) is None
+
+
 def test_weex_get_precision_survives_negative_quantity_precision() -> None:
     """378 of 1036 live contracts report a NEGATIVE quantityPrecision.
 
@@ -2206,7 +2237,7 @@ def test_whitebit_position_notional_is_not_margin() -> None:
     assert len(out) == 2
     by_symbol = {r['symbol']: r for r in out}
 
-    btc = by_symbol['BTCPERP']
+    btc = by_symbol['BTCUSDT']
     # 0.001 * 82498.7 = 82.4987, NOT the 4.2 margin.
     assert abs(btc['notional'] - 82.4987) < 1e-6, btc['notional']
     assert btc['notional'] != 4.2
@@ -2217,7 +2248,7 @@ def test_whitebit_position_notional_is_not_margin() -> None:
     assert btc['timestamp'] > 10 ** 12, btc['timestamp']
 
     # Negative amount means short, and notional uses the absolute size.
-    eth = by_symbol['ETHPERP']
+    eth = by_symbol['ETHUSDT']
     assert eth['side'] == 'short'
     assert abs(eth['notional'] - 1500.0) < 1e-9
 
@@ -2481,6 +2512,60 @@ def test_kraken_ticker_high_low_populated_live() -> None:
     for r in with_high[:20]:
         assert r['highPrice'] >= r['lowPrice']
         assert r['timestamp'] > 10 ** 12
+
+
+def test_kraken_precision_uses_contract_size_and_cvtp_step() -> None:
+    """Kraken's order wire size is a CONTRACT count, and ``cvtp`` is a
+    decimal COUNT for that contract size.
+
+    The old record did ``min_qty = 10 ** abs(qty_precision)`` — 10,000 XBT at
+    cvtp 4 — and never exposed ``contractSize``. ``contractSize`` is base
+    units per contract and the smallest step is ``10 ** -cvtp`` contracts, so
+    the minimum in base coins is ``contractSize * 10 ** -cvtp`` and its USDT
+    value uses the live bid (``impactMidSize`` is a base-coin impact
+    threshold, not a USDT floor).
+    """
+    from unittest.mock import MagicMock
+
+    sdk = nexrade.future_exchange("kraken")
+    sdk.get_tickers = MagicMock(return_value={'result': 'success', 'tickers': [
+        {"symbol": "PF_XBTUSD", "bid": 100000},
+        {"symbol": "PF_DOGEUSD", "bid": 0.2},
+        {"symbol": "PF_TESTUSD", "bid": 100},
+    ]})
+    sdk.get_symbol_details = MagicMock(return_value={
+        'result': 'success', 'instruments': [
+            {"symbol": "PF_XBTUSD", "contractSize": 1, "tickSize": 1,
+             "contractValueTradePrecision": 4,
+             "marginLevels": [{"initialMargin": 0.025}]},
+            {"symbol": "PF_DOGEUSD", "contractSize": 1, "tickSize": 0.00001,
+             "contractValueTradePrecision": 0,
+             "marginLevels": [{"initialMargin": 0.1}]},
+            # Synthetic: a face value != 1 is the only way to see that the
+            # step fields are CONTRACTS while mintradingQty is BASE coins.
+            {"symbol": "PF_TESTUSD", "contractSize": 0.01, "tickSize": 0.001,
+             "contractValueTradePrecision": 2,
+             "marginLevels": [{"initialMargin": 0.5}]},
+        ]})
+
+    prec = sdk.get_precision(None, -1)
+    btc = prec['BTCUSDT']
+    assert btc['contractSize'] == btc['sizeMultiplier'] == 1.0  # declared face
+    assert btc['minStepQty'] == btc['minQty'] == btc['qtyStep'] == pytest.approx(0.0001)
+    assert btc['mintradingQty'] == pytest.approx(0.0001)
+    assert btc['tickSize'] == btc['minStepPrice'] == 1.0
+    assert btc['qtyPrecision'] == 4
+    assert btc['minTradeUSDT'] == btc['mintradeUSDT'] == pytest.approx(10.0)
+    assert btc['maxLever'] == 40                     # 1 / 0.025
+
+    doge = prec['DOGEUSDT']
+    assert doge['minStepQty'] == 1.0                 # cvtp 0 -> whole contracts
+    assert doge['mintradingQty'] == 1.0
+    assert doge['minTradeUSDT'] == pytest.approx(0.2)
+
+    test = prec['TESTUSDT']
+    assert test['minStepQty'] == pytest.approx(0.01)       # 10 ** -2 contracts
+    assert test['mintradingQty'] == pytest.approx(0.0001)  # x contractSize
 
 
 # ── 17. OKX cross-audit regressions ────────────────────────────────────
@@ -2820,12 +2905,14 @@ def test_binance_position_endpoint_stays_on_v2() -> None:
 
 
 @pytest.mark.integration
-def test_binance_ticker_bid_ask_absent_is_honest() -> None:
-    """``/ticker/24hr`` genuinely carries no bid/ask - 0.0 is not a bug.
+def test_binance_ticker_bid_ask_merged_from_book_ticker() -> None:
+    """The board carries a live book from the merged bookTicker feed.
 
-    Top-of-book needs the separate bookTicker endpoint. This guards against
-    someone "fixing" the zero by mapping an unrelated field into the
-    bid/ask slots.
+    ``/ticker/24hr`` has no bid/ask, so ``get_tickers_normalize`` merges the
+    bulk ``/ticker/bookTicker`` route. An offline test already pins the merge
+    and its failure fallback (tests/test_book_ticker_regressions.py); this one
+    pins the live contract so a broken merge or a field accidentally mapped
+    into the price slots shows up at integration time.
     """
     sdk = nexrade.future_exchange('binance')
     rows = sdk.get_tickers_normalize()
@@ -2834,16 +2921,21 @@ def test_binance_ticker_bid_ask_absent_is_honest() -> None:
     by_symbol = {r['symbol']: r for r in rows}
     assert 'BTCUSDT' in by_symbol
     btc = by_symbol['BTCUSDT']
-    # The fields the endpoint DOES provide must be populated and coherent.
+    # The fields the 24hr endpoint provides must be populated and coherent.
     assert btc['lastPrice'] > 0
     assert btc['highPrice'] >= btc['lastPrice'] >= btc['lowPrice']
     assert btc['volume'] > 0 and btc['quoteVolume'] > 0
     assert btc['timestamp'] > 10 ** 12
     # priceChange must reconcile against open.
     assert abs((btc['lastPrice'] - btc['openPrice']) - btc['priceChange']) < 1e-6
-    # bid/ask are absent upstream - assert they are a clean zero rather than
-    # a volume or price accidentally mapped in.
-    assert btc['bidPrice'] == 0.0 and btc['askPrice'] == 0.0
+    # Book is merged in: both sides positive, uncrossed, and priced near the
+    # last trade. Volume/quoteVolume mapped into a price slot would fail the
+    # proximity check by orders of magnitude.
+    bid, ask = btc['bidPrice'], btc['askPrice']
+    assert bid > 0 and ask > 0
+    assert bid <= ask
+    assert abs(bid - btc['lastPrice']) / btc['lastPrice'] < 0.2
+    assert abs(ask - btc['lastPrice']) / btc['lastPrice'] < 0.2
 
 
 # ── 19. CoinEx cross-audit regressions ─────────────────────────────────

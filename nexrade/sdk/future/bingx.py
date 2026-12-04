@@ -72,6 +72,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,

@@ -43,6 +43,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'contractSize',  # base-asset units per contract
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -923,10 +925,14 @@ self._user_key(''), response, 30,
 
         Key semantics (matching MEXC's unified schema):
 
-        * ``mintradingQty`` — smallest order in base units (10^-cvtp).
-        * ``mintradeUSDT`` — that minimum priced in USDT via live tickers.
-          ``impactMidSize`` is a base-coin impact threshold, NOT a USDT
-          floor; storing it raw made PF_XBTUSD look like $0.08 min and
+        * ``sizeMultiplier`` / ``contractSize`` — base-asset units per contract.
+        * ``minStepQty`` / ``minQty`` / ``qtyStep`` — smallest size step in
+          CONTRACTS (10^-cvtp), because ``place_order`` sends ``size`` in
+          contract units.
+        * ``mintradingQty`` — that step in base units (contractSize × 10^-cvtp).
+        * ``mintradeUSDT`` / ``minTradeUSDT`` — that minimum priced in USDT via
+          live tickers. ``impactMidSize`` is a base-coin impact threshold, NOT
+          a USDT floor; storing it raw made PF_XBTUSD look like $0.08 min and
           PF_DOGEUSD look like $45k min.
         * ``maxtradingQty`` / ``maxPositionUSDT`` — Kraken publishes no
           per-order max (only ``maxPositionSize``, the total position cap).
@@ -956,23 +962,27 @@ self._user_key(''), response, 30,
         def _process_symbol_info(info):
             sym = info.get('symbol', '')
             tick_size = info.get('tickSize')
-            contract_size = info.get('contractSize') or 1
             try:
-                step_qty = 1.0 / float(contract_size) if float(contract_size) > 0 else 1.0
-            except Exception:
-                step_qty = 1.0
+                contract_size = float(info.get('contractSize') or 1)
+            except (TypeError, ValueError):
+                contract_size = 1.0
+            if contract_size <= 0:
+                contract_size = 1.0
             price_precision = (
                 common.get_precision_float(float(tick_size))
                 if tick_size is not None else 2
             )
             qty_precision = int(info.get('contractValueTradePrecision') or 0)
-            # Smallest order in base units: 10^-cvtp
-            # cvtp=4 → 0.0001 XBT, cvtp=0 → 1 DOGE, cvtp=1 → 0.1 LINK
-            min_qty = 10 ** abs(qty_precision) if qty_precision != 0 else 1.0
+            # Order size is in CONTRACTS, and cvtp fixes its decimal places: the
+            # smallest tradeable step is 10^-cvtp contracts (cvtp=4 → 0.0001
+            # contracts, cvtp=0 → 1 contract, cvtp=1 → 0.1 contracts). The same
+            # step in base-asset units is contractSize * 10^-cvtp.
+            step_contracts = 10.0 ** -qty_precision
+            min_base_qty = step_contracts * contract_size
             # Price the minimum in USDT using the live bid, not impactMidSize
             # (which is a base-coin impact-calculation threshold).
             bid_price = ticker_prices.get(str(sym).upper(), 0)
-            min_trade_usdt = min_qty * bid_price if bid_price > 0 else 0.0
+            min_trade_usdt = min_base_qty * bid_price if bid_price > 0 else 0.0
             margin_levels = info.get('marginLevels') or [{}]
             initial_margin = margin_levels[0].get('initialMargin') if margin_levels else None
             if initial_margin and float(initial_margin) > 0:
@@ -983,9 +993,14 @@ self._user_key(''), response, 30,
                 'pricePrecision': int(price_precision),
                 'qtyPrecision': int(qty_precision) if qty_precision >= 0 else 0,
                 'minStepPrice': float(tick_size) if tick_size is not None else 0,
-                'minStepQty': float(step_qty),
-                'sizeMultiplier': float(step_qty),
-                'mintradingQty': min_qty,
+                'tickSize': float(tick_size) if tick_size is not None else 0,
+                'contractSize': contract_size,
+                'sizeMultiplier': contract_size,
+                'minStepQty': step_contracts,
+                'minQty': step_contracts,
+                'qtyStep': step_contracts,
+                'mintradingQty': min_base_qty,
+                'minTradeUSDT': min_trade_usdt,
                 'mintradeUSDT': min_trade_usdt,
                 'minLever': 1,
                 'maxLever': max_lever,

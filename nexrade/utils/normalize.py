@@ -9,7 +9,7 @@ so SDKs can compose them (`from nexrade.utils.normalize import unwrap_trades_res
 rather than inheriting them from `Base` (which is for instance-level helpers).
 """
 
-from typing import Any, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
 
 # ── Unified ticker schema ─────────────────────────────────────────────────────
@@ -438,6 +438,7 @@ def normalize_position_record(
     symbol_keys: Sequence[str] = ('symbol', 'instId', 'contract', 'market',
                                  'contract_code', 'coin', 'pair', 'instrument_name'),
     symbol_prefix: str = '',
+    symbol_fn: Optional[Callable[[str], str]] = None,
     nested_key: Optional[str] = None,
     size_keys: Sequence[str] = ('positionAmt', 'size', 'pos', 'currentQty', 'amount',
                                 'quantity', 'szi', 'vol', 'volume', 'holdVol',
@@ -494,6 +495,12 @@ def normalize_position_record(
         symbol_keys: candidate keys for the symbol field (e.g. ``instId`` for OKX).
         symbol_prefix: optional prefix to strip from the symbol before
             ``clean_symbol``.
+        symbol_fn: optional per-exchange inverse-symbol callable applied to
+            the native symbol after ``symbol_prefix`` handling and BEFORE
+            ``clean_symbol``. Use it where ``clean_symbol`` would destroy the
+            structure the inverse needs (``BTC-SWAP-USDT``, ``XBTUSDTM``,
+            ``BTC_PERP``). Errors and empty returns fall back to the raw
+            symbol.
         nested_key: if provided and ``raw[nested_key]`` is a dict, merge it
             into ``raw`` first (used by Kraken where fields live under
             ``raw['position']``).
@@ -530,6 +537,11 @@ def normalize_position_record(
     symbol = str(raw_sym)
     if symbol_prefix and symbol.startswith(symbol_prefix):
         symbol = symbol[len(symbol_prefix):]
+    if symbol_fn is not None:
+        try:
+            symbol = str(symbol_fn(symbol) or symbol)
+        except Exception:
+            pass
     symbol = clean_symbol(symbol)
     symbol = apply_quote_aliases(symbol)
 

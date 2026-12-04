@@ -216,6 +216,30 @@ def test_precision_keys_are_unified_and_skip_non_perp_rows():
     assert config['KIOXIAUSDT']['maxLever'] == 5
 
 
+def test_zero_size_decimals_still_have_a_one_unit_step():
+    """`supported_size_decimals: 0` means integer sizes, not an impossible step.
+
+    Emitting a 0 step made `calculate_qty` refuse every whole-unit market.
+    """
+    sdk = _sdk()
+    sdk.session_unauth = _FakeUnauth()
+    kioxia = sdk.get_precision()['KIOXIAUSDT']
+    assert kioxia['qtyPrecision'] == 0
+    assert kioxia['minStepQty'] == pytest.approx(1.0)
+    assert kioxia['sizeMultiplier'] == pytest.approx(1.0)
+
+
+def test_integer_sized_market_is_sizable_at_the_one_unit_step():
+    sdk = _sdk()
+    sdk.session_unauth = _FakeUnauth()
+    got = sdk.calculate_qty('KIOXIAUSDT', 10.0, price=5.0)
+    assert got is not None
+    assert got['qtyStep'] == pytest.approx(1.0)
+    assert got['orderQty'] == pytest.approx(2.0)
+    assert got['baseQty'] == pytest.approx(2.0)
+    assert got['notional'] == pytest.approx(10.0)
+
+
 # ── market data ─────────────────────────────────────────────────────────────
 
 def test_candle_resolution_whitelist_refuses_unsupported_intervals():

@@ -37,6 +37,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'sizeMultiplier',  # base-asset units per contract
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -271,6 +273,64 @@ class PoloniexFutureSdk(Base):
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
+
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+
+        Poloniex ``get_positions`` rows look like::
+
+            {"symbol": "BTC_USDT_PERP", "posSide": "LONG", "side": "BUY",
+             "mgnMode": "CROSS", "openAvgPx": "94193.42", "qty": "1",
+             "lever": "20", "liqPx": "84918.20", "im": "4.7047795",
+             "upl": "-0.09783", "markPx": "94095.59",
+             "cTime": "1740950344401", "uTime": "1740950344401"}
+
+        ``symbol`` is the exchange-native ``BTC_USDT_PERP``; the inverse runs
+        through ``_unified_key`` so the record joins the canonical ``BTCUSDT``
+        used by every other SDK and by ``symbol_details`` lookups. Poloniex
+        publishes no notional field — it is derived as ``lever * im``
+        (initial margin).
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(raw)
+            out = []
+            for r in records:
+                try:
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('symbol',),
+                        symbol_fn=self._unified_key,
+                        size_keys=('qty',),
+                        side_keys=('posSide', 'side'),
+                        side_from_sign=False,
+                        entry_keys=('openAvgPx', 'avgEntryPrice'),
+                        mark_keys=('markPx',),
+                        leverage_keys=('lever',),
+                        pnl_keys=('upl', 'pnl'),
+                        liq_keys=('liqPx',),
+                        notional_keys=(),
+                        margin_mode_keys=('mgnMode',),
+                        ts_keys=('uTime', 'cTime', 'timestamp'),
+                    )
+                    if not rec:
+                        continue
+                    if not rec.get('notional'):
+                        try:
+                            rec['notional'] = float(r.get('lever') or 0) * \
+                                float(r.get('im') or 0)
+                        except (TypeError, ValueError):
+                            pass
+                    out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
 
     def get_orderbook(self, symbol, limit=20, delay=-1):
         re_symbol = self.reformat_symbol(symbol)

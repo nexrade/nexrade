@@ -46,6 +46,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'contractMultiplier',  # base-asset units per contract
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _INTERVAL_MAP,
@@ -185,6 +187,16 @@ class ToobitFutureSdk(Base):
             if symbol.endswith(quote) and len(symbol) > len(quote):
                 return f"{symbol[:-len(quote)]}-SWAP-{quote}"
         return symbol
+
+    def unformat_symbol(self, native_symbol):
+        """``BTC-SWAP-USDT`` -> ``BTCUSDT`` — inverse of :meth:`reformat_symbol`.
+
+        Drops the ``-SWAP-`` infix and any remaining separators, leaving the
+        canonical caller form. Idempotent on already-canonical input
+        (BTCUSDT passes through).
+        """
+        s = str(native_symbol or '').upper().replace('-SWAP-', '-')
+        return s.replace('-', '').replace('_', '')
 
     def log(self, message=""):
         if self.logger:
@@ -464,8 +476,7 @@ class ToobitFutureSdk(Base):
         contract list.
         """
         def _precision_key(native):
-            s = str(native or '').upper().replace('-SWAP-', '-')
-            return s.replace('-', '').replace('_', '')
+            return self.unformat_symbol(native)
 
         def _process_symbol_info(item):
             tick_size = '0'
@@ -723,6 +734,7 @@ class ToobitFutureSdk(Base):
                 try:
                     rec = self.normalize_position_record(
                         r,
+                        symbol_fn=self.unformat_symbol,
                         size_keys=('position', 'positionAmt', 'size', 'amount'),
                         side_map={'long': 'long', 'short': 'short'},
                         pnl_keys=('unrealizedPnl', 'unRealizedProfit', 'unrealizedProfit', 'upl'),

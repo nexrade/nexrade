@@ -205,6 +205,7 @@ these but may have minor signature differences.
 |--------|-----------|:---:|---------|
 | `get_account_wallet` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw wallet snapshot from exchange (includes unrealized PnL, margin used, etc.) |
 | `my_position` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Current position for the symbol (single-symbol). Includes size, entry price, unrealized PnL, leverage. |
+| `my_position_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Open positions in the unified schema — see [Unified positions](#unified-positions-my_position_normalize). `[]` when nothing is open or the call fails. Available on every futures SDK. |
 
 ### Orders — auth required
 
@@ -218,6 +219,8 @@ these but may have minor signature differences.
 | `cancel_all_orders` | `()` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw response for cancel-everything-across-symbols |
 | `modify_order` | `(symbol, newPrice=None, newSize=None, orderId=None, clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw amended-order response |
 | `get_historical_position` | `(symbol=None, limit=100, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Historical closed positions |
+
+> `size` is the venue's wire unit — base coins on some exchanges, a count of contracts on others — and the position helpers' `qty` is the same number. Use [`calculate_qty`](#order-sizing-with-calculate_qty) to turn a USD budget into it.
 
 ### Position lifecycle helpers
 
@@ -269,6 +272,74 @@ norm = client.order_normalize(result)
 if norm and norm["status"] == "filled":
     fill_price = float(norm["avgPrice"])
 ```
+
+### Unified positions (`my_position_normalize`)
+
+`my_position` returns each venue's raw position shape. `my_position_normalize` maps it into one schema, so position logic does not branch on the exchange. It is available on every futures SDK.
+
+```python
+for pos in bybit.my_position_normalize():
+    if pos["symbol"] == "BTCUSDT" and pos["side"] == "long":
+        print(pos["contracts"], pos["entryPrice"], pos["unrealizedPnl"])
+```
+
+| Key | Meaning |
+|---|---|
+| `symbol` | Unified symbol (`BTCUSDT`) |
+| `side` | `long` / `short` — read from the venue's side field, or from the sign of the size. `''` when neither exists |
+| `positionSide` | The venue's own leg name where it has one (`long`/`short`/`both`/`net`), else `''` |
+| `contracts` | Position size as a positive number, in the venue's wire unit — base coins or contracts |
+| `entryPrice`, `markPrice`, `liquidationPrice` | Prices; `0` where the venue publishes none |
+| `leverage` | Leverage; `0` where the venue publishes none |
+| `unrealizedPnl`, `notional` | Unrealized PnL and position value in quote currency |
+| `marginMode` | `cross` / `isolated` where the venue publishes one, else `''` |
+| `timestamp` | Last update time in milliseconds; `0` where the venue publishes none |
+
+Zero-size records are dropped, so the list only holds positions you currently have open.
+
+### Order sizing with `calculate_qty`
+
+`place_order`'s `size` — the `qty` that every `open_position_*` / `close_position_*` helper takes — is the venue's wire unit: base coins on Binance, Bybit, Bitget or Hyperliquid, but a count of venue contracts on OKX, Gate, KuCoin, HTX, MEXC or Kraken. `calculate_qty` turns a USD budget into that unit from the venue's own precision record, so one call sizes an order on any exchange.
+
+```python
+sizing = bybit.calculate_qty("BTCUSDT", 100)   # $100 notional
+if sizing is None:
+    ...   # below the venue minimum, or the metadata is unknown — do not place the order
+bybit.open_position_fill("BTCUSDT", sizing["orderQty"], sizing["pricePrecision"], is_long=True)
+```
+
+| Method | Signature | Return format | Returns |
+|--------|-----------|:---:|---------|
+| `calculate_qty` | `(symbol, usd, price=None)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Sizing dict (keys below), or `None` |
+
+| Key | Meaning |
+|---|---|
+| `orderQty` | What to pass as `qty` to the position helpers (the `size` of `place_order`) — base coins on unit venues, contracts on contract venues |
+| `baseQty` | The same quantity in base-asset units |
+| `notional` | Order value at `price`; never more than `usd` |
+| `quantityType` | `'unit'` or `'contract'` |
+| `qtyStep` | The step `orderQty` was floored to |
+| `contractSize` | Base units per contract; `None` on unit venues |
+| `symbol`, `price` | The symbol and price the sizing used |
+| `pricePrecision`, `qtyPrecision` | The venue's price and quantity precisions |
+
+- **Floored, never rounded up.** The quantity is the largest whole number of steps that fits the budget, and a budget that is an exact multiple of the step keeps its last step.
+- **Venue minimums apply.** The minimum order size, and the minimum notional where the venue publishes one, are read from the precision record. A budget that cannot clear them returns `None`.
+- **Fails closed.** `None` — never an exception — when the symbol is unknown, the price cannot be fetched, or the venue's step, contract size or unit cannot be determined. Treat it as "do not place this order".
+- **Price.** Fetched through `get_price(symbol)` when `price` is omitted.
+- **Symbols.** Pass the unified form (`BTCUSDT`); native spellings are matched too, including the bare asset (`BTC`) that Hyperliquid keys precision by.
+- **Precision loads on first use.** The precision map is fetched once through `load_symbols()`; pass `create_symbol_details=True` when constructing the SDK to load it at start-up instead.
+
+The unit is declared per SDK in `EXCHANGE_INFO`:
+
+| `quantity_type` | Wire size | Venues | Contract size field |
+|---|---|---|---|
+| `'unit'` | Base coins | Binance, Bybit, Bitget, Hyperliquid, … | — |
+| `'contract'` | Contracts / lots | OKX, Gate, KuCoin, HTX, MEXC, Kraken, … | Declared per venue in `contract_size_field` — `ctVal` (OKX), `sizeMultiplier` (Gate, KuCoin, HTX, MEXC), `contractSize` (Kraken), `oneLotSize` (CoinW) |
+
+Kalshi additionally declares `price_per_contract`: its quote is dollars per contract, so one contract costs its quoted price and the contract size is not applied again.
+
+Spot SDKs expose the same helper and are sized in base coins.
 
 ---
 

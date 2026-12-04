@@ -40,6 +40,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'sizeMultiplier',  # base-asset units per contract
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -253,6 +255,7 @@ class CryptocomFutureSdk(Base):
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('instrument_name',),
+                        symbol_fn=self._perp_symbol,
                         size_keys=('quantity',),
                         side_keys=('side', 'position_side'),
                         entry_keys=('open_price', 'cost_open', 'entry_price'),
@@ -753,15 +756,7 @@ class CryptocomFutureSdk(Base):
         the ticker call always uses the long TTL — it only prices notionals.
         """
         def _precision_key(native):
-            s = str(native or '').upper()
-            for suffix in ('-PERP', '_PERP'):
-                if s.endswith(suffix):
-                    s = s[:-len(suffix)]
-                    break
-            s = s.replace('-', '').replace('_', '')
-            if s.endswith('USD'):
-                s += 'T'
-            return s
+            return self._perp_symbol(native)
 
         def create_symbol_lookup(tickers):
             return {item.get('i'): item for item in

@@ -37,6 +37,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'sizeMultiplier',  # base-asset units per contract
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -242,6 +244,7 @@ self._user_key(''),
                     # string CROSS/ISOLATED; crossMode is a bool fallback.
                     rec = self.normalize_position_record(
                         r,
+                        symbol_fn=self.unformat_symbol,
                         size_keys=('currentQty',),
                         leverage_keys=('realLeverage', 'leverage'),
                         notional_keys=('markValue', 'posCost', 'positionValue'),

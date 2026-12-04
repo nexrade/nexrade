@@ -77,6 +77,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -622,6 +624,79 @@ class OrangexFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+
+        OrangeX's API is Deribit-lineage JSON-RPC (``result`` envelope,
+        ``instrument_name``, ``private/get_positions``), so the position object
+        is keyed the Deribit way with generic fallbacks for the camelCase
+        variants other Deribit clones emit. OrangeX publishes no position
+        sample publicly, so the key lists stay deliberately wide rather than
+        pinning one unverified spelling. ``instrument_name`` is native
+        ``BTC-USDT-PERPETUAL``; ``unformat_symbol`` maps it to canonical
+        ``BTCUSDT``.
+        """
+        try:
+            raw = self.my_position(delay)
+            # ``my_position`` returns None (not a raise) on failure.
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(
+                raw,
+                candidate_paths=[('result',), ('result', 'positions'),
+                                 ('result', 'data'), ('data',)],
+            )
+            out = []
+            for r in records:
+                try:
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('instrument_name', 'instrument',
+                                     'symbol', 'instrumentName'),
+                        symbol_fn=self.unformat_symbol,
+                        size_keys=('size', 'position_qty', 'amount', 'qty',
+                                   'quantity'),
+                        side_keys=('direction', 'position_side', 'side',
+                                   'positionSide'),
+                        # Deribit ``direction`` is buy/sell; the shared map
+                        # already covers it. ``position_side`` is
+                        # LONG/SHORT/BOTH. Keep ``direction`` out of
+                        # ``positionSide`` so that field stays the canonical
+                        # long/short leg name rather than ``buy``.
+                        position_side_keys=('position_side', 'positionSide',
+                                            'posSide'),
+                        side_from_sign=False,
+                        entry_keys=('average_price', 'avg_price', 'entry_price',
+                                    'avgPx', 'entryPrice'),
+                        mark_keys=('mark_price', 'markPrice', 'markPx'),
+                        leverage_keys=('leverage', 'lever', 'leverageValue'),
+                        pnl_keys=('floating_profit_loss', 'total_profit_loss',
+                                  'unrealized_pnl', 'upl', 'unrealizedPnl'),
+                        liq_keys=('estimated_liquidation_price',
+                                  'liquidation_price', 'liqPx'),
+                        notional_keys=('notional', 'positionValue', 'value',
+                                       'markValue'),
+                        margin_mode_keys=('margin_model', 'margin_mode',
+                                          'mgnMode'),
+                        margin_mode_map={
+                            'cross_pm': 'cross', 'full': 'cross',
+                            'isolated_pm': 'isolated',
+                            'segregated_pm': 'isolated', 'fixed': 'isolated',
+                            'portfolio': 'cross',
+                        },
+                        ts_keys=('timestamp', 'updated_timestamp',
+                                 'creation_timestamp', 'uTime', 'cTime'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
+
     def get_historical_position(self, symbol=None, startTime=None, endTime=None, limit=100, delay=-1):
         cache_key = self._user_key(symbol or '')
         if delay > 0:
@@ -728,6 +803,33 @@ class OrangexFutureSdk(Base):
                 return response
         except Exception as e:
             return self.log_error(e)
+
+    @staticmethod
+    def order_normalize(raw):
+        """Normalize an OrangeX order response to a unified dict.
+
+        Input:  the Deribit-lineage ``{result: {...}}`` envelope returned by
+                ``get_order`` / ``open_position_fill`` / ``close_position_fill``,
+                or the place-order ack ``{result: {order: {...}}}``.
+        Output: {orderId, avgPrice, status} or None if not a valid order dict.
+        """
+        if not isinstance(raw, dict):
+            return None
+        result = raw.get('result')
+        if not isinstance(result, dict):
+            return None
+        order = result.get('order')
+        item = order if isinstance(order, dict) else result
+        order_id = item.get('order_id') or item.get('orderId')
+        if not order_id:
+            return None
+        return {
+            'orderId': order_id,
+            'avgPrice': (item.get('average_price') or item.get('avg_price')
+                         or item.get('price')),
+            'status': (item.get('order_state') or item.get('state')
+                       or item.get('status')),
+        }
 
     def get_order(self, symbol, orderId=None, clientOid=None, delay=-1):
         if delay > 0:

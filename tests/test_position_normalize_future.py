@@ -52,7 +52,9 @@ UNIFIED_KEYS: Dict[str, type] = {
 }
 
 
-# (module, class) pairs — one per future exchange SDK. 20 entries.
+# (module, class) pairs — one per future exchange SDK. 24 entries.
+# Trade.xyz is omitted: ``TradexyzFutureSdk`` subclasses
+# ``HyperliquidFutureSdk``, so it is covered by construction.
 _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.binance",     "BinanceFutureSdk"),
     ("nexrade.sdk.future.bybit",       "BybitFutureSdk"),
@@ -75,6 +77,9 @@ _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.xt",          "XtFutureSdk"),
     ("nexrade.sdk.future.bitrue",      "BitrueFutureSdk"),
     ("nexrade.sdk.future.extended",    "ExtendedFutureSdk"),
+    ("nexrade.sdk.future.poloniex",    "PoloniexFutureSdk"),
+    ("nexrade.sdk.future.deepcoin",    "DeepcoinFutureSdk"),
+    ("nexrade.sdk.future.orangex",     "OrangexFutureSdk"),
 ]
 
 
@@ -138,6 +143,10 @@ def test_my_position_normalize_method_exists(module_path: str, class_name: str) 
 
 # ── Smoke: every SDK returns a list (even when unauthed) ────────────────────
 
+# This one really calls ``my_position`` on every venue. Without credentials
+# each failure lands in ``_default_handle_error`` and sleeps the SDK's
+# ``error_waiting`` (30s by default), so it must not run in an offline pass.
+@pytest.mark.integration
 @pytest.mark.parametrize("module_path,class_name", _SDKS, ids=_ids_for_parametrize())
 def test_my_position_normalize_returns_list(module_path: str, class_name: str) -> None:
     """``my_position_normalize()`` must return a list — never raise — even
@@ -472,6 +481,36 @@ def test_normalize_position_record_empty_input() -> None:
     assert normalize_position_record({'price': 1}) == {}  # no symbol
 
 
+def test_normalize_position_record_symbol_fn_runs_before_clean_symbol() -> None:
+    """``symbol_fn`` sees the native spelling, so an inverse can strip a
+    ``-SWAP-``/``_PERP`` infix that ``clean_symbol`` would already have
+    flattened into an unusable run of characters."""
+    from nexrade.utils.normalize import normalize_position_record
+
+    raw = {'symbol': 'BTC-SWAP-USDT', 'positionAmt': '0.5'}
+    # Without the hook the separators are lost: BTCSWAPUSDT.
+    assert normalize_position_record(raw)['symbol'] == 'BTCSWAPUSDT'
+    assert normalize_position_record(
+        raw, symbol_fn=lambda s: s.replace('-SWAP-', '-').replace('-', '')
+    )['symbol'] == 'BTCUSDT'
+    # The prefix strip happens before the hook, and clean_symbol after it.
+    assert normalize_position_record(
+        {'symbol': 'xyz:BTC_PERP', 'positionAmt': '0.5'},
+        symbol_prefix='xyz:',
+        symbol_fn=lambda s: s.replace('_PERP', ''),
+    )['symbol'] == 'BTC'
+
+
+def test_normalize_position_record_symbol_fn_failure_falls_back() -> None:
+    """A throwing or empty-returning inverse must not drop the position."""
+    from nexrade.utils.normalize import normalize_position_record
+
+    raw = {'symbol': 'BTCUSDT', 'positionAmt': '1'}
+    assert normalize_position_record(raw, symbol_fn=lambda s: 1 / 0)['symbol'] == 'BTCUSDT'
+    assert normalize_position_record(raw, symbol_fn=lambda s: '')['symbol'] == 'BTCUSDT'
+    assert normalize_position_record(raw, symbol_fn=None)['symbol'] == 'BTCUSDT'
+
+
 def test_unwrap_positions_response_envelopes() -> None:
     """All the envelope shapes used by future exchanges are recognized."""
     from nexrade.utils.normalize import unwrap_positions_response
@@ -719,6 +758,260 @@ def test_my_position_normalize_xt_e2e() -> None:
     assert out[0]['marginMode'] == 'cross'
     assert out[1]['side'] == 'short'
     assert out[1]['marginMode'] == 'isolated'
+
+
+def test_my_position_normalize_whitebit_e2e() -> None:
+    """WhiteBit: native ``BTC_PERP`` must land on the canonical ``BTCUSDT``.
+
+    WhiteBit publishes no inverse of ``reformat_symbol`` publicly, and the
+    shared helper's ``clean_symbol`` would only yield ``BTCPERP`` — a symbol
+    no caller (or precision lookup) uses.
+    """
+    from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+
+    sdk = WhiteBitFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value=[{
+        'market': 'BTC_PERP', 'amount': '0.5', 'basePrice': '50000',
+        'openDate': 1741941025.0,
+    }, {
+        'market': 'ETH_PERP', 'amount': '-1.0', 'basePrice': '3000',
+        'openDate': 1741941025.0,
+    }])
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT', 'ETHUSDT']
+    for record in out:
+        _validate_schema(record, 'WhiteBitFutureSdk')
+
+
+def test_my_position_normalize_kucoin_e2e() -> None:
+    """KuCoin: native ``XBTUSDTM`` -> ``BTCUSDT`` (the lot ``M`` and the
+    ``XBT`` alias are both inverted)."""
+    from nexrade.sdk.future.kucoin import KuCoinFutureSdk
+
+    sdk = KuCoinFutureSdk({'enable_cache': False})
+    sdk.my_position = MagicMock(return_value={
+        'code': '200000',
+        'data': [{'symbol': 'XBTUSDTM', 'currentQty': '0.5',
+                  'avgEntryPrice': '50000'}],
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    _validate_schema(out[0], 'KuCoinFutureSdk')
+
+
+def test_my_position_normalize_cryptocom_e2e() -> None:
+    """Crypto.com: ``BTCUSD-PERP`` -> ``BTCUSDT`` (unified quote is USDT,
+    matching the SDK's own precision keys)."""
+    from nexrade.sdk.future.cryptocom import CryptocomFutureSdk
+
+    sdk = CryptocomFutureSdk({'enable_cache': False})
+    sdk.my_position = MagicMock(return_value={
+        'code': 0,
+        'result': {'data': [{'instrument_name': 'BTCUSD-PERP',
+                             'quantity': '0.5', 'open_price': '50000'}]},
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    _validate_schema(out[0], 'CryptocomFutureSdk')
+
+
+def test_my_position_normalize_grvt_e2e() -> None:
+    """GRVT: ``BTC_USDT_Perp`` -> ``BTCUSDT`` through the shared helper's
+    ``clean_symbol`` after ``unformat_symbol`` strips the ``_Perp`` tail."""
+    from nexrade.sdk.future.grvt import GrvtFutureSdk
+
+    sdk = GrvtFutureSdk({'enable_cache': False})
+    sdk.my_position = MagicMock(return_value={
+        'result': [{'instrument': 'BTC_USDT_Perp', 'size': '0.5',
+                    'entry_price': '50000'}],
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    _validate_schema(out[0], 'GrvtFutureSdk')
+
+
+def test_my_position_normalize_toobit_e2e() -> None:
+    """Toobit: ``BTC-SWAP-USDT`` -> ``BTCUSDT`` (drops the ``-SWAP-`` infix)."""
+    from nexrade.sdk.future.toobit import ToobitFutureSdk
+
+    sdk = ToobitFutureSdk({'enable_cache': False})
+    sdk.my_position = MagicMock(return_value={
+        'code': 0,
+        'data': [{'symbol': 'BTC-SWAP-USDT', 'position': '0.5',
+                  'avgPrice': '50000'}],
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    _validate_schema(out[0], 'ToobitFutureSdk')
+
+
+def test_my_position_normalize_poloniex_e2e() -> None:
+    """Poloniex: native ``BTC_USDT_PERP`` -> canonical ``BTCUSDT``.
+
+    Uses a sample row in the venue's response shape. ``posSide`` supplies the side
+    (LONG, not the order side BUY), and notional is ``lever * im`` because the
+    venue publishes initial margin rather than position value.
+    """
+    from nexrade.sdk.future.poloniex import PoloniexFutureSdk
+
+    sdk = PoloniexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={
+        'code': '200', 'data': [{
+            'symbol': 'BTC_USDT_PERP', 'posSide': 'LONG', 'side': 'BUY',
+            'mgnMode': 'CROSS', 'openAvgPx': '94193.42', 'qty': '1',
+            'lever': '20', 'liqPx': '84918.201844064386317906',
+            'im': '4.7047795', 'upl': '-0.09783', 'markPx': '94095.59',
+            'cTime': '1740950344401', 'uTime': '1740950344401',
+        }],
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    rec = out[0]
+    _validate_schema(rec, 'PoloniexFutureSdk')
+    _validate_position_invariants(rec, 'PoloniexFutureSdk')
+    assert rec['side'] == 'long'
+    assert rec['marginMode'] == 'cross'
+    assert rec['contracts'] == 1.0
+    assert rec['leverage'] == 20.0
+    assert rec['notional'] == 94.09559
+    assert rec['timestamp'] == 1740950344401
+
+
+def test_my_position_normalize_poloniex_error_returns_empty() -> None:
+    """A non-200 Poloniex envelope must degrade to ``[]``, not raise."""
+    from nexrade.sdk.future.poloniex import PoloniexFutureSdk
+
+    sdk = PoloniexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={'code': 400, 'msg': 'bad key'})
+    assert sdk.my_position_normalize() == []
+
+
+def test_my_position_normalize_deepcoin_e2e() -> None:
+    """Deepcoin: native ``DOGE-USDT-SWAP`` -> canonical ``DOGEUSDT``.
+
+    Uses a sample row in the venue's response shape. ``useMargin`` is posted
+    collateral, not notional, so notional stays 0 rather than reporting
+    collateral as position value.
+    """
+    from nexrade.sdk.future.deepcoin import DeepcoinFutureSdk
+
+    sdk = DeepcoinFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={
+        'code': '0', 'msg': '', 'data': [{
+            'instType': 'SWAP', 'mgnMode': 'cross',
+            'instId': 'DOGE-USDT-SWAP', 'posId': '1001110099878275',
+            'posSide': 'long', 'pos': '20', 'avgPx': '0.18408',
+            'lever': '75', 'liqPx': '0.00001', 'useMargin': '0.049088',
+            'mrgPosition': 'merge', 'ccy': 'USDT',
+            'uTime': '1760709419000', 'cTime': '1760709419000',
+        }],
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['DOGEUSDT']
+    rec = out[0]
+    _validate_schema(rec, 'DeepcoinFutureSdk')
+    _validate_position_invariants(rec, 'DeepcoinFutureSdk')
+    assert rec['side'] == 'long'
+    assert rec['marginMode'] == 'cross'
+    assert rec['contracts'] == 20.0
+    assert rec['leverage'] == 75.0
+    assert rec['notional'] == 0.0  # useMargin is collateral, not notional
+    assert rec['timestamp'] == 1760709419000
+
+
+def test_my_position_normalize_deepcoin_error_returns_empty() -> None:
+    from nexrade.sdk.future.deepcoin import DeepcoinFutureSdk
+
+    sdk = DeepcoinFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={'code': '-1', 'msg': 'bad key'})
+    assert sdk.my_position_normalize() == []
+
+
+def test_my_position_normalize_orangex_e2e() -> None:
+    """OrangeX: Deribit-lineage JSON-RPC — ``result`` envelope,
+    ``instrument_name`` native id, ``direction`` for the order side.
+
+    ``positionSide`` must stay the canonical leg name, so Deribit's
+    ``direction: buy`` cannot leak into it.
+    """
+    from nexrade.sdk.future.orangex import OrangexFutureSdk
+
+    sdk = OrangexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={
+        'jsonrpc': '2.0', 'result': [{
+            'instrument_name': 'BTC-USDT-PERPETUAL', 'direction': 'buy',
+            'size': '0.5', 'average_price': '50000', 'mark_price': '50100',
+            'leverage': '10', 'floating_profit_loss': '50',
+            'estimated_liquidation_price': '45000',
+            'margin_model': 'cross_pm', 'timestamp': '1760709419000',
+        }],
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    rec = out[0]
+    _validate_schema(rec, 'OrangexFutureSdk')
+    _validate_position_invariants(rec, 'OrangexFutureSdk')
+    assert rec['side'] == 'long'
+    assert rec['positionSide'] == 'long'
+    assert rec['marginMode'] == 'cross'
+    assert rec['contracts'] == 0.5
+    assert rec['leverage'] == 10.0
+    assert rec['timestamp'] == 1760709419000
+
+
+def test_my_position_normalize_orangex_nested_result() -> None:
+    """OrangeX may nest the list under ``result.positions``; ``position_qty``
+    is the position-size spelling on that variant."""
+    from nexrade.sdk.future.orangex import OrangexFutureSdk
+
+    sdk = OrangexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={
+        'jsonrpc': '2.0', 'result': {'positions': [{
+            'instrument_name': 'ETH-USDT-PERPETUAL', 'position_side': 'SHORT',
+            'position_qty': '2', 'avg_price': '3000',
+            'margin_mode': 'isolated_pm',
+        }]},
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['ETHUSDT']
+    assert out[0]['side'] == 'short'
+    assert out[0]['marginMode'] == 'isolated'
+    _validate_schema(out[0], 'OrangexFutureSdk')
+
+
+def test_my_position_normalize_orangex_none_returns_empty() -> None:
+    """OrangeX's ``my_position`` returns ``None`` (not a raise) on failure."""
+    from nexrade.sdk.future.orangex import OrangexFutureSdk
+
+    sdk = OrangexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value=None)
+    assert sdk.my_position_normalize() == []
+    sdk.my_position = MagicMock(return_value={'error': {'code': 1}})
+    assert sdk.my_position_normalize() == []
+
+
+def test_my_position_normalize_phemex_canonical_symbol() -> None:
+    """Phemex needs no inverse: native USDT-perp ids are already ``BTCUSDT``
+    and ``my_position`` filters ``currency: USDT``. Pin it so a future
+    refactor cannot start emitting a native id that breaks the join."""
+    from nexrade.sdk.future.phemex import PhemexFutureSdk
+
+    sdk = PhemexFutureSdk({'enable_cache': False, 'is_show_error': False})
+    sdk.my_position = MagicMock(return_value={
+        'code': 0, 'data': {'positions': [{
+            'symbol': 'BTCUSDT', 'side': 'Buy', 'size': '0.5',
+            'avgEntryPrice': '50000', 'markPrice': '50100', 'leverage': '10',
+            'unRealisedPnlRv': '50', 'value': '25050',
+            'marginMode': 'Cross',
+        }]},
+    })
+    out = sdk.my_position_normalize()
+    assert [r['symbol'] for r in out] == ['BTCUSDT']
+    rec = out[0]
+    _validate_schema(rec, 'PhemexFutureSdk')
+    assert rec['side'] == 'long'
+    assert rec['marginMode'] == 'cross'
+    assert rec['notional'] == 25050.0
 
 
 def test_my_position_normalize_empty_raw_returns_empty_list() -> None:

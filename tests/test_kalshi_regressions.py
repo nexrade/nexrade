@@ -629,6 +629,28 @@ def test_precision_unknown_symbol_falls_back_to_cache():
     assert sdk.get_precision('NOPEUSDT', -1) == {}
 
 
+def test_exchange_info_declares_price_per_contract():
+    sdk, _ = make_sdk()
+    assert sdk.EXCHANGE_INFO['price_per_contract'] is True
+
+
+def test_calculate_qty_prices_kalshi_contracts_in_dollars():
+    """A $10 budget buys ONE ~$6.48 BTC contract, not 15,570 of them.
+
+    Kalshi's quote is already dollars per contract (`6.4802` for a 0.0001 BTC
+    contract), so the USD sizing helper must not multiply by the face again.
+    """
+    sdk, _ = loaded_sdk()
+    got = sdk.calculate_qty('BTCUSDT', 10.0)
+    assert got is not None
+    assert got['quantityType'] == 'contract'
+    assert got['contractSize'] == pytest.approx(0.0001)
+    assert got['qtyStep'] == pytest.approx(1.0)
+    assert got['orderQty'] == pytest.approx(1.0)
+    assert got['baseQty'] == pytest.approx(0.0001)
+    assert got['notional'] == pytest.approx(6.4802)
+
+
 # ── funding ──────────────────────────────────────────────────────────────
 
 def test_funding_normalize():

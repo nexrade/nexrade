@@ -61,6 +61,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'DEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     'supports_hedge': 'true',
     'supports_testnet': 'false',
        'timeframes': _TIMEFRAME_MAP,
@@ -256,6 +258,7 @@ class GrvtFutureSdk(Base):
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('instrument', 'symbol'),
+                        symbol_fn=self.unformat_symbol,
                         size_keys=('size', 'signed_size'),
                         side_from_sign=True,
                         entry_keys=('entry_price', 'avg_entry_price'),

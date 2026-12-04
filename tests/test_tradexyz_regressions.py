@@ -259,6 +259,26 @@ def test_precision_accepts_the_prefixed_spelling():
     assert list(sdk.get_precision('xyz:NVDA', -1)) == ['NVDA']
 
 
+def test_precision_carries_the_venues_sizing_and_price_rules():
+    """Hyperliquid publishes only szDecimals; the unified names are aliases.
+
+    Sizes are base-asset units (no contract multiplier), the tick price is
+    the same step as ``minStepPrice``, a price may carry at most five
+    significant figures, and $10 is the venue's minimum order value.
+    """
+    sdk, _ = make_sdk()
+    entry = sdk.get_precision('NVDA', -1)['NVDA']
+    assert entry['qtyStep'] == entry['minStepQty'] == 10 ** -3
+    assert entry['minQty'] == entry['minStepQty']
+    assert entry['tickSize'] == entry['minStepPrice']
+    assert entry['priceSigFigs'] == 5
+    assert entry['minTradeUSDT'] == entry['mintradeUSDT'] == 10.0
+    # Unit-sized: a contract multiplier would make the venue look like a
+    # contract venue to every sizing consumer.
+    assert tx_mod.EXCHANGE_INFO['quantity_type'] == 'unit'
+    assert tx_mod.EXCHANGE_INFO['contract_size_field'] is None
+
+
 # ── wire names ────────────────────────────────────────────────────────────
 
 def test_market_data_reads_send_the_prefixed_coin():

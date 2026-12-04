@@ -46,6 +46,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'ctVal',  # base-asset units per contract
     'supports_hedge': 'true',
     'supports_testnet': 'false',
     'timeframes': _TIMEFRAME_MAP,
@@ -168,6 +170,21 @@ class DeepcoinFutureSdk(Base):
         if '-' in s:
             return s
         return re.sub(r"(USDT|USDC|USD)$", r"-\1-SWAP", s)
+
+    def unformat_symbol(self, symbol):
+        """Deepcoin native ``BTC-USDT-SWAP`` -> canonical ``BTCUSDT``.
+
+        Unlike ``reformat_symbol`` this is a pure inverse: it never appends a
+        contract suffix, so it is safe to feed a symbol that is already
+        canonical (``BTCUSDT`` -> ``BTCUSDT``). Position normalizers use this
+        as the ``symbol_fn`` hook.
+        """
+        if not symbol:
+            return symbol
+        s = str(symbol).upper()
+        if s.endswith('-SWAP'):
+            s = s[:-len('-SWAP')]
+        return self.clean_symbol(s)
 
     def _product_group(self, symbol=None):
         """'SwapU' for USDT-margined (default), 'Swap' for coin-margined."""
@@ -657,6 +674,59 @@ class DeepcoinFutureSdk(Base):
             raise Exception(response)
         except Exception as e:
             return self.log_error(e)
+
+    def my_position_normalize(self, delay=-1):
+        """Return open positions in the unified nexrade position schema
+        (see ``nexrade.utils.normalize._UNIFIED_POSITION_KEYS``).
+        Empty list on error or when no positions are open.
+
+        Deepcoin ``get_positions`` rows look like::
+
+            {"instType": "SWAP", "mgnMode": "cross",
+             "instId": "DOGE-USDT-SWAP", "posId": "1001110099878275",
+             "posSide": "long", "pos": "20", "avgPx": "0.18408",
+             "lever": "75", "liqPx": "0.00001", "useMargin": "0.049088",
+             "mrgPosition": "merge", "ccy": "USDT",
+             "uTime": "1760709419000", "cTime": "1760709419000"}
+
+        ``instId`` is the native ``DOGE-USDT-SWAP``; ``unformat_symbol``
+        strips the contract suffix so the record joins the canonical
+        ``DOGEUSDT`` used by every other SDK. ``useMargin`` is the posted
+        collateral, not notional, so notional is left to the shared key list
+        (Deepcoin publishes no notional field — it stays 0 rather than
+        reporting collateral as position value).
+        """
+        try:
+            raw = self.my_position(delay)
+            if not self.is_success(raw):
+                return []
+            records = self.unwrap_positions_response(raw, candidate_paths=[('data',)])
+            out = []
+            for r in records:
+                try:
+                    rec = self.normalize_position_record(
+                        r,
+                        symbol_keys=('instId', 'symbol'),
+                        symbol_fn=self.unformat_symbol,
+                        size_keys=('pos', 'positionAmt'),
+                        side_keys=('posSide', 'side'),
+                        side_from_sign=False,
+                        entry_keys=('avgPx', 'avgPrice'),
+                        mark_keys=('markPx', 'markPrice', 'mark_price'),
+                        leverage_keys=('lever', 'leverage'),
+                        pnl_keys=('upl', 'unrealizedPnl', 'unrealizedPL'),
+                        liq_keys=('liqPx', 'liquidationPrice'),
+                        notional_keys=(),
+                        margin_mode_keys=('mgnMode', 'marginMode'),
+                        ts_keys=('uTime', 'cTime', 'updateTime', 'update_time'),
+                    )
+                    if rec:
+                        out.append(rec)
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return out
+        except Exception as e:
+            return self.log_error(e) or []
 
     def get_my_trades(self, symbol=None, startTime=None, endTime=None, limit=100, delay=-1):
         if delay > 0:

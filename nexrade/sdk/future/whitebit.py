@@ -39,6 +39,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     'supports_hedge': 'true',
     'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
@@ -123,6 +125,28 @@ class WhiteBitFutureSdk(Base):
         if m:
             return f"{m.group(1)}_PERP"
         return symbol
+
+    def unformat_symbol(self, symbol):
+        """``BTC_PERP`` -> ``BTCUSDT`` — inverse of :meth:`reformat_symbol`.
+
+        Strips the ``_PERP``/``-PERP`` tail and separators, then lands on the
+        canonical caller form: a plain ``USD`` tail gains a ``T``, and a bare
+        base (WhiteBit perps are USDT-margined) gains ``USDT``. Idempotent on
+        already-canonical input (BTCUSDT passes through). Kept equal to
+        ``get_precision``'s key derivation so position symbols and precision
+        keys cannot drift apart.
+        """
+        s = str(symbol or '').upper()
+        for suffix in ('_PERP', '-PERP'):
+            if s.endswith(suffix):
+                s = s[:-len(suffix)]
+                break
+        s = s.replace('_', '').replace('-', '')
+        if s.endswith('USD'):
+            s += 'T'
+        elif not s.endswith(('USDT', 'USDC')):
+            s += 'USDT'
+        return s
 
     def is_success(self, json):
         if not isinstance(json, (dict, list)):
@@ -239,6 +263,7 @@ class WhiteBitFutureSdk(Base):
                     rec = self.normalize_position_record(
                         r,
                         symbol_keys=('market',),
+                        symbol_fn=self.unformat_symbol,
                         size_keys=('amount',),
                         entry_keys=('basePrice',),
                         mark_keys=(),  # not present on WhiteBit positions
@@ -754,20 +779,7 @@ class WhiteBitFutureSdk(Base):
         contract list.
         """
         def _precision_key(native):
-            s = str(native or '').upper()
-            for suffix in ('_PERP', '-PERP'):
-                if s.endswith(suffix):
-                    s = s[:-len(suffix)]
-                    break
-            s = s.replace('_', '').replace('-', '')
-            if s.endswith('USD'):
-                s += 'T'
-            elif not s.endswith(('USDT', 'USDC')):
-                # Whitebit perp names carry only the base asset
-                # (BTC_PERP) — the contracts are USDT-margined, so land
-                # on the canonical caller form (BTCUSDT).
-                s += 'USDT'
-            return s
+            return self.unformat_symbol(native)
 
         def _process_symbol_info(info):
             stock_prec = info.get('stockPrec', 0)

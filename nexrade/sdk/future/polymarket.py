@@ -97,6 +97,8 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'DEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'unit',  # order size is base-asset units
+    'contract_size_field': None,  # sizes are already base units
     # One position per instrument; the order schema has no position side.
     'supports_hedge': 'false',
     # No testnet host exists for the perps venue.

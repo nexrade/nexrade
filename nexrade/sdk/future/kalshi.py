@@ -111,6 +111,13 @@ EXCHANGE_INFO = {
     'exchange': EXCHANGE,
     'type': 'CEX',
     'market_type': 'FUTURE',
+    'quantity_type': 'contract',  # order size counts venue contracts
+    'contract_size_field': 'contractSize',  # base-asset units per contract
+    # Quotes are dollars per CONTRACT, already scaled by `contract_size`
+    # (`6.4223` for a 0.0001 BTC contract), so a step's cost is `price * step`
+    # and notional is `orderQty * price` -- multiplying by the face again
+    # would size every order 10,000x too large.
+    'price_per_contract': True,
     # One signed position count per (subaccount, ticker); no position side.
     'supports_hedge': 'false',
     # A demo host exists, but it is a separate environment with its own keys.

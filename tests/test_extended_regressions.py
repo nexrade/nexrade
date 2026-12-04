@@ -51,7 +51,7 @@ against the signer's public key; the tests pin that, with a tampered
 signature as a negative control.
 
 These are offline unit tests: the network layer is stubbed, no API is hit, the
-isn't installed.
+signing cases skip cleanly when ``starknet-py`` isn't installed.
 
 Run with:
     pytest --ignore=tests/termplot tests/test_extended_regressions.py -v

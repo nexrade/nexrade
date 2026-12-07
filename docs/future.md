@@ -173,8 +173,12 @@ if not bybit.is_success(position):
     ...
 ```
 
-`get_balance` is not exposed by futures SDKs — use `get_account_wallet()`
-for the wallet snapshot and `my_position(symbol)` for position-level data.
+`get_balance` is not part of the canonical futures surface — the five
+representative exchanges above do not expose it. These newer SDKs add a
+spot-style `get_balance(token)` convenience returning `(total, available)`:
+aden, apex, blofin, coinw, extended, gateperpdex, hotcoin, kalshi, lighter,
+ondoperps, polymarket. Everywhere else, use `get_account_wallet()` for the
+wallet snapshot and `my_position()` for position-level data.
 
 ### Method reference
 
@@ -197,21 +201,21 @@ these but may have minor signature differences.
 | `get_tickers` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw tickers list/dict from exchange |
 | `get_tickers_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Unified 24h ticker schema |
 | `get_symbol_details` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw symbol info from exchange |
-| `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Per-symbol precision map (same shape as spot) |
+| `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Per-symbol precision map, venue-keyed — key names vary by venue (bybit: `minTradeUSDT`, `minQty`/`maxQty`, `qtyStep`, `sizeMultiplier`, `tickSize`, `pricePrecision`, `qtyPrecision`; gate adds leverage bounds). Use [`calculate_qty`](#order-sizing-with-calculate_qty) for sizing that is normalized across venues. |
 
 ### Account & positions — auth required
 
 | Method | Signature | Return format | Returns |
 |--------|-----------|:---:|---------|
 | `get_account_wallet` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw wallet snapshot from exchange (includes unrealized PnL, margin used, etc.) |
-| `my_position` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Current position for the symbol (single-symbol). Includes size, entry price, unrealized PnL, leverage. |
+| `my_position` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw open positions for the account — no symbol argument; venue-native shape (size, entry price, unrealized PnL, leverage). Use `my_position_normalize` below for the unified schema. |
 | `my_position_normalize` | `(delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Open positions in the unified schema — see [Unified positions](#unified-positions-my_position_normalize). `[]` when nothing is open or the call fails. Available on every futures SDK. |
 
 ### Orders — auth required
 
 | Method | Signature | Return format | Returns |
 |--------|-----------|:---:|---------|
-| `place_order` | `(symbol, size, price, side, reduce, time_in_force='post_only', orderType='limit', marginMode='cross', clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw order response or `error_message`. `reduce=True` sends a reduce-only flag and will **not** flip the position on one-way accounts. `marginMode` is `'cross'` (full account margin) or `'isolated'` (position-only). |
+| `place_order` | `(symbol, size, price, side, reduce, force='post_only', orderType='limit', marginMode='cross', clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw order response or `error_message`. `reduce=True` sends a reduce-only flag and will **not** flip the position on one-way accounts. `marginMode` is `'cross'` (full account margin) or `'isolated'` (position-only). |
 | `get_order` | `(symbol, orderId=None, clientOid=None, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw order status dict or `error_message` |
 | `get_pending_orders` | `(symbol, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw open orders list for the symbol |
 | `cancel_order` | `(symbol, orderId=None, clientOid=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw cancel response or `error_message` / `skip_message` |
@@ -238,8 +242,8 @@ check the per-exchange source if you don't see one.
 | `close_position_fill` | `(symbol, qty, price_precision, is_long, is_market=True)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw market-or-fill close response |
 | `loop_order_limit` | `(symbol, qty, side, reduce, price_precision, is_long, temp_price=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw final-order response after looping limit orders until filled |
 | `loop_order_fill` | `(symbol, qty, side, reduce, price_precision, is_long, is_market=True)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw final-order response after looping orders until filled |
-| `loop_cancel` | `(symbol, orderId)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw cancel confirmation after looping until confirmed |
-| `cancel_side_orders` | `(symbol, reduce=False, side='BUY', order_ids=None, skip_price=0, all_orders=None)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | No return value. `side='BUY'` cancels open long entries; `side='SELL'` cancels open short entries. Pass `order_ids` (snake_case) and `all_orders` as a list/dict or `None` — never `[]`/`{}` (mutable-default footgun). |
+| `loop_cancel` | `(symbol, orderid)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw cancel confirmation after looping until confirmed |
+| `cancel_side_orders` | `(symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={})` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | No return value. `side='BUY'` cancels open long entries; `side='SELL'` cancels open short entries. Leave `orders_id` / `all_order` empty to act on every pending order on the symbol — the method fetches the open-order list itself. The parameter names are the same on every futures SDK; positional calls are the most portable form. |
 | `order_normalize` | `(raw)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Static method. Converts any exchange's raw order response to `{"orderId", "avgPrice", "status"}` or `None`. Available on all futures SDKs. |
 
 ### Cross-exchange helpers
@@ -247,6 +251,7 @@ check the per-exchange source if you don't see one.
 | Method | Signature | Return format | Returns |
 |--------|-----------|:---:|---------|
 | `futures.all_positions(symbol=None)` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: position_data, ...}` — fetched in parallel |
+| `futures.all_positions_normalize(candidates=None)` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: [unified position rows], ...}` — the `my_position_normalize` schema per exchange; only authenticated exchanges with the method are queried, failures are omitted |
 | `futures.best_ask` / `best_bid` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `(exchange, price)` — same shape as spot |
 | `futures.all_prices` | parallel across exchanges | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{exchange: price, ...}` — same shape as spot |
 
@@ -296,6 +301,8 @@ for pos in bybit.my_position_normalize():
 | `timestamp` | Last update time in milliseconds; `0` where the venue publishes none |
 
 Zero-size records are dropped, so the list only holds positions you currently have open.
+
+The aggregator wraps this as `futures.all_positions_normalize(candidates=None)`: every authenticated exchange's unified positions in one parallel call, keyed by exchange name.
 
 ### Order sizing with `calculate_qty`
 

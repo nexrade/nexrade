@@ -36,7 +36,7 @@ print(futures.best_ask("BTCUSDT"))
 print(futures.all_positions())
 ```
 
-For per-method tables, position lifecycle helpers, cross-exchange utilities, the WebSocket recipe, and the indicator library — see the docs linked below.
+For per-method tables, position lifecycle helpers, cross-exchange utilities, the WebSocket guide, and the indicator library — see the docs linked below.
 
 ---
 
@@ -93,6 +93,51 @@ flowchart TD
     SHARED --> CACHE["Redis Cache<br/>Per-method TTL  namespaced per account"]
     SHARED --> ERR["Safe error handling<br/>no exceptions  handle_error  is_success"]
 ```
+
+---
+
+## Production pattern: cache loop + trading loop
+
+For multi-symbol trading at exchange scale — every pair on a venue, 1,000+
+symbols — split the workload by request class instead of fanning out from one
+process. This is what `examples/utilities/cache_*_ws.py` are built for.
+
+**1. Cache loop — one always-on process owns all public data.** It streams
+prices over WebSocket (`cache_bybit_ws.py`, `cache_binance_ws.py`) or polls
+public HTTP through `nexrade_req` with rate-limit bypass, and writes to Redis:
+best bid/ask and 24h tickers per symbol, balances, open orders, trade history,
+and any derived values the strategy needs (funding, PnL, indicators).
+
+**2. Trading loop — one process owns all authenticated calls.** Strategy logic
+reads Redis for every input it needs — prices, balances, positions, open
+orders — and spends its HTTP budget only on the calls that must be signed:
+`place_order`, `cancel_order` (and `set_leverage`, `modify_order` when the
+strategy uses them).
+
+| Process | Exchange access | What it spends budget on |
+|---|---|---|
+| Cache loop | WebSocket / public HTTP (`nexrade_req`) | reading everything, continuously |
+| Trading loop | authenticated HTTP | order placement and cancellation only |
+
+Why the split holds up:
+
+- **Rate limits scale with symbols, not processes.** 1,000 pairs fanned out per
+  tick from one process dies on the venue's request cap; one stream plus one
+  Redis write per message covers all symbols for all consumers.
+- **Auth limits are tighter than public ones.** The trading loop's headroom
+  goes to orders, not to polling state it already cached.
+- **N strategies share one cache.** Ten bots read one Redis instead of each
+  paying its own REST fan-out.
+- **Short TTLs bound the failure.** TTLs start at 1 s for fast market data
+  (`get_price`, `get_orderbook`) and grow per method; a dead cache loop
+  degrades to live REST reads within the TTL rather than serving stale prices.
+  Every read method's `delay` parameter sets the freshness window:
+
+  ```python
+  binance.get_price('BTCUSDT')            # default TTL: 1 s
+  binance.get_price('BTCUSDT', delay=0)   # no cache — always a live request
+  binance.get_price('BTCUSDT', delay=5)   # cache counts as fresh for 5 s
+  ```
 
 ---
 
@@ -186,7 +231,8 @@ EIP-712 + L2 contract signatures, or Starknet SNIP-12 settlement signing).
 
 | Doc | What's in it |
 | --- | --- |
-| **[docs/spot.md](docs/spot.md)** | Spot trading: single exchange + `Spot` aggregator, symbol format, per-method reference, WebSocket recipe, examples |
+| **[docs/spot.md](docs/spot.md)** | Spot trading: single exchange + `Spot` aggregator, symbol format, per-method reference, examples |
+| **[docs/websocket.md](docs/websocket.md)** | WebSocket streams: `WebSocketStream` (auto-reconnect, hidden threading), live tickers → Redis cache pattern, per-venue subscribe frames |
 | **[docs/future.md](docs/future.md)** | Futures trading: single future exchange + `Futures` aggregator, position lifecycle, leverage, examples |
 | **[docs/indicators.md](docs/indicators.md)** | 57-indicator TA library: kline / orderbook / trade inputs |
 | **[docs/termplot.md](docs/termplot.md)** | Terminal plotting + colored tables: `candlestick`, subplots, themes, CLI; trading dashboards over plain stdout |

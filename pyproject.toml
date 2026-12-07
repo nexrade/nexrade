@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexrade"
-version = "0.3.7"
+version = "0.3.8"
 description = "Multi-exchange crypto trading SDK with built-in technical indicators — spot markets, futures, data providers, cross-exchange utilities"
 readme = "README.md"
 license = "MIT"

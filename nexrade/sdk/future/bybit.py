@@ -500,12 +500,12 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def get_klines(self, symbol, interval='1m', start=None, end=None, limit=1000):
+    def get_klines(self, symbol, timeframe='1m', start=None, end=None, limit=1000):
         try:
             params = {
                 'category': 'linear',
                 'symbol': symbol,
-                'interval': interval,
+                'interval': timeframe,
                 'limit': limit
             }
             if start:
@@ -762,15 +762,15 @@ class BybitFutureSdk(Base):
         except Exception as e:
             return self.log_error(e)
 
-    def cancel_side_orders(self, symbol, reduce=False, side='BUY', ordersID=[], skipPrice=0, all_order={}):
+    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
         skipNewOrder = False
         if all_order == {}:
             all_order = self.get_pending_orders(symbol=symbol)
         if not self.is_success(all_order):
             sleep(0.5)
             return skipNewOrder
-        if ordersID == [] or ordersID is None:
-            ordersID = []
+        if orders_id == [] or orders_id is None:
+            orders_id = []
             if all_order['result']['list'] is not None:
                 for single_order in all_order['result']['list']:
                     order_reduce = single_order['reduceOnly']
@@ -780,11 +780,11 @@ class BybitFutureSdk(Base):
                         continue
                     if order_reduce != reduce:
                         continue
-                    if float(single_order['price']) == skipPrice:
+                    if float(single_order['price']) == skip_price:
                         continue
-                    ordersID.append(single_order['orderId'])
-        if ordersID != []:
-            for orderId in ordersID:
+                    orders_id.append(single_order['orderId'])
+        if orders_id != []:
+            for orderId in orders_id:
                 self.cancel_order(symbol, orderId)
             sleep(1)
 

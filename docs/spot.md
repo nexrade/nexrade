@@ -6,7 +6,8 @@ providers. This is the primary, fully-supported surface of nexrade.
 If you're looking for futures, see [future.md](future.md). For shared
 infrastructure (env, error handling, caching, `nexrade_req`, supported
 exchanges matrix), see [configuration.md](configuration.md). For technical
-analysis helpers, see [indicators.md](indicators.md).
+analysis helpers, see [indicators.md](indicators.md). For live WebSocket
+streams, see [websocket.md](websocket.md).
 
 ---
 
@@ -18,7 +19,6 @@ analysis helpers, see [indicators.md](indicators.md).
 - [Symbol format](#symbol-format)
 - [Spot cross-exchange helpers](#spot-cross-exchange-helpers)
 - [Per-exchange spot SDK methods](#per-exchange-spot-sdk-methods)
-- [WebSocket streams (recipe)](#websocket-streams-recipe)
 - [Troubleshooting (spot)](#troubleshooting-spot)
 
 ---
@@ -358,11 +358,15 @@ loaded exchanges.
 | `spot.list_public()`         | Exchange names with public-only access                       |
 | `spot.list_providers()`      | Loaded data provider names                                   |
 | `spot.is_auth("mexc")`       | `True` / `False`                                             |
-| `spot.all_prices("BTCUSDT")` | `{"mexc": 71100.0, ...}` — fetched in parallel               |
-| `spot.best_ask("BTCUSDT")`   | `("gate", 71080.4)` — lowest ask across exchanges            |
-| `spot.best_bid("BTCUSDT")`   | `("bybit", 71129.2)` — highest bid across exchanges          |
+| `spot.all_prices("BTCUSDT")` | `{"mexc": 71100.0, ...}` — fetched in parallel; `candidates=[...]` restricts the scan |
+| `spot.best_ask("BTCUSDT")`   | `("gate", 71080.4)` — lowest ask across exchanges; `candidates=[...]` restricts the scan |
+| `spot.best_bid("BTCUSDT")`   | `("bybit", 71129.2)` — highest bid across exchanges; `candidates=[...]` restricts the scan |
 | `spot.all_balances("USDT")`  | `{"mexc": {"total": ..., "available": ...}, ...}`            |
 | `spot.total_usdt()`          | `{"mexc": 1200.5, ...}` — total portfolio value per exchange |
+
+Pass `candidates=["mexc", "gate"]` to `all_prices`, `best_ask` or `best_bid` to
+restrict the scan to a subset of the loaded exchanges — the same contract as
+the futures aggregator.
 
 ---
 
@@ -423,7 +427,7 @@ if not binance.is_success(orders):
 |--------|-----------|:---:|---------|
 | `get_price` | `(symbol, is_ask=True, delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `float` — ask or bid price; `0` on failure |
 | `get_bid_ask` | `(symbol, delay=-1)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `(float, float)` — (bid, ask); `(0, 0)` on failure |
-| `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{symbol: {"mintradeAmount": float, "maxtradingQty": float, "minStepQty": float, "minStepPrice": float, "qtyPrecision": int, "pricePrecision": int}}` |
+| `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{symbol: {"mintradeAmount": float, "mintradingQty": float, "minStepQty": float, "minStepPrice": float, "qtyPrecision": int, "pricePrecision": int}}` — key sets vary per venue; a few venues add `maxtradingQty` / `minNotional` |
 | `get_orderbook` | `(symbol, limit=150, delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw orderbook dict from exchange |
 | `get_orderbook_normalize` | `(symbol, limit=20)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | `{"bids": [[p,q],...], "asks": [[p,q],...]}` (sorted) — canonical input for orderbook-based indicators |
 | `get_tickers` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw tickers list/dict from exchange |
@@ -476,6 +480,11 @@ Not all exchanges implement these. Calling on an unsupported exchange raises
 | `get_all_orders` | `(...)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Full order history without time filter. |
 | `get_subaccounts` | `()` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | List sub-accounts under the master account. Now Gate only |
 
+The `*_skip_existing` signature above is the majority form: binance, bingx,
+bithumb and coinbase take `orders_id=[]` instead of `client_oid` /
+`skip_text_id` — check `inspect.signature` on those four before passing
+keywords.
+
 > **Raw** methods return the exchange's native response structure. Use
 > exchange docs to parse fields like `orderId`, `clientOrderId`, `status`,
 > etc.
@@ -500,76 +509,6 @@ See the spot column of [README → Supported exchanges](../README.md#supported-e
 
 ---
 
-## WebSocket streams (recipe)
-
-nexrade ships REST only. The repo does include `nexrade.utils.websocket_wrapper`
-(a thin reconnect/heartbeat helper) but it is **not** a full WS client — pair
-nexrade for REST/RPC with `websockets` (or `asyncio`, `aiohttp`, etc.) for
-live streams. The pattern below is what production bots use.
-
-**Install:** `pip install websockets`
-
-**Example — live book ticker on Binance:**
-
-```python
-import asyncio
-import json
-import websockets
-import nexrade
-
-binance = nexrade.Binance({})
-
-async def stream_book_ticker(symbol="BTCUSDT"):
-    # Binance uses lowercase symbol in stream names: BTCUSDT -> btcusdt
-    stream = f"{symbol.lower()}@bookTicker"
-    url = "wss://stream.binance.com:9443/ws"
-
-    async with websockets.connect(url) as ws:
-        await ws.send(json.dumps({
-            "method": "SUBSCRIBE",
-            "params": [stream],
-            "id": 1,
-        }))
-
-        while True:
-            msg = json.loads(await ws.recv())
-            # {"u":..., "s":"BTCUSDT", "b":"71123.45", "B":"0.123", "a":"71123.50", "A":"0.456"}
-            bid = float(msg["b"])
-            ask = float(msg["a"])
-            mid = (bid + ask) / 2
-            print(f"{symbol}  bid={bid}  ask={ask}  mid={mid}")
-
-asyncio.run(stream_book_ticker("BTCUSDT"))
-```
-
-> **For production:** wrap `await ws.recv()` in `try`/`except
-> `websockets.ConnectionClosed` and reconnect with exponential backoff.
-> Add a `ping`/`pong` heartbeat to detect silent drops. The
-> `nexrade.utils.websocket_wrapper` helper handles reconnect + heartbeat
-> internally — use it when you don't need a custom protocol.
-
-**For other exchanges**, the symbol format differs — call
-`sdk.reformat_symbol("BTCUSDT")` first, lowercase it, then append the
-exchange's stream suffix. See the [Binance](https://binance-docs.github.io/apidocs/spot/en/#websocket-market-streams),
-[Bybit](https://bybit-exchange.github.io/docs/v5/ws/connect),
-[OKX](https://www.okx.com/docs-v5/en/#websocket-api), and
-[Mexc](https://mexcdevelop.github.io/apidocs/spot_v3_en/#websocket-market-streams)
-public docs for the exact subscription payloads.
-
-**Common partial-book streams:**
-
-| Exchange | Stream | URL |
-|---|---|---|
-| Binance | `btcusdt@depth20@100ms` | `wss://stream.binance.com:9443/ws` |
-| Bybit | `orderbook.50.BTCUSDT` | `wss://stream.bybit.com/v5/public/spot` |
-| OKX | `books5-BTC-USDT` | `wss://ws.okx.com:8443/ws/v5/public` |
-| Mexc | `spot@public.depth.v3.api@BTCUSDT` | `wss://wbs-api.mexc.com/ws` |
-
-Use the REST SDK to fetch the initial snapshot, then keep it in sync with
-the WS diff stream for production-grade orderbook maintenance.
-
----
-
 ## Troubleshooting (spot)
 
 **`get_price` returns `0`.**
@@ -587,4 +526,4 @@ URLs, rate limits, error silencing) see
 
 ---
 
-See also: [Configuration](configuration.md) · [Indicators](indicators.md) · [Future](future.md) · [README](../README.md)
+See also: [WebSocket](websocket.md) · [Configuration](configuration.md) · [Indicators](indicators.md) · [Future](future.md) · [README](../README.md)

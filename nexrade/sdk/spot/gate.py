@@ -1026,7 +1026,7 @@ class GateSpotSdk(GateSpotQueueMixin, Base):
         # return "t-"+clean_symbol+str(common.random_digits(10))
         return "t-"+f"{cleaned_symbol}{random_suffix}"[:28]  # Max 32 chars
 
-    def open_buy(self,symbol,qty,pricePrecision,bid_price=0):
+    def open_buy(self,symbol,qty,price_precision,bid_price=0):
         placeOrder = self.error_message
         while placeOrder == self.error_message:
             if bid_price==0:
@@ -1034,7 +1034,7 @@ class GateSpotSdk(GateSpotQueueMixin, Base):
             if bid_price ==0:
                 sleep(0.5)
                 continue
-            bid_price=common.update_precision(float(bid_price),pricePrecision)
+            bid_price=common.update_precision(float(bid_price),price_precision)
             clientOid=self.create_client_oid(symbol)
             placeOrder =self.place_order(symbol,qty,bid_price,"BUY",client_oid=clientOid)
             sleep(1)

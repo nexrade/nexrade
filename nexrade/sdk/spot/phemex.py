@@ -1308,7 +1308,7 @@ f"{self._user_key('')}-{token}",
             return f"{name_strategy}{common.random_digits(10)}"
         return f"{symbol.replace('/', '')}{common.random_digits(10)}"
 
-    def open_buy(self, symbol, qty, pricePrecision, bid_price=0):
+    def open_buy(self, symbol, qty, price_precision, bid_price=0):
         """Open a buy order"""
         place_order = self.error_message
         while place_order == self.error_message:
@@ -1317,7 +1317,7 @@ f"{self._user_key('')}-{token}",
             if bid_price == 0:
                 sleep(0.5)
                 continue
-            bid_price = common.update_precision(float(bid_price), pricePrecision)
+            bid_price = common.update_precision(float(bid_price), price_precision)
             client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, 'buy', order_type='limit', time_in_force='PostOnly', client_oid=client_oid)
             sleep(1)

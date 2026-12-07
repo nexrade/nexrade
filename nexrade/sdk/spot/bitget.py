@@ -1030,7 +1030,7 @@ class BitgetSpotSdk(Base):
             return f"{name_strategy}{random_suffix}"  
         _cleaned_symbols = symbol.replace("$", "")
         return f"{_cleaned_symbols}{random_suffix}"
-    def open_buy(self,symbol,qty,pricePrecision,bid_price=0):
+    def open_buy(self,symbol,qty,price_precision,bid_price=0):
         placeOrder = self.error_message
         while placeOrder == self.error_message:
             if bid_price==0:
@@ -1038,7 +1038,7 @@ class BitgetSpotSdk(Base):
             if bid_price ==0:
                 sleep(0.5)
                 continue
-            bid_price=common.update_precision(float(bid_price),pricePrecision)
+            bid_price=common.update_precision(float(bid_price),price_precision)
             clientOid=self.create_client_oid(symbol)
             placeOrder =self.place_order(symbol,qty,bid_price,"BUY",client_oid=clientOid)
             sleep(1)

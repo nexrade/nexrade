@@ -964,7 +964,7 @@ class MexcFutureSdk(Base):
         """
         return 'BUY' if is_long else 'SELL'
 
-    def cancel_side_orders(self, symbol, reduce=False, side='BUY', ordersID=[], skipPrice=0, all_order={}):
+    def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={}):
         if reduce == True:
             # This exchange doesn't follow the plain flip convention, so
             # `side` here is the POSITION's own leg ('BUY'=long,
@@ -982,8 +982,8 @@ class MexcFutureSdk(Base):
         if not self.is_success(all_order):
             sleep(0.5)
             return skipNewOrder
-        if ordersID == [] or ordersID is None:
-            ordersID = []
+        if orders_id == [] or orders_id is None:
+            orders_id = []
             # Current docs return `data` as a FLAT list; the old shape wrapped
             # it in data.entrustedList — accept either.
             data = all_order.get('data')
@@ -1043,11 +1043,11 @@ class MexcFutureSdk(Base):
                     continue
                 if ord_reduce != reduce:
                     continue
-                if float(single_order['price']) == skipPrice:
+                if float(single_order['price']) == skip_price:
                     continue
-                ordersID.append(single_order['orderId'])
-        if ordersID != []:
-            self.cancel_orders(symbol, ordersID)
+                orders_id.append(single_order['orderId'])
+        if orders_id != []:
+            self.cancel_orders(symbol, orders_id)
             sleep(1)
 
     def loop_order_limit(self, symbol: str, qty: float, side: str, reduce: bool, price_precision: int, is_long: bool, temp_price=None):

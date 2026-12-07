@@ -4,6 +4,28 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] — 2026-12-08
+
+### Changed
+
+- **Three parameter names now match the documented surface on the SDKs that spelled them differently. Positional callers are unaffected; keyword callers must switch names — none existed in the repo, its examples or its tests.** Bybit futures `get_klines(symbol, timeframe='1m', start=None, end=None, limit=1000)`: the parameter was `interval`, making Bybit the only one of fourteen futures SDKs not to use `timeframe` (the wire request still carries the venue's `interval` key). Bybit and MEXC futures `cancel_side_orders(symbol, reduce=False, side='BUY', orders_id=[], skip_price=0, all_order={})`: the two spelled their fourth and fifth parameters `ordersID`/`skipPrice` where every other futures SDK uses the snake_case names. Spot `open_buy(symbol, qty, price_precision, bid_price=0)` on Ascendex, Backpack, Bitfinex, Bitget, Gate and Phemex: those six spelled the third parameter `pricePrecision` while the other spot SDKs and the docs use `price_precision` (their `open_sell` already did). Each rename touches only the Python parameter and its uses inside the method; the `'pricePrecision'` key in each venue's `get_precision` record is unchanged.
+
+### Added
+
+- **`docs/websocket.md` — a guide to streaming with nexrade, written around the two cache utilities (`examples/utilities/cache_bybit_ws.py`, `cache_binance_ws.py`).** It documents `WebSocketStream` (constructor parameters, lifecycle, exactly-one-of `subscribe`/`subscribe_factory`, verified TLS, frames paced 100 ms after every reconnect), the reference pattern of streaming live tickers into the `BEST_PRICE` Redis rows that `get_bid_ask` already reads, the message-hygiene rules the utilities follow, the Bybit-versus-Binance subscribe-frame differences (including why Binance frames are built inline with a per-frame `id`), `build_subscribe_frames` chunking, a stream-URL reference and the steps for adding another venue. The WebSocket recipe that lived in `docs/spot.md` moved there; the spot doc now links to it.
+
+- **README gained a "Production pattern: cache loop + trading loop" section** — the two-process split for trading every pair on a venue (1,000+ symbols). One always-on process owns public data (WebSocket, or `nexrade_req`-routed public HTTP) and writes prices, tickers, balances, open orders, trade history and derived values to Redis; the trading process reads Redis for every input and spends its authenticated request budget only on `place_order`/`cancel_order`. The section includes the `delay` freshness control (`-1` the method default, `0` always live, `N` seconds).
+
+- **The README badge block was rebuilt**: a CI badge for the release workflow plus dynamic PyPI version, Python-versions and download badges replace the hardcoded `pypi-0.1.6` badge; the License and CHANGELOG badges stay.
+
+- **Kalshi Perps and Ondo Perps moved to the DEX table** of the README capability matrix.
+
+- **A PyPI release workflow (`.github/workflows/release.yml`).** A pushed `vX.Y.Z` tag runs a read-only build job — the tag must agree with the versions in `pyproject.toml` and `nexrade/__init__.py`, then `python -m build`, `twine check` and an installed-wheel smoke import run from outside the checkout — and a separate `pypi`-environment job publishes the artifacts through PyPI trusted publishing (OIDC; no token in repository secrets). Tags cut before the workflow existed trigger nothing.
+
+### Fixed
+
+- **Eleven signature and claim corrections across `docs/future.md` and `docs/spot.md`, found by auditing both documents against the SDKs.** In `docs/future.md`: `place_order`'s sixth parameter is `force` on all 32 futures SDKs, not `time_in_force`; `loop_cancel` takes `orderid`; the `cancel_side_orders` row carries the real signature and its empty-list semantics (an empty `orders_id`/`all_order` acts on every pending order on the symbol); `my_position` takes no symbol and returns the account's raw positions; `get_balance` is exposed by eleven futures SDKs (aden, apex, blofin, coinw, extended, gateperpdex, hotcoin, kalshi, lighter, ondoperps, polymarket) although the five reference venues do not; the futures `get_precision` keys are venue-specific (`minTradeUSDT`, `minQty`/`maxQty`, `qtyStep`, `sizeMultiplier`, `tickSize` on Bybit) rather than "the same shape as spot"; and `Futures.all_positions_normalize(candidates=None)` joined the cross-exchange helper table. In `docs/spot.md`: `get_precision`'s quantity key is `mintradingQty` on 31 venues (`maxtradingQty` is an extra key on three), the `*_skip_existing` note names the four venues that take `orders_id` instead of `client_oid`/`skip_text_id`, and the cross-exchange helpers document `candidates=[...]`.
+
 ## [0.3.7] — 2026-12-04
 
 ### Changed

@@ -1,7 +1,9 @@
 # nexrade
 
-[![PyPI version](https://img.shields.io/badge/pypi-0.1.6-blue.svg)](https://pypi.org/project/nexrade/)
-[![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+[![CI](https://github.com/nexrade/nexrade/actions/workflows/release.yml/badge.svg)](https://github.com/nexrade/nexrade/actions/workflows/release.yml)
+[![PyPI](https://img.shields.io/pypi/v/nexrade)](https://pypi.org/project/nexrade/)
+[![Python 3.9+](https://img.shields.io/pypi/pyversions/nexrade)](https://pypi.org/project/nexrade/)
+[![Downloads](https://static.pepy.tech/personalized-badge/nexrade?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/nexrade)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CHANGELOG](https://img.shields.io/badge/CHANGELOG-md-orange.svg)](CHANGELOG.md)
 
@@ -151,8 +153,6 @@ venues, plus 5 data providers and 1 coin-margined delivery venue.
 | Ascendex   | ![Maintenance](https://img.shields.io/badge/status-Maintenance-orange) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Bithumb    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Upbit      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Kalshi Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
-| Ondo Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 
 ### DEX — decentralized / on-chain perps
 
@@ -171,6 +171,8 @@ EIP-712 + L2 contract signatures, or Starknet SNIP-12 settlement signing).
 | Lighter    | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Trade.xyz | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Polymarket Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Kalshi Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
+| Ondo Perps | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 
 > **Spot SDK** — Done = full verified support. See [docs/spot.md](docs/spot.md).
 >
@@ -193,8 +195,6 @@ EIP-712 + L2 contract signatures, or Starknet SNIP-12 settlement signing).
 ---
 
 ## Requirements
-
-- **Python 3.9+** (3.10, 3.11, 3.12 supported)
 
 Runtime dependencies (auto-installed with `pip install nexrade`):
 

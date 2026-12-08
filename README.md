@@ -52,6 +52,8 @@ Most exchange SDKs leave the hard parts to you. nexrade handles them out of the 
 - **57-indicator TA library** — kline / orderbook / trade inputs in plain Python lists, no pandas required.
 - **Terminal-native plotting** — `nexrade.termplot` ships with the SDK: candlestick, line/bar/heatmap, styled tables with auto-colored PnL. No GUI, no extra dependencies — runs over SSH, in Docker logs, on CI.
 
+> **nexrade-req gift code.** `nexrade_req` — the relay that `nexrade.http("API_KEY")` routes public calls through — is a hosted service. Redeem the code `NXR-NEXRADE-PRO-2027` at <https://nexrade.com/dashboard/billing> — see [how to redeem a gift code](https://nexrade.com/blog/how-to-redeem-a-gift-code).
+
 ### nexrade vs ccxt
 
 [`ccxt`](https://github.com/ccxt/ccxt) is the dominant crypto trading library — and a good one. Pick **nexrade** when these matter:
@@ -61,7 +63,7 @@ Most exchange SDKs leave the hard parts to you. nexrade handles them out of the 
 - You want **consistent, normalized return types** (sentinel zeros on failure, no per-exchange parsing) rather than `ccxt`'s heterogeneous shapes.
 - You want a **TA library that speaks the same data shapes as the exchange SDKs** — 57 indicators, all built-in.
 
-Pick **ccxt`** if you need its broader market coverage, or you're integrating an exchange nexrade doesn't yet support.
+Pick **ccxt** if you need its broader market coverage, or you're integrating an exchange nexrade doesn't yet support.
 
 ---
 

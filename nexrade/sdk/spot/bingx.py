@@ -912,10 +912,9 @@ self._user_key(''),
             self.sleep_custom(1)
         return place_order
 
-    def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, orders_id=None):
+    def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, client_oid=None, skip_text_id=None):
         place_order = self.error_message
         re_symbol = self.reformat_symbol(symbol)
-        orders_id = list(orders_id or [])
         while place_order == self.error_message:
             if ask_price == 0:
                 ask_price = self.get_price(symbol, True)
@@ -939,16 +938,16 @@ self._user_key(''),
             if count_same_price == 1:
                 return self.skip_message
 
-            self.cancel_side_orders(symbol, "SELL", orders_id, 0, "LOCKTR", all_order)
-            client_oid = self.create_client_oid(symbol)
+            self.cancel_side_orders(symbol, "SELL", [], 0, skip_text_id or "LOCKTR", all_order)
+            if client_oid is None:
+                client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
             self.sleep_custom(1)
         return place_order
 
-    def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, orders_id=None):
+    def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, client_oid=None, skip_text_id=None):
         place_order = self.error_message
         re_symbol = self.reformat_symbol(symbol)
-        orders_id = list(orders_id or [])
         while place_order == self.error_message:
             if bid_price == 0:
                 bid_price = self.get_price(symbol, False)
@@ -973,8 +972,9 @@ self._user_key(''),
 
             # NB: ``"LOCKTR"`` must be passed positionally — omitting it binds
             # ``all_order`` to ``skip_text_id`` and silently drops the cache.
-            self.cancel_side_orders(symbol, "BUY", orders_id, 0, "LOCKTR", all_order)
-            client_oid = self.create_client_oid(symbol)
+            self.cancel_side_orders(symbol, "BUY", [], 0, skip_text_id or "LOCKTR", all_order)
+            if client_oid is None:
+                client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
             self.sleep_custom(1)
         return place_order

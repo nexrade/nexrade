@@ -480,10 +480,9 @@ Not all exchanges implement these. Calling on an unsupported exchange raises
 | `get_all_orders` | `(...)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Full order history without time filter. |
 | `get_subaccounts` | `()` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | List sub-accounts under the master account. Now Gate only |
 
-The `*_skip_existing` signature above is the majority form: binance, bingx,
-bithumb and coinbase take `orders_id=[]` instead of `client_oid` /
-`skip_text_id` — check `inspect.signature` on those four before passing
-keywords.
+The `*_skip_existing` signature above is the majority form: binance and
+bithumb take `orders_id=[]` instead of `client_oid` / `skip_text_id` — check
+`inspect.signature` on those two before passing keywords.
 
 > **Raw** methods return the exchange's native response structure. Use
 > exchange docs to parse fields like `orderId`, `clientOrderId`, `status`,

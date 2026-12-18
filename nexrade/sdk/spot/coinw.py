@@ -1065,7 +1065,7 @@ class CoinwSpotSdk(Base):
             if count_same_price == 1:
                 return self.skip_message
 
-            self.cancel_side_orders(symbol, side, price, skip_text_id, all_orders)
+            self.cancel_side_orders(symbol, side, 0, skip_text_id, all_orders)
 
             if client_oid is None:
                 client_oid = self.create_client_oid(symbol)

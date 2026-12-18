@@ -776,48 +776,58 @@ class BitfinexSpotSdk(Base):
         return place_order
 
     def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, client_oid=None, skip_text_id=None):
-        if ask_price == 0:
-            ask_price = self.get_price(symbol, True)
-        if ask_price == 0:
-            return self.error_message
-        ask_price = common.update_precision(float(ask_price), price_precision)
-        all_orders = self.get_open_orders(symbol, 0)
-        if self.is_success(all_orders):
-            count = 0
-            for o in all_orders:
-                if len(o) > 16:
-                    o_price = float(o[16])
-                    o_amount = float(o[6])
-                    if float(o_price) == float(ask_price) and o_amount < 0:
-                        count += 1
-            if count == 1:
-                return self.skip_message
-        self.cancel_side_orders(symbol, "Sell", ask_price, skip_text_id, all_orders)
-        if not client_oid:
-            client_oid = self.create_client_oid(symbol)
-        return self.place_order(symbol, qty, ask_price, "Sell", client_oid=client_oid)
+        place_order = self.error_message
+        while place_order == self.error_message:
+            if ask_price == 0:
+                ask_price = self.get_price(symbol, True)
+            if float(ask_price) == 0:
+                self.sleep_custom(0.5)
+                continue
+            ask_price = common.update_precision(float(ask_price), price_precision)
+            all_orders = self.get_open_orders(symbol, 0)
+            if self.is_success(all_orders):
+                count = 0
+                for o in all_orders:
+                    if len(o) > 16:
+                        o_price = float(o[16])
+                        o_amount = float(o[6])
+                        if float(o_price) == float(ask_price) and o_amount < 0:
+                            count += 1
+                if count == 1:
+                    return self.skip_message
+            self.cancel_side_orders(symbol, "Sell", 0, skip_text_id, all_orders)
+            if not client_oid:
+                client_oid = self.create_client_oid(symbol)
+            place_order = self.place_order(symbol, qty, ask_price, "Sell", client_oid=client_oid)
+            self.sleep_custom(1)
+        return place_order
 
     def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, client_oid=None, skip_text_id=None):
-        if bid_price == 0:
-            bid_price = self.get_price(symbol, False)
-        if bid_price == 0:
-            return self.error_message
-        bid_price = common.update_precision(float(bid_price), price_precision)
-        all_orders = self.get_open_orders(symbol, 0)
-        if self.is_success(all_orders):
-            count = 0
-            for o in all_orders:
-                if len(o) > 16:
-                    o_price = float(o[16])
-                    o_amount = float(o[6])
-                    if float(o_price) == float(bid_price) and o_amount > 0:
-                        count += 1
-            if count == 1:
-                return self.skip_message
-        self.cancel_side_orders(symbol, "Buy", bid_price, skip_text_id, all_orders)
-        if not client_oid:
-            client_oid = self.create_client_oid(symbol)
-        return self.place_order(symbol, qty, bid_price, "Buy", client_oid=client_oid)
+        place_order = self.error_message
+        while place_order == self.error_message:
+            if bid_price == 0:
+                bid_price = self.get_price(symbol, False)
+            if float(bid_price) == 0:
+                self.sleep_custom(0.5)
+                continue
+            bid_price = common.update_precision(float(bid_price), price_precision)
+            all_orders = self.get_open_orders(symbol, 0)
+            if self.is_success(all_orders):
+                count = 0
+                for o in all_orders:
+                    if len(o) > 16:
+                        o_price = float(o[16])
+                        o_amount = float(o[6])
+                        if float(o_price) == float(bid_price) and o_amount > 0:
+                            count += 1
+                if count == 1:
+                    return self.skip_message
+            self.cancel_side_orders(symbol, "Buy", 0, skip_text_id, all_orders)
+            if not client_oid:
+                client_oid = self.create_client_oid(symbol)
+            place_order = self.place_order(symbol, qty, bid_price, "Buy", client_oid=client_oid)
+            self.sleep_custom(1)
+        return place_order
 
     def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, all_orders=[]):
         if not all_orders:

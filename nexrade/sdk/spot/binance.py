@@ -1280,6 +1280,7 @@ class BinanceSpotSdk(Base):
             if float(ask_price) == 0:
                 sleep(1)
                 continue
+            ask_price = common.update_precision(float(ask_price), price_precision)
 
             all_orders = self.get_open_orders(symbol)
             if not self.is_success(all_orders):
@@ -1298,7 +1299,6 @@ class BinanceSpotSdk(Base):
 
             self.cancel_side_orders(symbol, "SELL", 0, skip_text_id, all_orders)
 
-            ask_price = common.update_precision(float(ask_price), price_precision)
             if client_oid is None:
                 client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
@@ -1314,6 +1314,7 @@ class BinanceSpotSdk(Base):
             if float(bid_price) == 0:
                 sleep(0.5)
                 continue
+            bid_price = common.update_precision(float(bid_price), price_precision)
 
             all_orders = self.get_open_orders(symbol)
             if not self.is_success(all_orders):
@@ -1332,7 +1333,6 @@ class BinanceSpotSdk(Base):
 
             self.cancel_side_orders(symbol, "BUY", 0, skip_text_id ,all_orders)
 
-            bid_price = common.update_precision(float(bid_price), price_precision)
             if client_oid is None:
                 client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)

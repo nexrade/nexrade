@@ -1067,12 +1067,12 @@ class BitgetSpotSdk(Base):
                 sleep(1)
                 continue
             ask_price=common.update_precision(float(ask_price),price_precision)
-            all_order = self.get_all_orders()
-            if not self.is_success(all_order):
+            all_orders = self.get_all_orders()
+            if not self.is_success(all_orders):
                 sleep(0.5)
                 continue
             count_same_price=0
-            for singleOrder in all_order['data']:
+            for singleOrder in all_orders['data']:
                 if singleOrder['symbol']  not in [symbol]:
                     continue
                 if float(singleOrder['priceAvg'])==float(ask_price):
@@ -1081,7 +1081,7 @@ class BitgetSpotSdk(Base):
             if count_same_price ==1:
                 return self.skip_message
               
-            self.cancel_side_orders(symbol,"SELL",0,skip_text_id,all_order)
+            self.cancel_side_orders(symbol,"SELL",0,skip_text_id,all_orders)
             if client_oid == None:
                 client_oid = self.create_client_oid(symbol)
             placeOrder =self.place_order(symbol,qty,ask_price,"SELL",client_oid=client_oid)
@@ -1097,35 +1097,35 @@ class BitgetSpotSdk(Base):
                 sleep(0.5)
                 continue
             bid_price=common.update_precision(float(bid_price),price_precision)
-            all_order = self.get_all_orders()
-            if not self.is_success(all_order):
+            all_orders = self.get_all_orders()
+            if not self.is_success(all_orders):
                 sleep(0.5)
                 continue
             countSamePrice=0
-            for singleOrder in all_order['data']:
+            for singleOrder in all_orders['data']:
                 if singleOrder['symbol']  not in [symbol]:
                     continue
                 if float(singleOrder['priceAvg'])==float(bid_price):
                     countSamePrice=countSamePrice+1
             if countSamePrice ==1:
                 return self.skip_message
-            self.cancel_side_orders(symbol,"BUY",0,skip_text_id,all_order)
+            self.cancel_side_orders(symbol,"BUY",0,skip_text_id,all_orders)
             if client_oid == None:
                 client_oid = self.create_client_oid(symbol)
             placeOrder =self.place_order(symbol,qty,bid_price,"BUY",client_oid=client_oid)
             sleep(1)
         return placeOrder
     
-    def cancel_side_orders(self,symbol,side="BUY",skip_price=0,skip_text_id=None,all_order={}):
-        if all_order=={}:
-            all_order = self.get_all_orders()
-        if not self.is_success(all_order):
+    def cancel_side_orders(self,symbol,side="BUY",skip_price=0,skip_text_id=None,all_orders={}):
+        if all_orders=={}:
+            all_orders = self.get_all_orders()
+        if not self.is_success(all_orders):
             sleep(0.5)
             return self.skip_message
-        # self.log(all_order)
+        # self.log(all_orders)
         orders_id= [] 
         count_same_price=0
-        for singleOrder in all_order['data']:
+        for singleOrder in all_orders['data']:
             if singleOrder['symbol'] not in [symbol]:
                 continue
             if singleOrder['side'].upper() !=side.upper():

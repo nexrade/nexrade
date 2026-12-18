@@ -745,14 +745,14 @@ class BackpackSpotSdk(Base):
             client_oid = self.create_client_oid(symbol)
         return self.place_order(symbol, qty, bid_price, "Buy", client_oid=client_oid)
 
-    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, all_order={}):
-        if not all_order:
-            all_order = self.get_open_orders(symbol, 0)
-        if not self.is_success(all_order):
+    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, all_orders={}):
+        if not all_orders:
+            all_orders = self.get_open_orders(symbol, 0)
+        if not self.is_success(all_orders):
             return
         orders_to_cancel = []
         skipped_one = False
-        for o in all_order:
+        for o in all_orders:
             o_side = o.get('side', '')
             if o_side.lower() != side.lower():
                 continue

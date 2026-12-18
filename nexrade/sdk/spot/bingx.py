@@ -923,13 +923,13 @@ self._user_key(''),
                 continue
             ask_price = common.update_precision(float(ask_price), price_precision)
 
-            all_order = self.get_open_orders()
-            if not self.is_success(all_order):
+            all_orders = self.get_open_orders()
+            if not self.is_success(all_orders):
                 self.sleep_custom(0.5)
                 continue
 
             count_same_price = 0
-            for single_order in self._order_rows(all_order):
+            for single_order in self._order_rows(all_orders):
                 if single_order.get('symbol') not in [symbol, re_symbol]:
                     continue
                 if float(single_order.get('price') or 0) == float(ask_price):
@@ -938,7 +938,7 @@ self._user_key(''),
             if count_same_price == 1:
                 return self.skip_message
 
-            self.cancel_side_orders(symbol, "SELL", [], 0, skip_text_id or "LOCKTR", all_order)
+            self.cancel_side_orders(symbol, "SELL", 0, skip_text_id or "LOCKTR", all_orders)
             if client_oid is None:
                 client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
@@ -955,13 +955,13 @@ self._user_key(''),
                 self.sleep_custom(0.5)
                 continue
             bid_price = common.update_precision(float(bid_price), price_precision)
-            all_order = self.get_open_orders()
-            if not self.is_success(all_order):
+            all_orders = self.get_open_orders()
+            if not self.is_success(all_orders):
                 self.sleep_custom(0.5)
                 continue
 
             count_same_price = 0
-            for single_order in self._order_rows(all_order):
+            for single_order in self._order_rows(all_orders):
                 if single_order.get('symbol') not in [symbol, re_symbol]:
                     continue
                 if float(single_order.get('price') or 0) == float(bid_price):
@@ -970,60 +970,58 @@ self._user_key(''),
             if count_same_price == 1:
                 return self.skip_message
 
-            # NB: ``"LOCKTR"`` must be passed positionally — omitting it binds
-            # ``all_order`` to ``skip_text_id`` and silently drops the cache.
-            self.cancel_side_orders(symbol, "BUY", [], 0, skip_text_id or "LOCKTR", all_order)
+            # NB: the open-order list must be passed positionally — omitting it
+            # makes the method re-fetch the list instead of reusing this one.
+            self.cancel_side_orders(symbol, "BUY", 0, skip_text_id or "LOCKTR", all_orders)
             if client_oid is None:
                 client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
             self.sleep_custom(1)
         return place_order
 
-    def cancel_side_orders(self, symbol, side="BUY", orders_id=None, skip_price=0, skip_text_id="LOCKTR", all_order=None):
-        # ``orders_id=[]`` / ``all_order={}`` were shared mutable defaults:
-        # ``orders_id.append(...)`` below would leak cancelled ids into every
-        # later call that omitted the argument.
-        orders_id = list(orders_id or [])
-        if not all_order:
-            all_order = self.get_open_orders(symbol)
+    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id="LOCKTR", all_orders=None):
+        """Cancel all open orders on one side. ``all_orders=None`` means
+        "fetch the open-order list", matching the other spot SDKs."""
+        if not all_orders:
+            all_orders = self.get_open_orders(symbol)
 
-        if not self.is_success(all_order):
+        if not self.is_success(all_orders):
             self.sleep_custom(0.5)
             return self.skip_message
 
         re_symbol = self.reformat_symbol(symbol)
-        if not orders_id:
-            # BingX returns client ids as ``clientOrderID``; older payloads
-            # used ``clientOrderId``, and the exchange normalises them to
-            # lower-case — so the prefix test must be case-insensitive.
-            # Mirrors the symbol cleaning in ``create_client_oid`` so
-            # ``BTC-USDT`` and ``BTCUSDT`` both match the generated id.
-            oid_prefix = common.convert_to_base64_short(symbol.replace("$", ""))
-            oid_prefix = re.sub(r'[^0-9a-zA-Z_]', '', oid_prefix).lower()
-            count_same_price = 0
-            for single_order in self._order_rows(all_order):
-                if single_order.get('symbol') not in [symbol, re_symbol]:
+        # BingX returns client ids as ``clientOrderID``; older payloads
+        # used ``clientOrderId``, and the exchange normalises them to
+        # lower-case — so the prefix test must be case-insensitive.
+        # Mirrors the symbol cleaning in ``create_client_oid`` so
+        # ``BTC-USDT`` and ``BTCUSDT`` both match the generated id.
+        oid_prefix = common.convert_to_base64_short(symbol.replace("$", ""))
+        oid_prefix = re.sub(r'[^0-9a-zA-Z_]', '', oid_prefix).lower()
+        orders_id = []
+        count_same_price = 0
+        for single_order in self._order_rows(all_orders):
+            if single_order.get('symbol') not in [symbol, re_symbol]:
+                continue
+
+            if single_order.get('side', '').upper() != side.upper():
+                continue
+            client_oid = single_order.get('clientOrderID') or single_order.get('clientOrderId')
+            if client_oid:
+                # ``create_client_oid`` always prefixes the symbol; use
+                # startswith so OIDs that embed it as a substring don't
+                # get incorrectly skipped.
+                client_oid = str(client_oid).lower()
+                if oid_prefix and not client_oid.startswith(oid_prefix):
+                    continue
+                if skip_text_id and str(skip_text_id).lower() in client_oid:
                     continue
 
-                if single_order.get('side', '').upper() != side.upper():
-                    continue
-                client_oid = single_order.get('clientOrderID') or single_order.get('clientOrderId')
-                if client_oid:
-                    # ``create_client_oid`` always prefixes the symbol; use
-                    # startswith so OIDs that embed it as a substring don't
-                    # get incorrectly skipped.
-                    client_oid = str(client_oid).lower()
-                    if oid_prefix and not client_oid.startswith(oid_prefix):
-                        continue
-                    if str(skip_text_id).lower() in client_oid:
-                        continue
+            if float(single_order.get('price') or 0) == skip_price and count_same_price == 0:
+                count_same_price += 1
+                continue
 
-                if float(single_order.get('price') or 0) == skip_price and count_same_price == 0:
-                    count_same_price += 1
-                    continue
-
-                if single_order.get('side', '').upper() == side.upper():
-                    orders_id.append(single_order['orderId'])
+            if single_order.get('side', '').upper() == side.upper():
+                orders_id.append(single_order['orderId'])
 
         if orders_id:
             cancel_status = self.error_message

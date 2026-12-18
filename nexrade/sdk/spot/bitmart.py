@@ -1054,16 +1054,16 @@ class BitmartSpotSdk(Base):
             
         return place_order
 
-    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, open_orders={}):
-        if not open_orders:
-            open_orders = self.get_open_orders()
+    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, all_orders={}):
+        if not all_orders:
+            all_orders = self.get_open_orders()
             
-        if not self.is_success(open_orders):
+        if not self.is_success(all_orders):
             sleep(0.5)
             return self.skip_message
             
         # Fixed: Access orders data correctly
-        orders = open_orders.get('data', [])
+        orders = all_orders.get('data', [])
         re_symbol = self.reformat_symbol(symbol)
         orders_id=[]
         count_same_price = 0

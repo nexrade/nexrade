@@ -902,7 +902,7 @@ class LBankSpotSdk(Base):
             sleep(1)
         return place_order
 
-    def open_sell_skip_existing(self, symbol, qty, price_precision, skip_text_id="", ask_price=0):
+    def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, client_oid=None, skip_text_id=None):
         if ask_price == 0:
             ask_price = self.get_price(symbol, True)
         if ask_price == 0:
@@ -921,10 +921,11 @@ class LBankSpotSdk(Base):
                 return self.skip_message
 
         self.cancel_side_orders(symbol, "SELL", ask_price, skip_text_id, all_orders)
-        client_oid = self.create_client_oid(symbol)
+        if client_oid is None:
+            client_oid = self.create_client_oid(symbol)
         return self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
 
-    def open_buy_skip_existing(self, symbol, qty, price_precision, skip_text_id="", bid_price=0):
+    def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, client_oid=None, skip_text_id=None):
         if bid_price == 0:
             bid_price = self.get_price(symbol, False)
         if bid_price == 0:
@@ -943,7 +944,8 @@ class LBankSpotSdk(Base):
                 return self.skip_message
 
         self.cancel_side_orders(symbol, "BUY", bid_price, skip_text_id, all_orders)
-        client_oid = self.create_client_oid(symbol)
+        if client_oid is None:
+            client_oid = self.create_client_oid(symbol)
         return self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
 
     def cancel_side_orders(self, symbol, side, skip_price, skip_text_id, all_orders):

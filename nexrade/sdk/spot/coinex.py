@@ -673,13 +673,13 @@ class CoinexSpotSdk(Base):
                 sleep(1)
                 continue
             ask_price = common.update_precision(float(ask_price), price_precision)
-            all_order = self.get_open_orders(symbol)
-            if not self.is_success(all_order):
+            all_orders = self.get_open_orders(symbol)
+            if not self.is_success(all_orders):
                 sleep(0.5)
                 continue
                 
             count_same_price = 0
-            for single_order in all_order['data']:
+            for single_order in all_orders['data']:
                 if single_order['market'] != symbol:
                     continue
                 if float(single_order['price']) == float(ask_price):
@@ -688,7 +688,7 @@ class CoinexSpotSdk(Base):
             if count_same_price == 1:
                 return self.skip_message
                 
-            self.cancel_side_orders(symbol, "SELL", 0, skip_text_id, all_order)
+            self.cancel_side_orders(symbol, "SELL", 0, skip_text_id, all_orders)
             if client_oid == None:
                 client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
@@ -706,13 +706,13 @@ class CoinexSpotSdk(Base):
                 sleep(0.5)
                 continue
             bid_price = common.update_precision(float(bid_price), price_precision)
-            all_order = self.get_open_orders(symbol)
-            if not self.is_success(all_order):
+            all_orders = self.get_open_orders(symbol)
+            if not self.is_success(all_orders):
                 sleep(0.5)
                 continue
                 
             count_same_price = 0
-            for single_order in all_order['data']:
+            for single_order in all_orders['data']:
                 if single_order['market'] != symbol:
                     continue
                 if float(single_order['price']) == float(bid_price):
@@ -721,7 +721,7 @@ class CoinexSpotSdk(Base):
             if count_same_price == 1:
                 return self.skip_message
                 
-            self.cancel_side_orders(symbol, "BUY", 0 ,skip_text_id, all_order)
+            self.cancel_side_orders(symbol, "BUY", 0 ,skip_text_id, all_orders)
             if client_oid == None:
                 client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
@@ -729,17 +729,17 @@ class CoinexSpotSdk(Base):
             
         return place_order
 
-    def cancel_side_orders(self,symbol,side="BUY",skip_price=0,skip_text_id=None,all_order={}):
-        if all_order == {}:
-            all_order = self.get_open_orders(symbol)
+    def cancel_side_orders(self,symbol,side="BUY",skip_price=0,skip_text_id=None,all_orders={}):
+        if all_orders == {}:
+            all_orders = self.get_open_orders(symbol)
             
-        if not self.is_success(all_order):
+        if not self.is_success(all_orders):
             sleep(0.5)
             return self.skip_message
             
         orders_ids = []
         count_same_price = 0
-        for single_order in all_order['data']:
+        for single_order in all_orders['data']:
             if single_order['market'] != symbol:
                 continue
             if single_order['side'].lower() != side.lower():

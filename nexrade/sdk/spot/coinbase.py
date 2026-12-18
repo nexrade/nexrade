@@ -1083,7 +1083,7 @@ self._user_key(''),
             if count_same_price == 1:
                 return self.skip_message
 
-            self.cancel_side_orders(symbol, "sell", 0, skip_text_id, all_orders)
+            self.cancel_side_orders(symbol, "sell", 0, skip_text_id or "LOCKTR", all_orders)
 
             ask_price = common.update_precision(float(ask_price), price_precision)
             if client_oid is None:
@@ -1120,7 +1120,7 @@ self._user_key(''),
             if count_same_price == 1:
                 return self.skip_message
 
-            self.cancel_side_orders(symbol, "buy", 0, skip_text_id, all_orders)
+            self.cancel_side_orders(symbol, "buy", 0, skip_text_id or "LOCKTR", all_orders)
 
             bid_price = common.update_precision(float(bid_price), price_precision)
             if client_oid is None:
@@ -1130,39 +1130,36 @@ self._user_key(''),
 
         return place_order
 
-    def cancel_side_orders(self, symbol: str, side: str = "buy", orders_id: list = [], skip_price: float = 0, skip_text_id: str = "LOCKTR", all_orders: Dict = None) -> None:
-        """Cancel all orders for a side"""
+    def cancel_side_orders(self, symbol: str, side: str = "buy", skip_price: float = 0, skip_text_id: str = "LOCKTR", all_orders: Dict = None) -> None:
+        """Cancel all orders for a side. ``all_orders=None`` means "fetch the
+        open-order list", matching the other spot SDKs."""
         if all_orders is None:
             all_orders = self.get_open_orders(symbol)
-            
+
         if not self.is_success(all_orders):
             time.sleep(0.5)
             return self.skip_message
-            
+
         re_symbol = self.reformat_symbol(symbol)
-        if not orders_id:
-            count_same_price = 0
-            cancel_ids = []
-            
-            for order in all_orders:
-                if order['product_id'] not in [symbol, re_symbol]:
-                    continue
-                if order['side'].lower() == side.lower():
-                    if 'client_oid' in order:
-                        if symbol.replace("$", "") not in str(order['client_oid']):
-                            continue
-                        if skip_text_id in str(order['client_oid']):
-                            continue
-                            
-                if float(order['price']) == skip_price and count_same_price == 0:
-                    count_same_price += 1
-                    continue
-                    
-                if order['side'].upper() == side.upper():
-                    cancel_ids.append(order['id'])
-                    
-            orders_id = cancel_ids
-            
+        orders_id = []
+        count_same_price = 0
+        for order in all_orders:
+            if order['product_id'] not in [symbol, re_symbol]:
+                continue
+            if order['side'].lower() == side.lower():
+                if 'client_oid' in order:
+                    if symbol.replace("$", "") not in str(order['client_oid']):
+                        continue
+                    if skip_text_id and skip_text_id in str(order['client_oid']):
+                        continue
+
+            if float(order['price']) == skip_price and count_same_price == 0:
+                count_same_price += 1
+                continue
+
+            if order['side'].upper() == side.upper():
+                orders_id.append(order['id'])
+
         if orders_id:
             cancel_status = self.error_message
             while cancel_status == self.error_message:

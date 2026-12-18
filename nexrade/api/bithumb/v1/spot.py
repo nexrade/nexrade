@@ -117,6 +117,15 @@ class BithumbSpotApi:
         """Get account information"""
         return self.sign_request('POST', '/info/account')
 
+    def get_order_detail(self, params: Dict[str, Any] = None) -> Dict:
+        """List orders (open and/or completed): POST /info/orders.
+
+        Documented parameters: ``order_currency`` (required), ``payment_currency``,
+        ``order_id``, ``type`` (bid/ask), ``count`` (1-1000, default 100) and
+        ``after`` (ms). Supplying ``order_id`` or ``type`` makes BOTH mandatory.
+        """
+        return self.sign_request('POST', '/info/orders', params)
+
     # Trading Endpoints
     def create_order(self, params: Dict[str, Any]) -> Dict:
         """Place a new order"""

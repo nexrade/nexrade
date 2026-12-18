@@ -1272,7 +1272,7 @@ class BinanceSpotSdk(Base):
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)
 
-    def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, orders_id=[]):
+    def open_sell_skip_existing(self, symbol, qty, price_precision, ask_price=0, client_oid=None, skip_text_id=None):
         place_order = self.error_message
         while place_order == self.error_message:
             if ask_price == 0:
@@ -1280,32 +1280,33 @@ class BinanceSpotSdk(Base):
             if float(ask_price) == 0:
                 sleep(1)
                 continue
-                
+
             all_orders = self.get_open_orders(symbol)
             if not self.is_success(all_orders):
                 sleep(0.5)
                 continue
-                
+
             count_same_price = 0
             for single_order in all_orders:
                 if single_order['symbol'] != symbol:
                     continue
                 if float(single_order['price']) == float(ask_price):
                     count_same_price += 1
-                    
+
             if count_same_price == 1:
                 return self.skip_message
-                
-            self.cancel_side_orders(symbol, "SELL", orders_id, ask_price)
-            
+
+            self.cancel_side_orders(symbol, "SELL", 0, skip_text_id, all_orders)
+
             ask_price = common.update_precision(float(ask_price), price_precision)
-            client_oid = self.create_client_oid(symbol)
+            if client_oid is None:
+                client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, ask_price, "SELL", client_oid=client_oid)
             sleep(1)
-            
+
         return place_order
 
-    def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, orders_id=[]):
+    def open_buy_skip_existing(self, symbol, qty, price_precision, bid_price=0, client_oid=None, skip_text_id=None):
         place_order = self.error_message
         while place_order == self.error_message:
             if bid_price == 0:
@@ -1313,57 +1314,60 @@ class BinanceSpotSdk(Base):
             if float(bid_price) == 0:
                 sleep(0.5)
                 continue
-                
+
             all_orders = self.get_open_orders(symbol)
             if not self.is_success(all_orders):
                 sleep(0.5)
                 continue
-                
+
             count_same_price = 0
             for single_order in all_orders:
                 if single_order['symbol'] != symbol:
                     continue
                 if float(single_order['price']) == float(bid_price):
                     count_same_price += 1
-                    
+
             if count_same_price == 1:
                 return self.skip_message
-                
-            self.cancel_side_orders(symbol, "BUY", orders_id, bid_price)
-            
+
+            self.cancel_side_orders(symbol, "BUY", 0, skip_text_id ,all_orders)
+
             bid_price = common.update_precision(float(bid_price), price_precision)
-            client_oid = self.create_client_oid(symbol)
+            if client_oid is None:
+                client_oid = self.create_client_oid(symbol)
             place_order = self.place_order(symbol, qty, bid_price, "BUY", client_oid=client_oid)
             sleep(1)
-            
+
         return place_order
 
-    def cancel_side_orders(self, symbol, side="BUY", orders_id=[], skip_price=0, skip_text_id="LOCKTR", all_orders={}):
+    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id="LOCKTR", all_orders={}):
+        """Cancel all open orders on one side. An empty ``all_orders`` means
+        "fetch the open-order list", matching the other spot SDKs."""
         if all_orders == {}:
             all_orders = self.get_open_orders(symbol)
         if not self.is_success(all_orders):
             sleep(0.5)
             return self.skip_message
-            
-        if orders_id == []:
-            count_same_price = 0
-            for single_order in all_orders:
-                if single_order['symbol'] != symbol:
+
+        orders_id = []
+        count_same_price = 0
+        for single_order in all_orders:
+            if single_order['symbol'] != symbol:
+                continue
+            if single_order['side'].upper() != side.upper():
+                continue
+            if 'clientOrderId' in single_order:
+                if not symbol in str(single_order['clientOrderId']):
                     continue
-                if single_order['side'].upper() != side.upper():
+                if skip_text_id and skip_text_id in str(single_order['clientOrderId']):
                     continue
-                if 'clientOrderId' in single_order:
-                    if not symbol in str(single_order['clientOrderId']):
-                        continue
-                    if skip_text_id in str(single_order['clientOrderId']):
-                        continue
-                if float(single_order['price']) == skip_price and count_same_price == 0:
-                    count_same_price += 1
-                    continue
-             
-                orders_id.append(single_order['orderId'])
-                    
-        if orders_id != []:
+            if float(single_order['price']) == skip_price and count_same_price == 0:
+                count_same_price += 1
+                continue
+
+            orders_id.append(single_order['orderId'])
+
+        if orders_id:
             cancel_status = self.error_message
             while cancel_status == self.error_message:
                 cancel_status = self.cancel_orders(symbol, orders_id[:5])

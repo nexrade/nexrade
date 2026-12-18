@@ -1082,11 +1082,11 @@ self._user_key(''),
             sleep(1)
         return place_order
 
-    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, all_order={}):
-        if not all_order:
-            all_order = self.get_open_orders(symbol)
+    def cancel_side_orders(self, symbol, side="BUY", skip_price=0, skip_text_id=None, all_orders={}):
+        if not all_orders:
+            all_orders = self.get_open_orders(symbol)
             
-        if not self.is_success(all_order):
+        if not self.is_success(all_orders):
             sleep(0.5)
             return self.skip_message
             
@@ -1094,7 +1094,7 @@ self._user_key(''),
         orders_id= [] 
         count_same_price = 0
  
-        for single_order in all_order['result']['data']:
+        for single_order in all_orders['result']['data']:
             if single_order['instrument_name'] not in [symbol, re_symbol]:
                 continue
             if single_order['side'].upper() != side.upper():

@@ -4,6 +4,26 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] — 2026-12-18
+
+### Changed
+
+- **Bithumb spot moved to Bithumb's v2 Open API.** A new client, `nexrade/api/bithumb/v2/spot.py` (`BithumbSpotApiV2`), replaces the legacy `Api-Key`/`Api-Sign`/`Api-Nonce` scheme with the JWT scheme Bithumb's v2 API requires (the same one Upbit uses): a `Bearer` token whose payload carries `access_key`, a `nonce`, a millisecond `timestamp` and, for requests with parameters, a `query_hash` — the SHA-512 digest of the raw `key=value&…` string — plus `query_hash_alg`. The legacy v1 client stays importable but is no longer used by the SDK. Symbols are now addressed as v2 market codes (`BTCKRW` → `KRW-BTC`), and every SDK method reads the v2 response shapes, where a failure is an `error` object rather than a `status` code. What this gains: **`client_oid` now works on Bithumb** — v2 order placement accepts `client_order_id`, so `place_order(..., client_oid=...)` and the `*_skip_existing` helpers send one, which the v1 API had no way to do. Candles come from Bithumb's real candle endpoints (`/v1/candles/minutes/<n>`, `/days`, `/weeks`, `/months`) instead of being rebuilt from the trade feed. `get_precision` reads each market's real order limits from the authenticated order-chance endpoint (price step and minimum order value) instead of guessing them from ticker strings. Open orders use the v2 pending-orders endpoint (already open-only), order history the finished-orders endpoint, and batch orders `/v2/orders/batch`. Two venue limits found while verifying against the live API are handled: `markets` on the ticker endpoint is one comma-joined value capped at 200 markets per request (the ~490-market KRW board is fetched in chunks), and the day/week/month candle routes take no size suffix. The public surface — bid/ask, price, order book, recent trades, the full ticker board and candles for every timeframe — was verified against the live API. The authenticated surface (signing, balances, orders) is verified against faked responses only, as it needs an API key.
+
+- **`cancel_side_orders` has one signature on every spot SDK: `(symbol, side, skip_price, skip_text_id, all_orders)`.** Binance, BingX, Bithumb and Coinbase previously took an extra `orders_id` parameter in third position; it was never passed a non-empty value anywhere in the repo and is removed — these four now derive the orders to cancel from the open-order list exactly like the other 32 venues. **This is a breaking change for callers of those four venues:** the `orders_id` argument and keyword are gone, so calls written for the six-parameter form must drop it. Separately, the open-order list parameter is now spelled `all_orders` everywhere: eight SDKs (backpack, bitfinex, bitget, bybit, coinex, cryptocom, bitmart, bingx) spelled it `all_order` or `open_orders`, so the keyword `all_orders=` now works on all 36.
+
+- **LBank's `open_buy_skip_existing` / `open_sell_skip_existing` now use the shared parameter order.** LBank had `(symbol, qty, price_precision, skip_text_id="", bid_price=0)` — the fourth positional argument was `skip_text_id`, not the price, so a call written for the shared form put the price in the wrong slot. It is now `(symbol, qty, price_precision, price, client_oid=None, skip_text_id=None)` like every other spot SDK, and forwards `client_oid`. **Breaking for LBank callers using the old positional order.**
+
+- **Coinbase's four order helpers no longer crash on a missing import.** `open_buy`, `open_sell`, `open_buy_skip_existing` and `open_sell_skip_existing` imported `common` from a `utils` module that does not exist, so every call raised an error before placing anything; they now use the `common` already imported at the top of the file.
+
+- **Bithumb's missing order-list API method was added.** The SDK called `session_auth.get_order_detail(...)` in four places, but the v1 API client had no such method, so the call raised an error on every attempt; the v1 client now provides it (`POST /info/orders`) for anyone still using v1 directly.
+
+### Fixed
+
+- **The `*_skip_existing` helpers pass their arguments to `cancel_side_orders` in the right positions on Coinbase.** The call was written for a five-parameter method while Coinbase's took six, so the text filter landed in the price-skip slot and the order list in the filter slot. Fixed as part of the signature unification above.
+
+- **`docs/spot.md` and `docs/future.md` signature corrections found while auditing the docs against the SDKs** (eleven in total, including `place_order`'s `force` parameter on futures, `cancel_side_orders`' empty-list semantics, the venues that expose `get_balance`, and the `candidates` argument on the spot cross-exchange helpers).
+
 ## [0.3.8] — 2026-12-08
 
 ### Changed

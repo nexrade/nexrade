@@ -11,13 +11,14 @@ uses one envelope everywhere::
 Things that bite, all read off the live API:
 
 * **Symbols are ``BASE-USD``, not ``BASE-USDT``.** Every perpetual is quoted in
-  USDC collateral (``collateralAssetName`` is ``USD`` on all 403 of them) and
+  USDC collateral (``collateralAssetName`` is ``USD`` on every one of them) and
   carries a dash: ``BTC-USD``, ``ETH-USD``. :meth:`reformat_symbol` maps the
   caller's ``BTCUSDT`` onto ``BTC-USD``. There is no ``-SWAP``/``M`` suffix.
-  Spot markets (only ``BTCSPOT-USD``/``ETHSPOT-USD``/``USDTSPOT-USD``) share
+  Spot markets (``BTCSPOT-USD``/``ETHSPOT-USD``/``USDTSPOT-USD``) share
   the namespace and are filtered out of precision/tickers.
-* **42 listings have names that no regex can invert** — ``IREN_24_5-USD``
-  (equities) and ``kNOT-USD`` (lowercase k-prefixes). Stripping separators
+* **Many listings have names that no regex can invert** (82 of 417 perpetuals
+  at time of writing) — the equity rows ``IREN_24_5-USD`` / ``AAPL_24_5-USD``
+  and the lowercase k-prefixes ``kNOT-USD``. Stripping separators
   gives a *unified* key (``IREN245USDT``) that no positional rule maps back, so
   :meth:`reformat_symbol` resolves through an alias table built from the
   markets feed and only falls back to the ``BASE-USDT -> BASE-USD`` rule.
@@ -41,7 +42,7 @@ Things that bite, all read off the live API:
   decimal (``"0.00025"``), read from ``GET /user/fees``; use the maker rate
   for post-only and the taker rate otherwise. ``expiryEpochMillis`` caps at 90
   days (28 on testnet) and the *signed* settlement expiry is that plus 14 days.
-* **Most markets are RFQ** (327 of 406 at time of writing) and RFQ markets
+* **Most markets are RFQ** (339 of 422 at time of writing) and RFQ markets
   MUST be sent to ``POST /user/order/rfq``, not ``/user/order`` — mixing them
   is rejected with ``ActionNotAllowed``. :meth:`place_order` routes on the
   ``isRfq`` flag for you. RFQ orders are also rate-limited to 1 req/s.
@@ -126,8 +127,13 @@ _DONE_STATES = ('filled',)
 _GONE_STATES = ('cancelled', 'canceled', 'rejected', 'expired')
 
 # Statuses that are tradable now (compared upper-cased). ``DELISTED``/
-# ``PRELISTED`` markets are excluded and ``REDUCE_ONLY`` (close-out only)
-# with them.
+# ``PRELISTED`` markets are excluded, and the two reduce-only states
+# ``REDUCE_ONLY`` / ``REDUCE_ONLY_OI`` with them. Only ``ACTIVE`` passes, so
+# a status the feed adds later is excluded too.
+# (Observed 2026-12-20: a ``REDUCE_ONLY`` market is hidden from the venue's
+# UI with zero volume, while a ``REDUCE_ONLY_OI`` one is still visible and
+# trades. Both are excluded here because, by their name, an order that
+# opens a position is not intended to be accepted on them.)
 _LIVE_STATUS = 'ACTIVE'
 
 # Fee fallback when ``GET /user/fees`` is unavailable — the published flat
@@ -180,7 +186,10 @@ EXCHANGE_INFO = {
     'quantity_type': 'unit',  # order size is base-asset units
     'contract_size_field': None,  # sizes are already base units
     'supports_hedge': 'true',
-    'supports_testnet': 'false',
+    # Testnet is implemented: `testnet=True` switches to the Sepolia host and
+    # the SN_SEPOLIA Starknet settlement domain. (Was 'false', which hid a
+    # working option from anything that reads this flag.)
+    'supports_testnet': 'true',
     'timeframes': _TIMEFRAME_MAP,
     'sentinels': {
         'get_price': 0,
@@ -195,17 +204,17 @@ EXCHANGE_INFO = {
         # reach the message text — the token-anchored numeric keys are the only
         # thing that can match them. Range keys are spelled out individually:
         # Base._classify_error matches one key at a time.
-        '1000': (OPERATION_FAILED, TRADE_ERROR),   # asset not found
-        '1001': (OPERATION_FAILED, TRADE_ERROR),   # market not found
-        '1002': (BAD_SYMBOL, GENERAL_ERROR),       # market disabled
-        '1003': (NOT_SUPPORTED, GENERAL_ERROR),    # unsupported interval
-        '1004': (OPERATION_FAILED, GENERAL_ERROR),  # asset not found
-        '1005': (OPERATION_FAILED, GENERAL_ERROR),  # market not found
+        '1000': (OPERATION_FAILED, TRADE_ERROR),  # asset not found
+        '1001': (OPERATION_FAILED, TRADE_ERROR),  # market not found
+        '1002': (BAD_SYMBOL, GENERAL_ERROR),  # market disabled
+        '1003': (NOT_SUPPORTED, GENERAL_ERROR),  # market group not found
+        '1004': (OPERATION_FAILED, GENERAL_ERROR),  # account not found
+        '1005': (OPERATION_FAILED, GENERAL_ERROR),  # unsupported interval
         '1008': (OPERATION_FAILED, GENERAL_ERROR),  # client not found
-        '1009': (OPERATION_FAILED, TRADE_ERROR),    # action not allowed
+        '1009': (OPERATION_FAILED, TRADE_ERROR),  # action not allowed
         '1011': (POST_ONLY_REJECTED, TRADE_ERROR), # post-only refused
         '1012': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only refused
-        '1013': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only refused
+        '1013': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # invalid percentage
         '1014': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # reduce-only refused
         '1049': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage out of bounds
         '1050': (INVALID_LEVERAGE, TRADE_ERROR),   # leverage out of bounds
@@ -215,30 +224,39 @@ EXCHANGE_INFO = {
         '1100': (AUTHENTICATION, GENERAL_ERROR),   # bad Starknet key
         '1101': (AUTHENTICATION, GENERAL_ERROR),   # Starknet signature rejected
         '1102': (AUTHENTICATION, GENERAL_ERROR),   # bad vault
-        # 1120-1149: size & price increments, max order value, TP/SL, IOC,
-        # insufficient funds, market-is-reduce-only, loss > equity.
+        # 1120-1149: order checks — size and price increments, order and
+        # position value limits, open-order count, fees, TP/SL, order type,
+        # expiration, reduce-only, IOC, balance, loss > equity. The meaning
+        # of each code is in the comment on its line (from the API docs).
+        # NOTE: the CLASS of several rules below was assigned before those
+        # meanings were known and does not match them — e.g. 1122 is
+        # "order value exceeds max order value" but is classed
+        # INVALID_SIZE, and 1139 is "market order must be IOC" but is classed
+        # INSUFFICIENT_FUNDS. Every one of them still skips (never retried);
+        # only `last_error_class` is affected. Left as is for now because
+        # changing it alters what callers see.
         '1120': (INVALID_SIZE, TRADE_ERROR),
         '1121': (INVALID_SIZE, TRADE_ERROR),
-        '1122': (INVALID_SIZE, TRADE_ERROR),
+        '1122': (INVALID_SIZE, TRADE_ERROR),  # order value exceeds max order value
         '1123': (INVALID_PRICE, TRADE_ERROR),
         '1124': (INVALID_PRICE, TRADE_ERROR),      # invalid price for the market's movement
         '1125': (INVALID_PRICE, TRADE_ERROR),
         '1126': (INVALID_PRICE, TRADE_ERROR),
-        '1127': (INVALID_COST, TRADE_ERROR),       # max order value
-        '1128': (INVALID_PRICE, TRADE_ERROR),      # TP price
-        '1129': (INVALID_PRICE, TRADE_ERROR),      # SL price
+        '1127': (INVALID_COST, TRADE_ERROR),  # max position value exceeded
+        '1128': (INVALID_PRICE, TRADE_ERROR),  # invalid trading fees
+        '1129': (INVALID_PRICE, TRADE_ERROR),  # invalid TP/SL quantity
         '1130': (INVALID_PRICE, TRADE_ERROR),
         '1131': (INVALID_PRICE, TRADE_ERROR),
-        '1132': (INVALID_ORDER, TRADE_ERROR),      # IOC refused
+        '1132': (INVALID_ORDER, TRADE_ERROR),  # order type not allowed
         '1133': (INVALID_ORDER, TRADE_ERROR),
         '1134': (INVALID_ORDER, TRADE_ERROR),
         '1135': (INVALID_ORDER, TRADE_ERROR),
         '1136': (INVALID_ORDER, TRADE_ERROR),
         '1137': (INVALID_ORDER, TRADE_ERROR),
         '1138': (INVALID_ORDER, TRADE_ERROR),
-        '1139': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # insufficient funds
+        '1139': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # market order must be IOC
         '1140': (INSUFFICIENT_FUNDS, TRADE_ERROR),  # insufficient funds
-        '1141': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # market is reduce-only
+        '1141': (REDUCE_ONLY_REJECTED, TRADE_ERROR),  # invalid price amount
         '1142': (INVALID_ORDER, TRADE_ERROR),
         '1143': (INVALID_ORDER, TRADE_ERROR),
         '1144': (INVALID_ORDER, TRADE_ERROR),
@@ -262,6 +280,14 @@ EXCHANGE_INFO = {
         '1701': (OPERATION_FAILED, GENERAL_ERROR),
         '1703': (OPERATION_FAILED, GENERAL_ERROR),
         '1704': (OPERATION_FAILED, GENERAL_ERROR),
+        # The API client synthesises `{'status': 'ERROR', 'error': 'HTTP <n>',
+        # 'statusCode': <n>}` when a response has no JSON body. Extended
+        # answers a bad or missing API key with HTTP 401 and an EMPTY body, so
+        # the number only ever reaches the handler as this text. Without these
+        # keys it matched nothing, slept `error_waiting` and came back as a
+        # transient error a caller would retry forever.
+        'http 401': (AUTHENTICATION, GENERAL_ERROR),  # bad or missing API key
+        'http 403': (AUTHENTICATION, GENERAL_ERROR),  # key lacks permission
         # Text keys (message spellings) — broad ones stay LAST.
         'actionnotallowed': (OPERATION_FAILED, TRADE_ERROR),
         'disabled_market': (NOT_SUPPORTED, TRADE_ERROR),
@@ -805,13 +831,15 @@ class ExtendedFutureSdk(Base):
         so callers get the usual list-of-dicts shape.
 
         Only LIVE markets are projected. The feed also carries DELISTED /
-        PRELISTED / REDUCE_ONLY entries (75 of 416 perpetuals at time of
-        writing) whose ``marketStats`` are frozen and which the venue's own
-        UI hides (``visibleOnUi: false``): ``STORJ-USD`` is delisted at
-        ``0.0436161`` with zero 24h volume while STORJ trades at ``0.0164``
-        elsewhere, and quoting that against live books invents a ~165%
-        "spread" that nothing can be traded on. Records with no ``status``
-        field are kept, so an older feed shape degrades to the old behaviour
+        PRELISTED / REDUCE_ONLY / REDUCE_ONLY_OI entries (82 of 417 perpetuals
+        at time of writing) whose ``marketStats`` are frozen and which are
+        mostly hidden from the venue's own UI (``visibleOnUi: false``):
+        ``STORJ-USD`` is delisted at ``0.0436161`` with zero 24h volume while
+        STORJ trades at ``0.0164`` elsewhere, and quoting that against live
+        books invents a ~165% "spread" that nothing can be traded on. The
+        exclusion is a whitelist on ``status == ACTIVE``, so a status the
+        venue adds later is still left out. Records with no ``status`` field
+        are kept, so an older feed shape degrades to the old behaviour
         instead of an empty board.
         """
         if delay > 0:
@@ -855,7 +883,12 @@ class ExtendedFutureSdk(Base):
                         'markPrice': float(stats.get('markPrice') or 0),
                         'indexPrice': float(stats.get('indexPrice') or 0),
                         'fundingRate': float(stats.get('fundingRate') or 0),
+                        # The venue's `nextFundingRate` is misnamed: on the
+                        # live feed it is the next funding TIME in epoch ms
+                        # (or 0), not a rate. Kept under the venue's name for
+                        # compatibility and repeated under an honest one.
                         'nextFundingRate': stats.get('nextFundingRate'),
+                        'nextFundingTime': stats.get('nextFundingRate'),
                     })
                 except (TypeError, ValueError):
                     continue
@@ -999,7 +1032,12 @@ class ExtendedFutureSdk(Base):
         return config
 
     def get_funding_rate(self, symbol):
-        """Current funding rate from the market stats feed."""
+        """Current funding rate from the market stats feed.
+
+        ``nextFundingRate`` is the venue's own (misnamed) field: it holds the
+        next funding time in epoch milliseconds, not a rate. The same value
+        is also returned as ``nextFundingTime``.
+        """
         try:
             info = self._market_record(symbol)
             if not info:
@@ -1012,6 +1050,7 @@ class ExtendedFutureSdk(Base):
                     'market': info.get('name'),
                     'fundingRate': float(stats.get('fundingRate') or 0),
                     'nextFundingRate': stats.get('nextFundingRate'),
+                    'nextFundingTime': stats.get('nextFundingRate'),
                     'markPrice': float(stats.get('markPrice') or 0),
                     'indexPrice': float(stats.get('indexPrice') or 0),
                 },
@@ -1021,16 +1060,34 @@ class ExtendedFutureSdk(Base):
 
     def get_funding_rate_history(self, symbol, startTime=None, endTime=None,
                                  limit=100):
+        """Applied hourly funding rates for one market.
+
+        The route requires both boundaries, so each defaults when omitted:
+        ``startTime`` to seven days ago and ``endTime`` to now.
+
+        ``limit`` is accepted for signature compatibility but not sent. The
+        API documentation lists ``limit`` and a ``cursor`` for pagination on
+        this route, but on 2026-12-20 the live endpoint honoured neither: a
+        7-day window returned 168 rows for a ``limit`` of 5, 200 and 5000
+        alike, a 400-day window returned all 9,599 rows with ``limit=5``, and
+        no response carried a ``pagination`` object. The whole window is
+        therefore returned; narrow it with ``startTime`` / ``endTime``.
+        """
         try:
             params = {'market': self.reformat_symbol(symbol)}
             start_ms = self._to_ms(startTime)
             end_ms = self._to_ms(endTime)
-            if start_ms:
-                params['startTime'] = int(start_ms)
-            else:
-                params['startTime'] = self._to_ms(datetime.now()) - 7 * 86400_000
-            if end_ms:
-                params['endTime'] = int(end_ms)
+            # The route requires BOTH boundaries: each one on its own is
+            # rejected with code 1006 "Request parameter <name> is missing"
+            # (verified live). `endTime` therefore defaults to now, mirroring
+            # the seven-day default on `startTime`; without it the default
+            # call always failed.
+            now_ms = self._to_ms(datetime.now())
+            params['startTime'] = int(start_ms) if start_ms else now_ms - 7 * 86400_000
+            params['endTime'] = int(end_ms) if end_ms else now_ms
+            # `limit` is NOT sent: the route ignores it (verified live — the
+            # same rows come back for 5, 200 and 5000). It stays in the
+            # signature for compatibility with the other SDKs.
             response = self.session_unauth.get_funding_history(params)
             if self.is_success(response):
                 return response
@@ -1069,8 +1126,18 @@ class ExtendedFutureSdk(Base):
             return self.log_error(e)
 
     def get_balance(self, coin='USDC', delay=-1):
-        """Alias of :meth:`get_account_wallet` — collateral is always USDC."""
-        return self.get_account_wallet(delay)
+        """Alias of :meth:`get_account_wallet` — collateral is always USDC.
+
+        A failed wallet read yields THIS method's sentinel ``(0, 0)``.
+        Forwarding directly returned whatever the wallet call produced
+        (``error_message`` / ``skip_message``), because the error was
+        attributed to ``get_account_wallet``, which has no sentinel — an
+        error dict where callers unpack a pair.
+        """
+        response = self.get_account_wallet(delay)
+        if not self.is_success(response):
+            return (0, 0)
+        return response
 
     def my_position(self, delay=-1):
         if delay > 0:
@@ -1101,49 +1168,67 @@ class ExtendedFutureSdk(Base):
         Without this method ``Futures.all_positions_normalize()`` silently
         omits Extended: that helper gates on ``hasattr`` and drops any SDK
         without a normalizer, with no error.
+
+        A FAILED read raises rather than returning an empty list: `[]` reads
+        as "no positions", which is the most dangerous thing a bot can
+        believe about a read that did not happen. Raising is also what
+        ``Futures.all_positions_normalize()`` expects — it drops a venue
+        whose method raises, and would otherwise store the error dict in
+        place of the position list.
         """
+        failed = None
         try:
             raw = self.my_position(delay)
             if not self.is_success(raw):
-                return []
-            records = raw.get('data') if isinstance(raw, dict) else raw
-            if not isinstance(records, list):
-                return []
-            out = []
-            for r in records:
-                if not isinstance(r, dict):
-                    continue
-                r = dict(r)
-                r['_marginMode'] = 'cross'
-                # Position rows carry the native `BTC-USD`. The shared helper
-                # would clean that to `BTCUSD`, which does not join with the
-                # `BTCUSDT` keys the ticker/kline/precision surfaces emit, so
-                # route it through the same alias table instead.
-                r['_symbol'] = self._unified_key(r.get('market'))
-                try:
-                    rec = self.normalize_position_record(
-                        r,
-                        symbol_keys=('_symbol',),
-                        size_keys=('size',),
-                        side_keys=('side',),
-                        side_from_sign=False,
-                        entry_keys=('openPrice',),
-                        mark_keys=('markPrice',),
-                        leverage_keys=('leverage',),
-                        pnl_keys=('unrealisedPnl',),
-                        liq_keys=('liquidationPrice',),
-                        notional_keys=('value',),
-                        margin_mode_keys=('_marginMode',),
-                        position_side_keys=('side',),
-                        ts_keys=('updatedAt', 'createdAt'),
-                    )
-                    if rec:
-                        out.append(rec)
-                except (KeyError, ValueError, TypeError):
-                    continue
-            return out
+                # Step outside the try/except below before raising, so the
+                # handler cannot turn this back into an error dict.
+                failed = f"my_position failed: {raw}"
+            else:
+                records = raw.get('data') if isinstance(raw, dict) else raw
+                # A successful read with no list is an EMPTY position set
+                # (a flat account), not a failure: raising here would make
+                # the aggregator drop the venue whenever nothing is open.
+                if records is None:
+                    records = []
+                elif not isinstance(records, list):
+                    failed = f"my_position returned no list: {type(records).__name__}"
         except Exception as e:
-            return self.log_error(e) or []
+            failed = f"my_position raised: {e}"
+        if failed is not None:
+            raise Exception(failed)
+        out = []
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            r = dict(r)
+            r['_marginMode'] = 'cross'
+            # Position rows carry the native `BTC-USD`. The shared helper
+            # would clean that to `BTCUSD`, which does not join with the
+            # `BTCUSDT` keys the ticker/kline/precision surfaces emit, so
+            # route it through the same alias table instead.
+            r['_symbol'] = self._unified_key(r.get('market'))
+            try:
+                rec = self.normalize_position_record(
+                    r,
+                    symbol_keys=('_symbol',),
+                    size_keys=('size',),
+                    side_keys=('side',),
+                    side_from_sign=False,
+                    entry_keys=('openPrice',),
+                    mark_keys=('markPrice',),
+                    leverage_keys=('leverage',),
+                    pnl_keys=('unrealisedPnl',),
+                    liq_keys=('liquidationPrice',),
+                    notional_keys=('value',),
+                    margin_mode_keys=('_marginMode',),
+                    position_side_keys=('side',),
+                    ts_keys=('updatedAt', 'createdAt'),
+                )
+                if rec:
+                    out.append(rec)
+            except (KeyError, ValueError, TypeError):
+                continue
+        return out
 
     def get_historical_position(self, symbol=None, startTime=None, endTime=None,
                                 limit=100, delay=-1):

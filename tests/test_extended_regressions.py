@@ -692,13 +692,17 @@ def test_unauthorised_calls_return_sentinels_and_never_raise():
           get_leverage=_UNAUTHORIZED, get_account_info=_UNAUTHORIZED,
           get_order=_UNAUTHORIZED, get_user_trades=_UNAUTHORIZED)
 
-    for result in (sdk.get_account_wallet(), sdk.get_balance(), sdk.my_position(),
+    # A bad key is permanent: every dict-returning method SKIPs (never
+    # retried) rather than backing off and hammering a dead credential.
+    for result in (sdk.get_account_wallet(), sdk.my_position(),
                    sdk.get_pending_orders('BTCUSDT'), sdk.get_order('BTCUSDT', '1'),
                    sdk.cancel_order('BTCUSDT', '1'),
                    sdk.cancel_orders('BTCUSDT', '1'),
                    sdk.cancel_all_orders(), sdk.set_leverage('BTCUSDT', 2),
                    sdk.get_leverage('BTCUSDT'), sdk.get_historical_position()):
-        assert result == sdk.error_message, result
+        assert result == sdk.skip_message, result
+    # The numeric sentinel keeps its shape.
+    assert sdk.get_balance() == (0, 0)
 
 
 def test_empty_wallet_is_not_an_error():
@@ -947,10 +951,23 @@ def test_position_symbols_join_with_the_unified_ticker_symbols():
     assert rows['KNOTUSDT']['contracts'] == 5.0   # native is `kNOT-USD`
 
 
-def test_position_normalize_degrades_to_empty_list():
+def test_position_normalize_failed_read_raises():
+    """A failed position read RAISES rather than returning ``[]``.
+
+    ``[]`` reads as "no positions" — the most dangerous thing a bot can
+    believe about a read that did not happen. Raising is also what
+    ``Futures.all_positions_normalize()`` expects: it drops a venue whose
+    method raises, and would otherwise store the error dict in place of the
+    position list.
+    """
     sdk = _sdk()
     _stub(sdk.session_auth, get_positions=_UNAUTHORIZED)
-    assert sdk.my_position_normalize(0) == []
+    with pytest.raises(Exception):
+        sdk.my_position_normalize(0)
+
+
+def test_position_normalize_degrades_to_empty_list():
+    sdk = _sdk()
     _stub(sdk.session_auth, get_positions={'status': 'OK'})
     assert sdk.my_position_normalize(0) == []
     _stub(sdk.session_auth, get_positions={'status': 'OK', 'data': ['junk', 7]})

@@ -4,6 +4,14 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-20
+
+### Changed
+
+- **`open_buy_skip_existing` / `open_sell_skip_existing` behave the same on every spot SDK.** Three differences between venues were removed. First, Binance, Coinbase and Bithumb compared a caller-supplied price against resting orders *before* rounding it to the venue's precision, so a price such as `44000.123456` with two decimals never matched the resting order at `44000.12` and the method cancelled and re-placed on every call; they now round first, like the other venues. Second, Aster, Backpack, Bitfinex, LBank and CoinW passed the order price as the skip price to `cancel_side_orders`, which kept one order resting at that price; they now pass `0`, like the other venues, so the cancel step clears every order on the side before the new one is placed. **Behaviour change on those five:** when two or more orders rest at your price, they are now cancelled and replaced rather than kept. Third, Backpack and Bitfinex made a single attempt and returned `error_message` on a transient failure; they now retry, like the other venues.
+
+- **Extended futures: an unauthorised call now returns the skip sentinel, and a failed position read raises.** A bad API key is permanent, so every dict-returning method skips (never sleeps and retries a dead credential); `get_balance` keeps its numeric `(0, 0)` sentinel. `my_position_normalize` raises when the position read *fails*, because `Futures.all_positions_normalize()` drops a venue whose method raises but would otherwise store the error in place of the position list — and an error dict or an empty list must never read as "no positions". A *successful* read with no positions still returns `[]`, so a flat account does not make the venue disappear.
+
 ## [0.3.9] — 2026-12-18
 
 ### Changed

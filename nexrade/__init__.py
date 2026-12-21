@@ -89,6 +89,7 @@ from nexrade.sdk.spot._coinmarketcap import CoinmarketCapSDK
 from nexrade.sdk.spot._dexscreener   import DexscreenerSDK
 from nexrade.sdk.spot._coinpaprika   import CoinpaprikaSDK
 from nexrade.sdk.spot._dia           import DiaSDK
+from nexrade.sdk.spot._geckoterminal import GeckoterminalSDK
 
 if TYPE_CHECKING:
     # Type-checker-only imports — keep public API discoverable for IDEs
@@ -101,6 +102,7 @@ CoinMarketCap = CoinmarketCapSDK  # nexrade.CoinMarketCap({...})
 DexScreener   = DexscreenerSDK    # nexrade.DexScreener({...})
 CoinPaprika   = CoinpaprikaSDK    # nexrade.CoinPaprika({...})
 DIA           = DiaSDK            # nexrade.DIA({...})
+GeckoTerminal = GeckoterminalSDK  # nexrade.GeckoTerminal({...})
 
 __version__ = '0.4.0'
 
@@ -264,6 +266,7 @@ __all__ = [
     'DexScreener',
     'CoinPaprika',
     'DIA',
+    'GeckoTerminal',
     'CoingeckoSDK',
     'CoinmarketCapSDK',
     'DexscreenerSDK',

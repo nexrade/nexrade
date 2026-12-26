@@ -563,6 +563,33 @@ self._user_key(''),
 
     def cancel_orders(self, symbol, order_ids=[], client_oids=[]):
         try:
+            if not isinstance(symbol, str) or not symbol.strip() or symbol != symbol.strip():
+                raise ValueError('symbol is required')
+            # Validate both lists before sending any cancellation.
+            orders, clients = [], []
+            for values, targets in ((order_ids, orders), (client_oids, clients)):
+                if values is None:
+                    continue
+                if not isinstance(values, (list, tuple)):
+                    values = [values]
+                for oid in values:
+                    if type(oid) is int and oid > 0:
+                        oid = str(oid)
+                    if (not isinstance(oid, str) or not oid.strip() or oid != oid.strip()
+                            or oid in ('.', '..') or any(c in oid for c in '/?#\\')):
+                        raise ValueError('invalid cancellation ID')
+                    targets.append(oid)
+            if clients:
+                return self.unsupported_method('cancel_orders(client_oids)')
+            if orders:
+                results = []
+                for oid in orders:
+                    result = self.cancel_order(symbol, oid)
+                    if result in (self.error_message, self.skip_message) or not self.is_success(result):
+                        return result
+                    results.append(result)
+                return results
+
             params = {'market_id': self.reformat_symbol(symbol)}
             response = self.session_auth.cancel_orders(params)
             if isinstance(response, list):

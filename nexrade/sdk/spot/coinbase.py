@@ -873,22 +873,40 @@ self._user_key(''),
     def cancel_orders(self, symbol: str, order_ids: list = None, client_oids: list = None) -> Dict:
         """Cancel multiple orders"""
         try:
-            re_symbol = self.reformat_symbol(symbol)
-            params = {'product_id': re_symbol}
-            
-            if order_ids:
-                for order_id in order_ids:
-                    response = self.session_auth.cancel_order(order_id)
-                    if not self.is_success(response):
-                        raise Exception(response)
-            else:
-                response = self.session_auth.cancel_all(params)
-                
+            if not isinstance(symbol, str) or not symbol.strip() or symbol != symbol.strip():
+                raise ValueError('symbol is required')
+            # Validate both lists before sending any cancellation.
+            orders, clients = [], []
+            for values, targets in ((order_ids, orders), (client_oids, clients)):
+                if values is None:
+                    continue
+                if not isinstance(values, (list, tuple)):
+                    values = [values]
+                for oid in values:
+                    if type(oid) is int and oid > 0:
+                        oid = str(oid)
+                    if (not isinstance(oid, str) or not oid.strip() or oid != oid.strip()
+                            or oid in ('.', '..') or any(c in oid for c in '/?#\\')):
+                        raise ValueError('invalid cancellation ID')
+                    targets.append(oid)
+            if any(not re.fullmatch(r'[A-Za-z0-9_-]+', oid) for oid in orders):
+                raise ValueError('invalid order ID in URL path')
+            if clients:
+                return self.unsupported_method('cancel_orders(client_oids)')
+            if orders:
+                for oid in orders:
+                    result = self.cancel_order(symbol, oid)
+                    if result in (self.error_message, self.skip_message) or not self.is_success(result):
+                        return result
+                return result
+                return results[-1] if isinstance(results, list) else results
+
+            params = {'product_id': self.reformat_symbol(symbol)}
+            response = self.session_auth.cancel_all(params)
             if self.is_success(response):
                 return response
-                
             raise Exception(response)
-            
+
         except Exception as e:
             current_function = inspect.currentframe().f_code.co_name
             return self.log_error(e)

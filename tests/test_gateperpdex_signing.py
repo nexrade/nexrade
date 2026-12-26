@@ -39,7 +39,12 @@ import hmac
 import json
 import time
 
+from unittest.mock import Mock
+
 import pytest
+
+from nexrade.sdk.future.aden import AdenFutureSdk
+from nexrade.sdk.future.gateperpdex import GateperpdexFutureSdk
 
 from nexrade.api.aden import AdenFutureApi
 from nexrade.api.gateperpdex import GateperpdexFutureApi
@@ -234,3 +239,109 @@ class TestParamsRouting:
             'https://') and '/positions/Q_USDT/leverage' in got['url'], got['url']
         assert 'leverage=10' in got['url']
         assert got['body'] is None
+
+@pytest.fixture(params=[AdenFutureSdk, GateperpdexFutureSdk])
+def dex_sdk(request, monkeypatch):
+    cls = request.param
+    monkeypatch.setattr(cls.__module__ + '.sleep', lambda seconds: None)
+    sdk = cls.__new__(cls)
+    sdk.error_message = {'msg': 'error'}
+    sdk.skip_message = {'msg': 'skip'}
+    sdk.order_max_attempts = 4
+    sdk.order_timeout_secs = 30
+    sdk.session_auth = Mock()
+    sdk.get_price = Mock(return_value=100)
+    sdk.log_error = Mock(return_value=sdk.error_message)
+    return sdk
+
+
+@pytest.mark.parametrize('action', ['open', 'close'])
+@pytest.mark.parametrize('kind', ['fill', 'limit'])
+@pytest.mark.parametrize('long', [True, False])
+def test_replacement_quantity(dex_sdk, action, kind, long):
+    sdk = dex_sdk
+    close = action == 'close'
+    buy = long != close
+    sdk.place_order = Mock(side_effect=[{'id': 1}, {'id': 2}, {'id': 3}])
+    done = {'id': 3, 'status': 'finished', 'finish_as': 'filled'}
+    sdk.get_order = Mock(side_effect=[
+        {'id': 1, 'status': 'finished', 'size': 10 if buy else -10, 'left': '6', 'finish_as': 'ioc'},
+        {'id': 2, 'status': 'finished', 'size': 6 if buy else -6, 'left': '2', 'finish_as': 'cancelled'},
+        done,
+    ])
+    kwargs = {'price': 100} if kind == 'limit' else {}
+    method = getattr(sdk, f'{action}_position_{kind}')
+    assert method('BTCUSDT', 10, 2, is_long=long, **kwargs) == done
+    assert [c.args[1] for c in sdk.place_order.call_args_list] == [10, 6, 2]
+    for c in sdk.place_order.call_args_list:
+        assert c.args[3:5] == ('buy' if buy else 'sell', close)
+    sdk.log_error.assert_not_called()
+
+
+@pytest.mark.parametrize('left', [None, 'bad', 'nan', 0, 11])
+def test_no_resubmit_with_unknown_remainder(dex_sdk, left):
+    sdk = dex_sdk
+    sdk.place_order = Mock(return_value={'id': 1})
+    sdk.get_order = Mock(return_value={'id': 1, 'status': 'finished', 'size': 10,
+                                       'left': left, 'finish_as': 'ioc'})
+    assert sdk.open_position_fill('BTCUSDT', 10, 2, True) == sdk.error_message
+    sdk.place_order.assert_called_once()
+
+
+def test_no_ambiguous_submit_or_unbounded_retry(dex_sdk, monkeypatch):
+    sdk = dex_sdk
+    sdk.place_order = Mock(return_value=sdk.error_message)
+    assert sdk.open_position_fill('BTCUSDT', 10, 2, True) == sdk.error_message
+    sdk.place_order.assert_called_once()
+    sdk.get_order = Mock(return_value=sdk.error_message)
+    assert sdk.loop_cancel('BTCUSDT', 1) == sdk.error_message
+    assert sdk.get_order.call_count == sdk.order_max_attempts
+    sdk.place_order.reset_mock()
+    monkeypatch.setattr(type(sdk).__module__ + '.monotonic', Mock(side_effect=[0, 31]))
+    assert sdk.open_position_limit('BTCUSDT', 10, 2, 100, True) == sdk.error_message
+    sdk.place_order.assert_not_called()
+    sdk.log_error.assert_not_called()
+
+
+def test_targeted_cancel_never_expands_scope(dex_sdk):
+    sdk = dex_sdk
+    api = sdk.session_auth
+    api.cancel_batch_orders.return_value = []
+    rows = [{'contract': 'BTC_USDT', 'size': '0.25', 'id': 1},
+            {'contract': 'BTC_USDT', 'size': '-0.25', 'id': 2},
+            {'contract': 'BTC_USDT', 'size': '1'}]
+    sdk.cancel_side_orders('BTCUSDT', side='SELL', all_order=rows)
+    api.cancel_batch_orders.assert_called_once_with(['2'])
+    api.reset_mock()
+    sdk.cancel_side_orders('BTCUSDT', all_order=rows[-1:])
+    for bad in ([None], ['ok', ''], [False], ['..'], [0]):
+        assert sdk.cancel_orders('BTCUSDT', bad) == sdk.skip_message
+    assert sdk.cancel_all_orders(' ') == sdk.skip_message
+    assert not api.mock_calls
+    sdk.cancel_orders('BTCUSDT', [12], 'client')
+    api.cancel_batch_orders.assert_called_once_with(['12', 't-client'])
+    api.cancel_all_orders.assert_not_called()
+
+
+def test_amend_requires_confirmed_side(dex_sdk):
+    sdk = dex_sdk
+    api = sdk.session_auth
+    for row in ({'label': 'NOT_FOUND'}, {}, {'id': 3, 'status': 'open', 'size': 4}):
+        api.get_order.return_value = row
+        assert sdk.modify_order('BTCUSDT', 101, 3, 1) in (sdk.error_message, sdk.skip_message)
+    api.amend_order.assert_not_called()
+    api.get_order.return_value = {'id': 1, 'status': 'open', 'size': '-4', 'text': 't-x'}
+    api.amend_order.return_value = {'id': 1}
+    sdk.modify_order('BTCUSDT', 101, 3, clientOid='t-x')
+    api.amend_order.assert_called_once_with({'order_id': 't-x', 'size': '-3', 'price': '101'})
+
+
+def test_balance_and_long_client_label(dex_sdk, monkeypatch):
+    sdk = dex_sdk
+    sdk.get_account_wallet = Mock(side_effect=[sdk.error_message, {'available': '0', 'total': '0'}])
+    assert sdk.get_balance() == (0, 0)
+    assert sdk.last_error_class == 'BalanceUnavailable'
+    assert sdk.get_balance() == (0, 0)
+    assert sdk.last_error_class == ''
+    monkeypatch.setattr(type(sdk).__module__ + '.common.random_digits', lambda n: 1234567890)
+    assert sdk.create_client_oid('A' * 35) == 't-' + 'A' * 18 + '1234567890'

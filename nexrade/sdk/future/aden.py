@@ -51,7 +51,8 @@ root_dir = Path(__file__).resolve().parents[3]  # project root
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
-from time import sleep
+from time import sleep, monotonic
+from math import isfinite
 from typing import Any, Dict
 import re
 import random
@@ -229,6 +230,111 @@ EXCHANGE_INFO = {
     # METHOD_NOT_ALLOWED (transport-level faults).
 }
 
+# Order safety helpers are kept inside this SDK. Never replay an ambiguous submit.
+def _order_valid_id(value):
+    if type(value) is int:
+        return value > 0
+    return (isinstance(value, str) and bool(value.strip()) and value == value.strip()
+            and value not in ('.', '..') and '%' not in value and not any(c in value for c in '/?#\\'))
+
+
+def _order_number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+        return n if isfinite(n) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _order_attempts(sdk):
+    """One time budget per order loop; HTTP calls retain their own timeout."""
+    timeout = _order_number(getattr(sdk, 'order_timeout_secs', 30))
+    count = getattr(sdk, 'order_max_attempts', 10)
+    if not timeout or timeout <= 0 or type(count) is not int or count < 1:
+        return
+    deadline = monotonic() + timeout
+    for _ in range(count):
+        if monotonic() >= deadline:
+            break
+        yield deadline
+
+
+def _order_submit(sdk, symbol, qty, side, reduce, precision, is_long, *, market=False, price=None, deadline=None):
+    """Retry unavailable quotes, not a create which may already have succeeded."""
+    quantity = _order_number(qty)
+    if (not quantity or quantity <= 0 or not isinstance(symbol, str) or not symbol.strip()
+            or str(side).lower() not in ('buy', 'sell')):
+        return sdk.skip_message
+    ask = bool(is_long) == bool(reduce)
+    for until in _order_attempts(sdk):
+        stop = until if deadline is None else min(until, deadline)
+        if monotonic() >= stop:
+            break
+        quote = _order_number(sdk.get_price(symbol, not ask if market else ask))
+        if quote and quote > 0:
+            if price is not None:
+                quote = common.compare_price(is_long, reduce, price, quote)
+            px = common.update_precision(float(quote), precision)
+            if monotonic() >= stop or not _order_number(px) or float(px) <= 0:
+                break
+            return sdk.place_order(symbol, qty, px, side, reduce,
+                                   'ioc' if market else 'post_only', 'market' if market else 'limit')
+        sleep(min(0.4, max(0, stop - monotonic())))
+    return sdk.error_message
+
+
+def _order_chase(sdk, symbol, qty, precision, is_long, close, *, fill, market=False, price=None):
+    """Only replace a confirmed terminal order, using its own unfilled contracts."""
+    side = 'buy' if bool(is_long) != close else 'sell'
+    remaining = _order_number(qty)
+    contract = sdk.reformat_symbol(symbol)
+    if not remaining or remaining <= 0:
+        return sdk.skip_message
+    oid = None
+    for stop in _order_attempts(sdk):
+        if oid is None:
+            placed = _order_submit(sdk, symbol, remaining, side, close, precision, is_long,
+                                   market=market, price=price, deadline=stop)
+            if placed == sdk.skip_message:
+                return placed
+            if not isinstance(placed, dict) or not _order_valid_id(placed.get('id')):
+                return sdk.error_message
+            oid = placed['id']
+            price = None
+        sleep(min((0.05 if close else 0.09) if fill else 1, max(0, stop - monotonic())))
+        if monotonic() >= stop:
+            break
+        order = sdk.get_order(symbol, oid, delay=0)
+        if order == sdk.skip_message:
+            return order
+        if order == sdk.error_message or not isinstance(order, dict) or not sdk.is_success(order):
+            continue
+        if (str(order.get('id')) != str(oid)
+                or order.get('contract', contract) != contract):
+            return sdk.error_message
+        state = sdk.order_state(order)
+        if state == 'filled' or (state == 'open' and not fill):
+            return order
+        if state == 'gone':
+            left = _order_number(order.get('left'))
+            size = _order_number(order.get('size'))
+            if (str(order.get('finish_as', '')).lower() not in ('cancelled', 'ioc', 'poc')
+                    or left is None or size is None or abs(size) != remaining
+                    or (size > 0) != (side == 'buy') or not 0 < abs(left) <= remaining):
+                return sdk.error_message
+            remaining, oid = abs(left), None
+        elif state == 'open' and not market and monotonic() < stop:
+            quote = _order_number(sdk.get_price(symbol, bool(is_long) == close))
+            if quote and quote > 0 and quote != _order_number(order.get('price')) and monotonic() < stop:
+                # Price only: never restore a partially filled order's original size.
+                result = sdk.modify_order(symbol, common.float_to_str(quote), None, oid)
+                if result in (sdk.skip_message, sdk.error_message):
+                    return result
+    return sdk.error_message
+
+
 class AdenFutureSdk(Base):
     """Aden DEX USDT-margined perpetual futures.
 
@@ -301,6 +407,8 @@ class AdenFutureSdk(Base):
         # (POST /dual_mode). Tracked here so the position helpers pick the
         # /dual_comp family and send dual_side/auto_size.
         self.is_hedge_mode = config.get('is_hedge_mode', False)
+        self.order_max_attempts = config.get('order_max_attempts', 10)
+        self.order_timeout_secs = config.get('order_timeout_secs', 30)
         if self.create_symbol_details:
             self.load_symbols()
 
@@ -457,7 +565,7 @@ class AdenFutureSdk(Base):
         random_suffix = str(common.random_digits(10))
         label = name_strategy if is_custom else symbol
         cleaned = re.sub(r'[^0-9a-zA-Z_.-]', '', str(label))
-        return f"t-{cleaned}{random_suffix}"[:30]
+        return f"t-{cleaned[:18]}{random_suffix}"
 
     # ------------------------------------------------------------------
     # Market data
@@ -1035,15 +1143,20 @@ class AdenFutureSdk(Base):
             return self.log_error(e)
 
     def get_balance(self, coin='USDT', delay=-1):
-        """``(available, total)`` for the perp account. ``(0, 0)`` on error."""
+        """Keep the (available, total) tuple. Check last_error_class for a failed read."""
+        self.last_error_class, self.last_error_types = '', []
         try:
             wallet = self.get_account_wallet(delay)
-            if not self.is_success(wallet) or not isinstance(wallet, dict):
-                return 0, 0
-            return float(wallet.get('available') or 0), float(wallet.get('total') or 0)
+            if isinstance(wallet, dict) and self.is_success(wallet):
+                available = _order_number(wallet.get('available'))
+                total = _order_number(wallet.get('total'))
+                if available is not None and total is not None:
+                    return available, total
         except Exception as e:
             self.log_error(e)
-            return 0, 0
+        if not self.last_error_class:
+            self.last_error_class = 'BalanceUnavailable'
+        return 0, 0
 
     def my_position(self, delay=-1):
         """All positions (bare list of ``Position``).
@@ -1464,7 +1577,7 @@ class AdenFutureSdk(Base):
         """Cancel one order by numeric id or ``text`` client oid."""
         try:
             oid = orderId if orderId is not None else clientOid
-            if oid is None:
+            if not _order_valid_id(oid):
                 raise Exception("Null Id and Oid")
             response = self.session_auth.cancel_order({'order_id': str(oid)})
             if self.is_success(response):
@@ -1475,16 +1588,13 @@ class AdenFutureSdk(Base):
 
     @staticmethod
     def _as_id_list(value):
-        """Normalise an id argument that may be a single id or a collection.
-
-        Callers pass both forms across the SDK family (Bybit hands a scalar,
-        Gate a list), so this keeps :meth:`cancel_orders` usable from either.
-        """
-        if value is None or value == '' or value == []:
+        """Validate the whole batch. None means omitted; a bad entry invalidates it."""
+        if value is None:
             return []
-        if isinstance(value, (list, tuple, set)):
-            return [v for v in value if v is not None and v != '']
-        return [value]
+        items = value if isinstance(value, (list, tuple, set)) else [value]
+        if not all(_order_valid_id(item) for item in items):
+            return None
+        return [str(item) for item in items]
 
     def cancel_orders(self, symbol, orderId=None, clientOid=None):
         """Cancel orders for one contract.
@@ -1497,9 +1607,11 @@ class AdenFutureSdk(Base):
         Each id argument may be a single value or a collection.
         """
         try:
-            ids = [str(i) for i in self._as_id_list(orderId)]
-            ids += [o if str(o).startswith('t-') else f"t-{o}"
-                    for o in self._as_id_list(clientOid)]
+            ids = self._as_id_list(orderId)
+            clients = self._as_id_list(clientOid)
+            if ids is None or clients is None or not isinstance(symbol, str) or not symbol.strip():
+                return self.skip_message
+            ids.extend(o if o.startswith('t-') else f't-{o}' for o in clients)
             if ids:
                 response = self.session_auth.cancel_batch_orders(ids)
             else:
@@ -1519,7 +1631,9 @@ class AdenFutureSdk(Base):
         """
         try:
             params = {}
-            if contract:
+            if contract is not None:
+                if not isinstance(contract, str) or not contract.strip():
+                    return self.skip_message
                 params['contract'] = self.reformat_symbol(contract)
             response = self.session_auth.cancel_all_orders(params)
             if self.is_success(response):
@@ -1547,20 +1661,26 @@ class AdenFutureSdk(Base):
             if oid is None:
                 raise Exception("Null Id and Oid")
 
-            sign = 1
+            if not _order_valid_id(oid):
+                return self.skip_message
             current = self.session_auth.get_order({'order_id': str(oid)})
-            if self.is_success(current) and isinstance(current, dict):
-                try:
-                    sign = -1 if float(current.get('size', 0)) < 0 else 1
-                except (TypeError, ValueError):
-                    sign = 1
+            if not isinstance(current, dict) or not self.is_success(current):
+                return self.error_message
+            size = _order_number(current.get('size'))
+            # A text lookup returns the numeric exchange ID plus the client text.
+            identifier = current.get('text') if clientOid is not None and orderId is None else current.get('id')
+            if (not size or str(identifier) != str(oid)
+                    or current.get('contract', self.reformat_symbol(symbol)) != self.reformat_symbol(symbol)
+                    or self.order_state(current) != 'open'):
+                return self.skip_message
+            sign = -1 if size < 0 else 1
 
             params = {'order_id': str(oid)}
             if newSize is not None:
-                try:
-                    magnitude = abs(float(newSize))
-                except (TypeError, ValueError):
+                magnitude = _order_number(newSize)
+                if not magnitude:
                     return self.skip_message
+                magnitude = abs(magnitude)
                 # Only a fractional newSize needs the contract metadata — same
                 # cheap-path reasoning as place_order.
                 whole = int(magnitude)
@@ -1606,63 +1726,25 @@ class AdenFutureSdk(Base):
 
     def open_position_limit(self, symbol, qty, price_precision, price, is_long):
         """Place a post-only limit order to OPEN and wait for it to be accepted."""
-        side = "buy" if is_long else "sell"
-        reduce = False
-        placeOrder = self.loop_order_limit(symbol, qty, side, reduce,
-                                           price_precision, is_long, price)
-        orderStatus = self.error_message
-        while True:
-            if placeOrder == self.skip_message or not isinstance(placeOrder, dict) \
-                    or 'id' not in placeOrder:
-                break
-            sleep(1)
-            orderStatus = self.get_order(symbol, placeOrder['id'])
-            if self.is_success(orderStatus):
-                state = self.order_state(orderStatus)
-                if state in ('open', 'filled'):
-                    break
-                elif state == 'gone':
-                    placeOrder = self.loop_order_limit(
-                        symbol, qty, side, reduce, price_precision, is_long, None)
-        return orderStatus
+        try:
+            return _order_chase(self, symbol, qty, price_precision, is_long, False, fill=False, price=price)
+        except Exception as e:
+            return self.log_error(e)
 
     def close_position_limit(self, symbol, qty, price_precision, price, is_long):
         """Place a post-only reduce-only limit order to CLOSE and wait."""
-        side = "sell" if is_long else "buy"
-        reduce = True
-        placeOrder = self.loop_order_limit(symbol, qty, side, reduce,
-                                           price_precision, is_long, price)
-        orderStatus = self.error_message
-        while True:
-            if placeOrder == self.skip_message:
-                break
-            sleep(1)
-            if self.is_success(placeOrder) and isinstance(placeOrder, dict):
-                orderStatus = self.get_order(symbol, placeOrder['id'])
-                if self.is_success(orderStatus):
-                    state = self.order_state(orderStatus)
-                    if state in ('open', 'filled'):
-                        break
-                    elif state == 'gone':
-                        placeOrder = self.loop_order_limit(
-                            symbol, qty, side, reduce, price_precision, is_long, None)
-        return orderStatus
+        try:
+            return _order_chase(self, symbol, qty, price_precision, is_long, True, fill=False, price=price)
+        except Exception as e:
+            return self.log_error(e)
 
     def loop_order_limit(self, symbol: str, qty: float, side: str, reduce: bool,
                          price_precision: int, is_long: bool, temp_price=None):
         """Retry a post-only limit order, re-pricing from the book each pass."""
-        placeOrder = self.error_message
-        currentPrice = 0
-        while placeOrder == self.error_message:
-            currentPrice = self.get_price(symbol, reduce if is_long else not reduce)
-            if currentPrice == 0:
-                sleep(0.5)
-                continue
-            currentPrice = common.compare_price(is_long, reduce, temp_price, currentPrice)
-            currentPrice = common.update_precision(float(currentPrice), price_precision)
-            placeOrder = self.place_order(symbol, qty, currentPrice, side, reduce)
-            sleep(1)
-        return placeOrder
+        try:
+            return _order_submit(self, symbol, qty, side, reduce, price_precision, is_long, price=temp_price)
+        except Exception as e:
+            return self.log_error(e)
 
     def loop_order_fill(self, symbol: str, qty: float, side: str, reduce: bool,
                         price_precision: int, is_long: bool, is_market=True):
@@ -1671,122 +1753,50 @@ class AdenFutureSdk(Base):
         ``is_market=True`` crosses the spread and sends ``price="0"`` with
         ``tif="ioc"`` — Aden's market order. Otherwise it is a post-only limit.
         """
-        placeOrder = self.error_message
-        currentPrice = 0
-        time_in_force = 'post_only'
-        is_ask = reduce if is_long else not reduce
-        orderType = 'limit'
-        if is_market:
-            is_ask = not is_ask
-            time_in_force = 'ioc'
-            orderType = 'market'
-        while placeOrder == self.error_message:
-            currentPrice = self.get_price(symbol, is_ask)
-            if currentPrice == 0:
-                sleep(0.4)
-                continue
-            currentPrice = common.update_precision(float(currentPrice), price_precision)
-            placeOrder = self.place_order(symbol, qty, currentPrice, side, reduce,
-                                          time_in_force, orderType)
-            if placeOrder == self.skip_message:
-                return placeOrder
-            if not self.is_success(placeOrder):
-                placeOrder = self.error_message
-            sleep(0.09)
-        return placeOrder
+        try:
+            return _order_submit(self, symbol, qty, side, reduce, price_precision, is_long, market=is_market)
+        except Exception as e:
+            return self.log_error(e)
 
     def open_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         """Open and chase to a fill, amending price while the order rests."""
-        side = "buy" if is_long else "sell"
-        reduce = False
-        placeOrder = self.loop_order_fill(symbol, qty, side, reduce,
-                                          price_precision, is_long, is_market)
-        orderStatus = self.error_message
-        is_ask = reduce if is_long else not reduce
-        is_ask = not is_ask if is_market else is_ask
-        while True:
-            sleep(0.09)
-            if placeOrder == self.skip_message:
-                return self.skip_message
-            if not isinstance(placeOrder, dict) or 'id' not in placeOrder:
-                return self.error_message
-            orderStatus = self.get_order(symbol, placeOrder['id'])
-            if self.is_success(orderStatus):
-                state = self.order_state(orderStatus)
-                if state == 'filled':
-                    return orderStatus
-                elif state == 'gone':
-                    placeOrder = self.loop_order_fill(
-                        symbol, qty, side, reduce, price_precision, is_long, is_market)
-                    continue
-                tempPrice = self.get_price(symbol, is_ask)
-                if tempPrice == 0:
-                    sleep(0.05)
-                    continue
-                try:
-                    if float(tempPrice) != float(orderStatus.get('price', 0)):
-                        replaceOrder = self.modify_order(
-                            symbol, common.float_to_str(tempPrice),
-                            common.float_to_str(qty), placeOrder['id'], None,
-                            str(common.random_digits(5)))
-                        if replaceOrder == self.skip_message:
-                            return orderStatus
-                except (TypeError, ValueError):
-                    continue
+        try:
+            return _order_chase(self, symbol, qty, price_precision, is_long, False, fill=True, market=is_market)
+        except Exception as e:
+            return self.log_error(e)
 
     def close_position_fill(self, symbol, qty, price_precision, is_long, is_market=True):
         """Close and chase to a fill, amending price while the order rests."""
-        side = "sell" if is_long else "buy"
-        reduce = True
-        placeOrder = self.loop_order_fill(symbol, qty, side, reduce,
-                                          price_precision, is_long, is_market)
-        orderStatus = self.error_message
-        is_ask = reduce if is_long else not reduce
-        is_ask = not is_ask if is_market else is_ask
-        while True:
-            sleep(0.05)
-            if placeOrder == self.skip_message:
-                break
-            if not isinstance(placeOrder, dict) or 'id' not in placeOrder:
-                break
-            orderStatus = self.get_order(symbol, placeOrder['id'])
-            if self.is_success(orderStatus):
-                state = self.order_state(orderStatus)
-                if state == 'filled':
-                    break
-                elif state == 'gone':
-                    placeOrder = self.loop_order_fill(
-                        symbol, qty, side, reduce, price_precision, is_long, is_market)
-                    continue
-                tempPrice = self.get_price(symbol, is_ask)
-                if tempPrice == 0:
-                    sleep(0.4)
-                    continue
-                try:
-                    if float(tempPrice) != float(orderStatus.get('price', 0)):
-                        replaceOrder = self.modify_order(
-                            symbol, common.float_to_str(tempPrice),
-                            common.float_to_str(qty), placeOrder['id'], None,
-                            str(common.random_digits(5)))
-                        if replaceOrder == self.skip_message:
-                            return orderStatus
-                except (TypeError, ValueError):
-                    continue
-        return orderStatus
+        try:
+            return _order_chase(self, symbol, qty, price_precision, is_long, True, fill=True, market=is_market)
+        except Exception as e:
+            return self.log_error(e)
 
     def loop_cancel(self, symbol, orderid):
         """Cancel until the order is confirmed gone."""
-        cancel_status = self.error_message
-        while cancel_status == self.error_message:
-            order = self.get_order(symbol, orderid)
-            if self.is_success(order) and self.order_state(order) != 'open':
-                break
-            cancel_status = self.cancel_order(symbol, orderid)
-            if self.is_success(cancel_status):
-                break
-            if cancel_status == self.skip_message:
-                break
-            sleep(1)
+        try:
+            if not _order_valid_id(orderid):
+                return self.skip_message
+            for stop in _order_attempts(self):
+                status = self.get_order(symbol, orderid, delay=0)
+                if status == self.skip_message:
+                    return status
+                if isinstance(status, dict) and status != self.error_message and str(status.get('id')) != str(orderid):
+                    return self.error_message
+                state = self.order_state(status)
+                if state in ('gone', 'filled'):
+                    return None
+                if state == 'open' and monotonic() < stop:
+                    result = self.cancel_order(symbol, orderid)
+                    if result == self.skip_message:
+                        return result
+                    if (isinstance(result, dict) and str(result.get('id')) == str(orderid)
+                            and self.order_state(result) in ('gone', 'filled')):
+                        return None
+                sleep(min(1, max(0, stop - monotonic())))
+            return self.error_message
+        except Exception as e:
+            return self.log_error(e)
 
     def cancel_side_orders(self, symbol, reduce=False, side='BUY', orders_id=[],
                            skip_price=0, all_order={}):
@@ -1796,42 +1806,36 @@ class AdenFutureSdk(Base):
         the reduce flag from ``is_close``/``is_reduce_only``. ``all_order`` may
         be passed in to avoid a re-fetch; it must already be the order list.
         """
-        skipNewOrder = False
-        if all_order == {}:
-            all_order = self.get_pending_orders(symbol=symbol)
-        if not self.is_success(all_order):
-            sleep(0.5)
-            return skipNewOrder
-        if orders_id == [] or orders_id is None:
-            orders_id = []
-            re_symbol = self.reformat_symbol(symbol)
-            orders = all_order if isinstance(all_order, list) else []
-            for single_order in orders:
-                if not isinstance(single_order, dict):
-                    continue
-                if single_order.get('contract') != re_symbol:
-                    continue
-                try:
-                    order_size = int(float(single_order.get('size', 0)))
-                except (TypeError, ValueError):
-                    continue
-                order_side = 'BUY' if order_size > 0 else 'SELL'
-                if order_side != str(side).upper():
-                    continue
-                order_reduce = bool(single_order.get('is_close')
-                                    or single_order.get('is_reduce_only'))
-                if order_reduce != bool(reduce):
-                    continue
-                try:
-                    if skip_price and float(single_order.get('price', 0)) == float(skip_price):
+        try:
+            if not isinstance(symbol, str) or not symbol.strip():
+                return False
+            if orders_id is None or orders_id == []:
+                if all_order == {}:
+                    all_order = self.get_pending_orders(symbol=symbol)
+                if not isinstance(all_order, list):
+                    return False
+                targets = []
+                contract = self.reformat_symbol(symbol)
+                for order in all_order:
+                    if not isinstance(order, dict) or order.get('contract') != contract:
                         continue
-                except (TypeError, ValueError):
-                    pass
-                orders_id.append(single_order.get('id'))
-        if orders_id:
-            self.cancel_orders(symbol, orders_id)
-            sleep(0.5)
-        return skipNewOrder
+                    size = _order_number(order.get('size'))
+                    if not size or ('BUY' if size > 0 else 'SELL') != str(side).upper():
+                        continue
+                    if bool(order.get('is_close') or order.get('is_reduce_only')) != bool(reduce):
+                        continue
+                    if skip_price and _order_number(order.get('price')) == _order_number(skip_price):
+                        continue
+                    if _order_valid_id(order.get('id')):
+                        targets.append(order['id'])
+            else:
+                targets = self._as_id_list(orders_id)
+            if targets:
+                self.cancel_orders(symbol, targets)
+                sleep(0.5)
+        except Exception as e:
+            self.log_error(e)
+        return False
 
 
 if __name__ == "__main__":

@@ -840,7 +840,25 @@ self._user_key(''),
     def cancel_orders(self, symbol, order_ids=[], client_oids=[]):
         """Cancel multiple orders"""
         try:
-            order_id_list = [{'orderId': oid, 'symbol': symbol} for oid in order_ids]
+            if not isinstance(symbol, str) or not symbol.strip() or symbol != symbol.strip():
+                raise ValueError('symbol is required')
+            # Validate both lists before sending any cancellation.
+            orders, clients = [], []
+            for values, targets in ((order_ids, orders), (client_oids, clients)):
+                if values is None:
+                    continue
+                if not isinstance(values, (list, tuple)):
+                    values = [values]
+                for oid in values:
+                    if type(oid) is int and oid > 0:
+                        oid = str(oid)
+                    if (not isinstance(oid, str) or not oid.strip() or oid != oid.strip()
+                            or oid in ('.', '..') or any(c in oid for c in '/?#\\')):
+                        raise ValueError('invalid cancellation ID')
+                    targets.append(oid)
+            if clients:
+                return self.unsupported_method('cancel_orders(client_oids)')
+            order_id_list = [{'orderId': oid, 'symbol': symbol} for oid in orders]
             
             if not order_id_list:
                 # Cancel all open orders if no specific IDs provided

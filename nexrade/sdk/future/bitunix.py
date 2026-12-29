@@ -14,6 +14,7 @@ from datetime import datetime
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 from nexrade.sdk.base_future import BaseFuture
@@ -567,7 +568,21 @@ class BitunixFutureSdk(Base):
     def get_tickers_normalize(self, delay=-1):
         """Return all 24h tickers in the unified nexrade schema."""
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                try:
+                    quotes = self.session_unauth.get_funding_rate_batch({})
+                    if not self.is_success(quotes):
+                        return {}
+                    quotes = quotes.get('data')
+                    if not isinstance(quotes, list):
+                        return {}
+                    return {q['symbol']: q for q in quotes if isinstance(q, dict)
+                            and isinstance(q.get('symbol'), str) and q['symbol']}
+                except Exception:
+                    # A failed supplementary feed must not hide the ticker book.
+                    return {}
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = self.unwrap_tickers_response(raw, candidate_paths=[('data',)])
             normalized = []
             for r in records:
@@ -598,6 +613,10 @@ class BitunixFutureSdk(Base):
                     change_pct_keys=('priceChangePercent',),
                 )
                 if rec:
+                    q = funding.get(r.get('symbol'))
+                    if q:
+                        self._attach_ticker_funding(
+                            rec, q.get('fundingRate'), q.get('nextFundingTime'), q.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

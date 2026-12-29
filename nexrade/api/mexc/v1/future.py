@@ -137,6 +137,10 @@ class MexcFutureApi:
         page_size = params.pop('page_size', None)
         return self.public_request('GET', f'/contract/funding_rate/history', {'symbol':symbol,'page_num': page_num, 'page_size': page_size, **params})
 
+    def funding_rates(self):
+        """Current funding and settlement timestamps for all contracts."""
+        return self.public_request('GET', '/contract/funding_rate', {})
+
     def funding_rate(self, params=None):
         """Current funding rate for one contract. GET /contract/funding_rate/{symbol}."""
         params = dict(params or {})

@@ -258,8 +258,8 @@ class BitunixFutureApi:
                                    params)
 
     def get_funding_rate_batch(self, params):
-        """Funding for many contracts. GET /market/get_funding_rate_batch"""
-        return self.public_request('GET', self.PREFIX + '/market/get_funding_rate_batch',
+        """Funding for many contracts. GET /market/funding_rate/batch"""
+        return self.public_request('GET', self.PREFIX + '/market/funding_rate/batch',
                                    params)
 
     def get_position_tiers(self, params):

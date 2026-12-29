@@ -602,9 +602,21 @@ self._user_key(''), response, 30,
                 except Exception:
                     return []
 
-            raw, book_resp = run_parallel(
+            def _funding():
+                try:
+                    quotes = self.session_unauth.get_funding_rate({})
+                    if not isinstance(quotes, list):
+                        return {}
+                    return {q['symbol']: q for q in quotes if isinstance(q, dict)
+                            and isinstance(q.get('symbol'), str) and q['symbol']}
+                except Exception:
+                    # A failed supplementary feed must not hide the ticker book.
+                    return {}
+
+            raw, book_resp, funding = run_parallel(
                 lambda: self.get_tickers(delay),
                 _book,
+                _funding,
             )
             records = self.unwrap_tickers_response(raw)
             book = {
@@ -616,7 +628,12 @@ self._user_key(''), response, 30,
             for r in records:
                 sym = r.get('symbol')
                 merged = {**r, **book.get(sym, {})} if sym and book else r
-                normalized.append(self.normalize_ticker_record(merged))
+                rec = self.normalize_ticker_record(merged)
+                q = funding.get(r.get('symbol'))
+                if q:
+                    self._attach_ticker_funding(
+                        rec, q.get('lastFundingRate'), q.get('nextFundingTime'), q.get('markPrice'))
+                normalized.append(rec)
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

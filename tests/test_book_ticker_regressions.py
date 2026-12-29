@@ -46,6 +46,8 @@ from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
 from nexrade.sdk.future.apex import ApexFutureSdk
 from nexrade.sdk.future.extended import ExtendedFutureSdk
 from nexrade.sdk.future.ondoperps import OndoperpsFutureSdk
+from nexrade.sdk.future.bitunix import BitunixFutureSdk
+from nexrade.sdk.future.mexc import MexcFutureSdk
 from nexrade.sdk.future.gate import GateFutureSdk
 from nexrade.sdk.future.htx import HTXFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
@@ -595,3 +597,37 @@ def test_inline_ticker_funding(cls, rate, time, mark, monkeypatch):
     assert 'mark_price' not in normalized[1]
     for row in normalized[2:]:
         assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)
+
+
+@pytest.mark.parametrize('cls,method,rate,settle', [
+    (BinanceFutureSdk, 'get_funding_rate', 'lastFundingRate', 'nextFundingTime'),
+    (AsterFutureSdk, 'get_premium_index', 'lastFundingRate', 'nextFundingTime'),
+    (MexcFutureSdk, 'funding_rates', 'fundingRate', 'nextSettleTime'),
+    (WeexFutureSdk, 'get_premium_index', 'forecastFundingRate', 'nextFundingTime'),
+    (BitunixFutureSdk, 'get_funding_rate_batch', 'fundingRate', 'nextFundingTime'),
+    (ToobitFutureSdk, 'get_funding_rate', 'rate', 'nextFundingTime'),
+])
+def test_batch_funding_requires_native_match(cls, method, rate, settle, monkeypatch):
+    future = 4102444800000
+    suffix = '-SWAP-USDT' if cls is ToobitFutureSdk else '_USDT' if cls is MexcFutureSdk else 'USDT'
+    books = [{'symbol': s + suffix, 's': s + suffix, 'lastPrice': '42', 'c': '42',
+              'fundingRate': '0.99'} for s in ('BTC', 'ETH', 'OLD', 'BAD', 'MISS')]
+    quotes = [{'symbol': s + suffix, 'lastFundingRate': '0.9', 'nextCalculateTime': future,
+               rate: value, settle: str(ts), 'markPrice': '41.9'} for s, value, ts in [
+                   ('ETH', 0, future), ('OLD', '0.01', 1600000000000),
+                   ('BAD', None, future), ('BTC', '-0.001', future)]]
+    def payload(data):
+        return {'code': 0, 'success': True, 'data': data} if cls in (MexcFutureSdk, BitunixFutureSdk) else data
+    sdk = _stub(_sdk(cls), **{method: payload(quotes)})
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay: payload(books))
+    rows = sdk.get_tickers_normalize(0)
+    assert len(rows) == len(books)
+    assert rows[0]['funding_rate'] == -0.001
+    assert rows[0]['next_funding_time'] == future
+    assert rows[1]['funding_rate'] == 0
+    for row in rows[2:]:
+        assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)
+    _stub(sdk, **{method: ConnectionError('offline')})
+    assert sdk.get_tickers_normalize(0) == [
+        {k: v for k, v in r.items() if k not in ('funding_rate', 'next_funding_time', 'mark_price')}
+        for r in rows]

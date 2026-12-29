@@ -105,6 +105,7 @@ def _validate_schema(record: Dict[str, Any], exchange: str) -> None:
     funded_venues = {
         'kucoin', 'gate', 'bingx', 'bitget', 'blofin', 'htx',
         'bybit', 'hotcoin', 'whitebit', 'apex', 'extended', 'ondoperps',
+        'binance', 'aster', 'mexc', 'weex', 'bitunix', 'toobit',
     }
     if exchange.lower().removesuffix('futuresdk') in funded_venues and 'funding_rate' in record:
         record = record.copy()

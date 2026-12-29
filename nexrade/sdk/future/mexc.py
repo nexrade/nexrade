@@ -10,6 +10,7 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 import re
@@ -677,7 +678,21 @@ class MexcFutureSdk(Base):
                 Empty list on error.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                try:
+                    quotes = self.session_unauth.funding_rates()
+                    if not self.is_success(quotes):
+                        return {}
+                    quotes = quotes.get('data')
+                    if not isinstance(quotes, list):
+                        return {}
+                    return {q['symbol']: q for q in quotes if isinstance(q, dict)
+                            and isinstance(q.get('symbol'), str) and q['symbol']}
+                except Exception:
+                    # A failed supplementary feed must not hide the ticker book.
+                    return {}
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = self.unwrap_tickers_response(raw)
             normalized = []
             for r in records:
@@ -706,7 +721,7 @@ class MexcFutureSdk(Base):
                         rec['volume'] = quote_v / last_px
                 except (TypeError, ValueError, ZeroDivisionError):
                     pass
-                normalized.append(self.normalize_ticker_record(
+                ticker = self.normalize_ticker_record(
                     rec,
                     bid_keys=('bidPrice', 'bid1', 'bestBidPrice', 'bid'),
                     ask_keys=('askPrice', 'ask1', 'bestAskPrice', 'ask'),
@@ -718,7 +733,12 @@ class MexcFutureSdk(Base):
                     change_pct_keys=('priceChangePercent', 'changePct',
                                      'change_percent'),
                     ts_keys=('timestamp', 'ts', 't'),
-                ))
+                )
+                q = funding.get(r.get('symbol'))
+                if q:
+                    self._attach_ticker_funding(
+                        ticker, q.get('fundingRate'), q.get('nextSettleTime'))
+                normalized.append(ticker)
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []

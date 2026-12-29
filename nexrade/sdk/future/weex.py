@@ -828,9 +828,21 @@ class WeexFutureSdk(Base):
                 except Exception:
                     return []
 
-            raw, book_resp = run_parallel(
+            def _funding():
+                try:
+                    quotes = self.session_unauth.get_premium_index({})
+                    if not isinstance(quotes, list):
+                        return {}
+                    return {q['symbol']: q for q in quotes if isinstance(q, dict)
+                            and isinstance(q.get('symbol'), str) and q['symbol']}
+                except Exception:
+                    # A failed supplementary feed must not hide the ticker book.
+                    return {}
+
+            raw, book_resp, funding = run_parallel(
                 lambda: self.get_tickers(delay),
                 _book,
+                _funding,
             )
             records = unwrap_tickers_response(raw)
             book = {
@@ -849,6 +861,10 @@ class WeexFutureSdk(Base):
                 merged = {**r, **book.get(sym, {})} if sym and book else r
                 rec = normalize_ticker_record(merged)
                 if rec:
+                    q = funding.get(r.get('symbol'))
+                    if q:
+                        self._attach_ticker_funding(
+                            rec, q.get('forecastFundingRate'), q.get('nextFundingTime'), q.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

@@ -103,8 +103,12 @@ _NULL_FUNDING_PAYLOAD: Dict[str, Any] = {
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("payload,expected_rate,expected_next", [
-    # The regression: key present, value null.
-    (_NULL_FUNDING_PAYLOAD, 0.0, 0),
+    # The next cycle is null, but funding_time is still upcoming.
+    (_NULL_FUNDING_PAYLOAD, 0.0, 1791043200000),
+    ({'status': 'ok', 'data': {'funding_time': '1791043200000',
+                               'next_funding_time': '1791072000000'}}, 0.0, 1791043200000),
+    ({'status': 'ok', 'data': {'funding_time': '1791014400000',
+                               'next_funding_time': None}}, 0.0, 0),
     # Null rate as well as null next-funding.
     ({'status': 'ok', 'data': {'funding_rate': None, 'next_funding_time': None}},
      0.0, 0),
@@ -121,7 +125,8 @@ _NULL_FUNDING_PAYLOAD: Dict[str, Any] = {
       'data': {'funding_rate': '0.000512', 'next_funding_time': '1791043200000'}},
      0.000512, 1791043200000),
 ])
-def test_funding_rate_normalize_survives_nulls(payload, expected_rate, expected_next):
+def test_funding_rate_normalize_survives_nulls(payload, expected_rate, expected_next, monkeypatch):
+    monkeypatch.setattr('nexrade.sdk.base.time.time', lambda: _NULL_FUNDING_PAYLOAD['ts'] / 1000)
     sdk = _sdk()
     sdk.get_funding_rate = lambda symbol: payload
 
@@ -211,10 +216,14 @@ def _batch_payload() -> Dict[str, Any]:
     ]}
 
 
-def test_get_funding_rates_keys_unified_and_survives_nulls():
+def test_get_funding_rates_keys_unified_and_survives_nulls(monkeypatch):
     sdk = _sdk()
+    payload = _batch_payload()
+    monkeypatch.setattr('nexrade.sdk.base.time.time', lambda: payload['ts'] / 1000)
+    payload['data'][1]['funding_time'] = '1791014400000'
+    payload['data'][2]['funding_time'] = None
     sdk.session_unauth = type('_S', (), {
-        'get_batch_funding_rate': lambda self, params: _batch_payload()})()
+        'get_batch_funding_rate': lambda self, params: payload})()
 
     rates = sdk.get_funding_rates()
 
@@ -223,8 +232,11 @@ def test_get_funding_rates_keys_unified_and_survives_nulls():
     assert rates['BTCUSDT']['funding_rate'] == pytest.approx(-0.000069404883153724)
     # The scientific-notation zero is a real 0.0 rate, not a missing one.
     assert rates['AMGNUSDT']['funding_rate'] == 0.0
-    # Null on every row — must not raise, must be 0.
-    assert all(v['next_funding_time'] == 0 for v in rates.values())
+    # funding_time is usable even when next_funding_time is null.
+    assert rates['BTCUSDT']['next_funding_time'] == 1791043200000
+    assert rates['AMGNUSDT']['next_funding_time'] == 1791043200000
+    assert rates['DOGEUSDT']['next_funding_time'] == 0
+    assert rates['KUAISHOUUSDT']['next_funding_time'] == 0
     # Percent scale the grid compares on (>0.3% excluded).
     assert rates['KUAISHOUUSDT']['funding_rate'] * 100 == pytest.approx(0.382)
 

@@ -336,22 +336,15 @@ class GateFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
-        """
+        """Read the current rate and next settlement from a single contract."""
         try:
-            raw = self.get_funding_rate(symbol)
-            if raw == self.error_message or not isinstance(raw, dict):
+            raw = self.session_unauth.get_contract(self.reformat_symbol(symbol))
+            if not isinstance(raw, dict) or not self.is_success(raw) or raw.get('funding_rate') in (None, ''):
                 return self.error_message
             return {
-                'funding_rate': float(raw.get('r', 0)),
-                'next_funding_time': 0,
-                'mark_price': 0.0,
+                'funding_rate': float(raw['funding_rate']),
+                'next_funding_time': self._next_funding_ms(raw.get('funding_next_apply')),
+                'mark_price': self._as_float(raw.get('mark_price')),
             }
         except Exception as e:
             return self.log_error(e)

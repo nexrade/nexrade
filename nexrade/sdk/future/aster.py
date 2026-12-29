@@ -617,15 +617,7 @@ class AsterFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate(self, symbol):
-        """Fetch current funding rate / mark price info for a USDT perpetual.
-
-        Returns the raw API response::
-
-            {"symbol": "BTCUSDT", "markPrice": "...", "indexPrice": "...",
-             "lastFundingRate": "0.00010000", "nextFundingTime": ...}
-
-        or ``error_message`` on failure.
-        """
+        """Raw funding history. Use get_funding_rate_normalize for current funding."""
         try:
             response = self.session_unauth.get_funding_rate({'symbol': symbol})
             if self.is_success(response):
@@ -645,13 +637,13 @@ class AsterFutureSdk(Base):
         or ``self.error_message`` on failure.
         """
         try:
-            raw = self.get_funding_rate(symbol)
-            if raw == self.error_message or not isinstance(raw, dict):
+            raw = self.session_unauth.get_premium_index({'symbol': symbol})
+            if not isinstance(raw, dict) or not self.is_success(raw) or 'lastFundingRate' not in raw:
                 return self.error_message
             return {
-                'funding_rate': float(raw.get('lastFundingRate', 0)),
-                'next_funding_time': int(raw.get('nextFundingTime', 0)),
-                'mark_price': float(raw.get('markPrice', 0)),
+                'funding_rate': float(raw['lastFundingRate']),
+                'next_funding_time': self._next_funding_ms(raw.get('nextFundingTime')),
+                'mark_price': float(raw.get('markPrice') or 0),
             }
         except Exception as e:
             return self.log_error(e)

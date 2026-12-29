@@ -882,11 +882,11 @@ class PolymarketFutureSdk(Base):
         """
         try:
             raw = self.get_funding_rate(symbol, delay=delay)
-            if raw == self.error_message or not isinstance(raw, dict):
+            if not isinstance(raw, dict) or raw.get('funding_rate') in (None, ''):
                 return self.error_message
             return {
-                'funding_rate': float(raw.get('funding_rate', 0) or 0),
-                'next_funding_time': int(raw.get('next_funding', 0) or 0),
+                'funding_rate': float(raw['funding_rate']),
+                'next_funding_time': self._next_funding_ms(raw.get('next_funding')),
                 'mark_price': float(raw.get('mark_price', 0) or 0),
             }
         except Exception as e:

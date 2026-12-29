@@ -1139,24 +1139,20 @@ class GateperpdexFutureSdk(Base):
     def get_funding_rate_normalize(self, symbol):
         """``{'funding_rate', 'next_funding_time', 'mark_price'}`` or error_message."""
         try:
-            raw = self.get_funding_rate(symbol)
-            if not isinstance(raw, dict):
-                return self.error_message
-            next_apply = 0
-            mark_price = 0.0
             contract = self.session_unauth.get_contract(
                 {'contract': self.reformat_symbol(symbol)})
-            if self.is_success(contract) and isinstance(contract, dict):
-                next_apply = int(contract.get('funding_next_apply') or 0)
-                try:
-                    mark_price = float(contract.get('mark_price') or 0)
-                except (TypeError, ValueError):
-                    mark_price = 0.0
-            return {
-                'funding_rate': float(raw.get('r') or 0),
-                'next_funding_time': next_apply * 1000 if next_apply else 0,
-                'mark_price': mark_price,
-            }
+            if (isinstance(contract, dict) and self.is_success(contract)
+                    and contract.get('funding_rate') not in (None, '')):
+                return {
+                    'funding_rate': float(contract['funding_rate']),
+                    'next_funding_time': self._next_funding_ms(contract.get('funding_next_apply')),
+                    'mark_price': float(contract.get('mark_price') or 0),
+                }
+            # History is a fallback only: its rate is already settled.
+            raw = self.get_funding_rate(symbol)
+            if not isinstance(raw, dict) or raw.get('r') in (None, ''):
+                return self.error_message
+            return {'funding_rate': float(raw['r']), 'next_funding_time': 0, 'mark_price': 0.0}
         except Exception as e:
             return self.log_error(e)
 

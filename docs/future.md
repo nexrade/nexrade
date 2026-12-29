@@ -203,6 +203,30 @@ these but may have minor signature differences.
 | `get_symbol_details` | `(delay=-1)` | ![Raw](https://img.shields.io/badge/return-Raw-lightgrey) | Raw symbol info from exchange |
 | `get_precision` | `(symbol=None, delay=999)` | ![Normalized](https://img.shields.io/badge/return-Normalized-brightgreen) | Per-symbol precision map, venue-keyed — key names vary by venue (bybit: `minTradeUSDT`, `minQty`/`maxQty`, `qtyStep`, `sizeMultiplier`, `tickSize`, `pricePrecision`, `qtyPrecision`; gate adds leverage bounds). Use [`calculate_qty`](#order-sizing-with-calculate_qty) for sizing that is normalized across venues. |
 
+### Funding rates
+
+On supported venues, `sdk.get_funding_rate_normalize(symbol)` returns
+`funding_rate`, `next_funding_time` and `mark_price`. Use the normalized
+method for scheduling: some venues' raw `get_funding_rate` methods return
+settled history instead.
+
+```python
+from datetime import datetime, timezone
+
+quote = bybit.get_funding_rate_normalize('BTCUSDT')
+if quote.get('next_funding_time'):
+    settlement = datetime.fromtimestamp(quote['next_funding_time'] / 1000, timezone.utc)
+    print(settlement, quote['funding_rate'])
+```
+
+- `next_funding_time` is the upcoming settlement in Unix **milliseconds**.
+  `0` means the exchange did not provide a usable future timestamp. Don't
+  schedule a trade from that row or assume an eight-hour interval.
+- `funding_rate` can change until settlement. When the timestamp is `0`,
+  the rate may be historical. `mark_price` is `0.0` when unavailable.
+- HTX also supports `get_funding_rates()` for all markets in one request,
+  keyed by unified symbol.
+
 ### Account & positions — auth required
 
 | Method | Signature | Return format | Returns |

@@ -298,29 +298,23 @@ class PhemexFutureSdk(Base):
             response = self.session_unauth.get_funding_rate(params)
             if self.is_success(response):
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
-        """
+        """Use the linear ticker; its timestamp is a quote time, not settlement."""
         try:
-            raw = self.get_funding_rate(symbol)
+            raw = self.session_unauth.get_ticker_24hr({'symbol': symbol})
             if not self.is_success(raw):
                 return self.error_message
-            data = raw.get('data', {})
-            if isinstance(data, list):
-                data = data[0] if data else {}
+            data = raw.get('result')
+            if not isinstance(data, dict) or 'fundingRateRr' not in data:
+                return self.error_message
             return {
-                'funding_rate': float(data.get('fundingRate', 0)),
+                'funding_rate': float(data['fundingRateRr']),
                 'next_funding_time': 0,
-                'mark_price': 0.0,
+                'mark_price': float(data.get('markRp') or 0),
             }
         except Exception as e:
             return self.log_error(e)

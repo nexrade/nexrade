@@ -648,7 +648,7 @@ class BingXFutureSdk(Base):
                 data = data[0] if data else {}
             return {
                 'funding_rate': float(data.get('lastFundingRate', 0)),
-                'next_funding_time': int(data.get('nextFundingTime', 0)),
+                'next_funding_time': self._next_funding_ms(data.get('nextFundingTime')),
                 'mark_price': float(data.get('markPrice', 0)),
             }
         except Exception as e:

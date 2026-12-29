@@ -567,24 +567,17 @@ class BitrueFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
-             "mark_price": 43250.5}
-
-        or ``self.error_message`` on failure.
+        """Bitrue returns a bare index object. ``remainingSecond`` has no
+        server timestamp to anchor it, so the settlement time is unknown.
         """
         try:
             raw = self.get_funding_rate(symbol)
-            if not self.is_success(raw):
+            if not isinstance(raw, dict) or not self.is_success(raw) or 'currentFundRate' not in raw:
                 return self.error_message
-            data = raw.get('data', {})
             return {
-                'funding_rate': float(data.get('fundingRate', 0)),
-                'next_funding_time': int(data.get('nextFundingTime', 0)),
-                'mark_price': float(data.get('markPrice', 0)),
+                'funding_rate': float(raw['currentFundRate']),
+                'next_funding_time': 0,
+                'mark_price': float(raw.get('tagPrice') or 0),
             }
         except Exception as e:
             return self.log_error(e)

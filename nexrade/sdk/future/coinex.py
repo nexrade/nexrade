@@ -278,32 +278,24 @@ class CoinexFutureSdk(Base):
             response = self.session_unauth.get_funding_rate(params)
             if self.is_success(response):
                 return response
+            raise Exception(response)
         except Exception as e:
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 1700000000,
-             "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
-        """
+        """CoinEx v2 returns a list even for a single requested market."""
         try:
             raw = self.get_funding_rate(symbol)
-            if not self.is_success(raw):
+            if not self.is_success(raw) or not isinstance(raw.get('data'), list):
                 return self.error_message
-            data = raw.get('data', {})
-            # CoinEx next_funding_time is in seconds — convert to ms
-            nft = int(data.get('next_funding_time', 0))
-            if nft > 0 and nft < 1e12:
-                nft = nft * 1000
+            data = next((row for row in raw['data']
+                         if isinstance(row, dict) and row.get('market') == symbol.upper()), None)
+            if not data or 'next_funding_rate' not in data:
+                return self.error_message
             return {
-                'funding_rate': float(data.get('funding_rate', 0)),
-                'next_funding_time': nft,
-                'mark_price': 0.0,
+                'funding_rate': float(data['next_funding_rate']),
+                'next_funding_time': self._next_funding_ms(data.get('next_funding_time')),
+                'mark_price': float(data.get('mark_price') or 0),
             }
         except Exception as e:
             return self.log_error(e)

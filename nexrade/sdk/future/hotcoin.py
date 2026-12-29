@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import requests
+from math import isfinite
 from pathlib import Path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 root_dir = Path(__file__).resolve().parents[3]  # Project root
@@ -586,6 +587,34 @@ class HotcoinFutureSdk(Base):
             return normalized
         except Exception as e:
             return self.log_error(e) or []
+
+    def get_funding_rate_normalize(self, symbol):
+        """Match the next rate, not the already settled fundingRate."""
+        try:
+            code = self.reformat_symbol(symbol)
+            # USD contracts are inverse; USDT and USDC are linear.
+            contract_type = '1' if code.endswith('usd') else '0'
+            response = self.session_unauth.get_contracts_gecko({})
+            if not self.is_success(response):
+                raise ValueError(response)
+            for row in response['data']:
+                if (not isinstance(row, dict)
+                        or self.reformat_symbol(row.get('tickerId')) != code
+                        or row.get('productType') != 'perpetual'
+                        or str(row.get('contractType')) != contract_type):
+                    continue
+                rate = float(row['nextFundingRate'])
+                if not isfinite(rate):
+                    return self.error_message
+                return {
+                    'funding_rate': rate,
+                    'next_funding_time': self._next_funding_ms(row.get('nextFundingRateTimestamp')),
+                    'mark_price': self._as_float(row.get('markPrice')),
+                }
+            return self.error_message
+        except Exception as e:
+            self.log_error(e)
+            return self.error_message
 
     def get_klines(self, symbol, timeframe='1m', start_time=None, end_time=None, limit=200):
         symbol = self.reformat_symbol(symbol)

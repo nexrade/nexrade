@@ -453,24 +453,23 @@ class WhiteBitFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
-        """
+        """Read the current funding quote from the futures market board."""
         try:
-            raw = self.get_funding_rate(symbol)
-            if raw == self.error_message or not isinstance(raw, list) or len(raw) == 0:
+            native = self.reformat_symbol(symbol)
+            raw = self.get_tickers()
+            if not isinstance(raw, dict) or not self.is_success(raw):
                 return self.error_message
-            item = raw[0]
-            return {
-                'funding_rate': float(item.get('fundingRate', 0)),
-                'next_funding_time': 0,
-                'mark_price': 0.0,
-            }
+            for item in raw.get('result') or []:
+                if not isinstance(item, dict) or item.get('ticker_id') != native:
+                    continue
+                if item.get('funding_rate') in (None, ''):
+                    return self.error_message
+                return {
+                    'funding_rate': float(item['funding_rate']),
+                    'next_funding_time': self._next_funding_ms(item.get('next_funding_rate_timestamp')),
+                    'mark_price': self._as_float(item.get('mark_price')),
+                }
+            return self.error_message
         except Exception as e:
             return self.log_error(e)
 

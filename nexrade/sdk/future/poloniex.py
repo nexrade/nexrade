@@ -1,6 +1,7 @@
 import os
 import sys
 import requests
+from math import isfinite
 from pathlib import Path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 root_dir = Path(__file__).resolve().parents[3]  # project root (nexrade/sdk/future -> repo root)
@@ -612,6 +613,28 @@ class PoloniexFutureSdk(Base):
             return [r for r in normalized if r]
         except Exception as e:
             return self.log_error(e) or []
+
+    def get_funding_rate_normalize(self, symbol):
+        """Use nFR/nFT for the upcoming settlement; fR/fT are historical."""
+        try:
+            native = self.reformat_symbol(self._unified_key(symbol))
+            response = self.session_unauth.get_funding_rate({'symbol': native})
+            if not self.is_success(response):
+                raise ValueError(response)
+            data = response['data']
+            if data.get('s', native) != native:
+                return self.error_message
+            rate = float(data['nFR'])
+            if not isfinite(rate):
+                return self.error_message
+            return {
+                'funding_rate': rate,
+                'next_funding_time': self._next_funding_ms(data.get('nFT')),
+                'mark_price': 0.0,  # Not included in /v3/market/fundingRate.
+            }
+        except Exception as e:
+            self.log_error(e)
+            return self.error_message
 
     def get_symbol_details(self, delay=-1):
         if delay > 0:

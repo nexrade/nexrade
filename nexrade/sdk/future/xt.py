@@ -414,12 +414,17 @@ class XtFutureSdk(Base):
             raw = self.get_funding_rate(symbol)
             if not self.is_success(raw):
                 return self.error_message
-            data = raw.get('result', {})
+            data = raw.get('result')
             if isinstance(data, list):
-                data = data[0] if data else {}
+                native = self.reformat_symbol(symbol)
+                data = next((row for row in data if isinstance(row, dict)
+                             and row.get('symbol', native) == native), None)
+            if not isinstance(data, dict) or data.get('fundingRate') in (None, ''):
+                return self.error_message
             return {
-                'funding_rate': float(data.get('fundingRate', 0)),
-                'next_funding_time': int(data.get('nextFundingTime', 0)),
+                'funding_rate': float(data['fundingRate']),
+                'next_funding_time': self._next_funding_ms(
+                    data.get('nextCollectionTime') or data.get('nextFundingTime')),
                 'mark_price': 0.0,
             }
         except Exception as e:

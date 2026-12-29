@@ -599,17 +599,29 @@ class OndoperpsFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol, delay=-1):
-        """``{"funding_rate", "next_funding_time", "mark_price"}``.
-
-        The public feed carries only the current estimated rate — no next
-        period timestamp and no mark price — so those two fields are zero.
-        """
+        """Read the upcoming rate and its ISO settlement from the contract board."""
         try:
-            raw = self.get_funding_rate(symbol, delay=delay)
-            if not isinstance(raw, (int, float)):
+            native = self.reformat_symbol(symbol)
+            raw = self.get_tickers(delay=delay)
+            if not isinstance(raw, dict) or not self.is_success(raw):
                 return self.error_message
-            return {'funding_rate': float(raw), 'next_funding_time': 0,
-                    'mark_price': 0.0}
+            for item in raw.get('result') or []:
+                if not isinstance(item, dict) or item.get('market') != native:
+                    continue
+                rate = item.get('nextFundingRate')
+                settlement = item.get('nextFundingRateTimestamp')
+                if rate in (None, ''):
+                    # fundingRate can be the previous settlement, not the estimate.
+                    rate = item.get('fundingRate')
+                    settlement = None
+                if rate in (None, ''):
+                    return self.error_message
+                return {
+                    'funding_rate': float(rate),
+                    'next_funding_time': self._next_funding_ms(settlement),
+                    'mark_price': self._as_float(item.get('markPrice')),
+                }
+            return self.error_message
         except Exception as e:
             return self.log_error(e)
 

@@ -702,11 +702,11 @@ self._user_key(''), response, 30,
         """
         try:
             raw = self.get_funding_rate(symbol)
-            if raw == self.error_message or not isinstance(raw, dict):
+            if not isinstance(raw, dict) or raw.get('lastFundingRate') in (None, ''):
                 return self.error_message
             return {
-                'funding_rate': float(raw.get('lastFundingRate', 0)),
-                'next_funding_time': int(raw.get('nextFundingTime', 0)),
+                'funding_rate': float(raw['lastFundingRate']),
+                'next_funding_time': self._next_funding_ms(raw.get('nextFundingTime')),
                 'mark_price': float(raw.get('markPrice', 0)),
             }
         except Exception as e:

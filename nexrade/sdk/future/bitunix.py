@@ -721,7 +721,7 @@ class BitunixFutureSdk(Base):
             item = data[0] if isinstance(data, list) and data else data
             return {
                 'funding_rate': float(item.get('fundingRate') or 0),
-                'next_funding_time': int(item.get('nextFundingTime') or 0),
+                'next_funding_time': self._next_funding_ms(item.get('nextFundingTime')),
                 'mark_price': float(item.get('markPrice') or 0),
             }
         except Exception as e:

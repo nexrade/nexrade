@@ -96,6 +96,9 @@ class BitmartFutureApi:
     def get_kline(self, params):
         return self.public_request('GET', '/contract/public/kline', params)
 
+    def get_funding_rate(self, params):
+        return self.public_request('GET', '/contract/public/funding-rate', params)
+
     def get_funding_rate_history(self, params):
         return self.public_request('GET', '/contract/public/funding-rate-history', params)
 

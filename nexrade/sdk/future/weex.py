@@ -493,7 +493,7 @@ class WeexFutureSdk(Base):
         """Current funding rate from ``/market/premiumIndex``.
 
         v2's funding endpoint is gone; ``premiumIndex`` is the replacement and
-        is strictly richer — it carries ``lastFundingRate``,
+        is strictly richer — it carries ``forecastFundingRate``,
         ``nextFundingTime`` and ``markPrice`` in one call instead of needing a
         second request for the mark.
         """
@@ -520,10 +520,22 @@ class WeexFutureSdk(Base):
             raw = self.get_funding_rate(symbol)
             if not self.is_success(raw):
                 return self.error_message
-            data = self._first_record(raw, symbol) or {}
+            data = self._first_record(raw, symbol)
+            if not isinstance(data, dict):
+                return self.error_message
+            if data.get('symbol') and self.clean_symbol(data['symbol']) != self.clean_symbol(symbol):
+                return self.error_message
+            # lastFundingRate is the last settled rate, not the forecast.
+            rate = data.get('forecastFundingRate')
+            settlement = data.get('nextFundingTime')
+            if rate in (None, ''):
+                rate = data.get('lastFundingRate')
+                settlement = None
+            if rate in (None, ''):
+                return self.error_message
             return {
-                'funding_rate': float(data.get('lastFundingRate', 0) or 0),
-                'next_funding_time': int(data.get('nextFundingTime', 0) or 0),
+                'funding_rate': float(rate),
+                'next_funding_time': self._next_funding_ms(settlement),
                 'mark_price': float(data.get('markPrice', 0) or 0),
             }
         except Exception as e:

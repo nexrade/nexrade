@@ -410,20 +410,19 @@ class HTXFutureSdk(Base):
             raw = self.get_funding_rate(symbol)
             if not self.is_success(raw):
                 return self.error_message
-            # HTX sends these as present-but-null on contracts that have no
-            # funding scheduled yet (estimated_rate / next_funding_time both
-            # arrive as None), and `data` itself can be null. `or 0` / `or {}`
-            # rather than a .get default — the default only fires on a MISSING
-            # key, so int(None)/float(None) raised TypeError and a null `data`
-            # raised AttributeError, turning the whole lookup into a sentinel.
-            data = raw.get('data') or {}
-            return {
-                'funding_rate': float(data.get('funding_rate') or 0),
-                'next_funding_time': int(data.get('next_funding_time') or 0),
-                'mark_price': 0.0,
-            }
+            return self._funding_record(raw.get('data') or {})
         except Exception as e:
             return self.log_error(e)
+
+    def _funding_record(self, row):
+        # funding_time settles the quoted rate. The following cycle's
+        # next_funding_time is usually null, even on active markets.
+        return {
+            'funding_rate': float(row.get('funding_rate') or 0),
+            'next_funding_time': self._next_funding_ms(
+                row.get('funding_time') or row.get('next_funding_time')),
+            'mark_price': 0.0,
+        }
 
     def get_funding_rates(self):
         """Funding rate for EVERY contract in one call, keyed by unified symbol.
@@ -462,13 +461,7 @@ class HTXFutureSdk(Base):
                 contract = r.get('contract_code') or ''
                 if not contract:
                     continue
-                # Same present-but-null hazard as get_funding_rate_normalize:
-                # next_funding_time is null on EVERY live contract here.
-                out[self.clean_symbol(contract)] = {
-                    'funding_rate': float(r.get('funding_rate') or 0),
-                    'next_funding_time': int(r.get('next_funding_time') or 0),
-                    'mark_price': 0.0,
-                }
+                out[self.clean_symbol(contract)] = self._funding_record(r)
             return out
         except Exception as e:
             # log_error returns the error_message SENTINEL (a truthy dict), so

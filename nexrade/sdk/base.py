@@ -592,6 +592,39 @@ class Base:
             return int(t.timestamp() * 1000)
         v = int(t)
         return v if v >= 10**12 else v * 1000
+
+    @staticmethod
+    def _next_funding_ms(value):
+        """Upcoming settlement in epoch ms, or 0 for missing/stale data.
+
+        Funding feeds use seconds, ms, microseconds, ns, or ISO timestamps.
+        Never roll a past settlement forward: intervals can change mid-cycle.
+        """
+        try:
+            if isinstance(value, str) and 'T' in value:
+                # Python 3.9/3.10 reject the nine-digit fractions some venues send.
+                text = re.sub(r'(\.\d{6})\d+', r'\1', value.strip())
+                stamp = datetime.fromisoformat(text.replace('Z', '+00:00'))
+                if stamp.tzinfo is None:
+                    return 0
+                ms = int(stamp.timestamp() * 1000)
+            else:
+                # Keep nanosecond strings out of float to preserve exact boundaries.
+                stamp = int(value)
+                if 10**9 <= stamp < 10**10:
+                    ms = stamp * 1000
+                elif 10**12 <= stamp < 10**13:
+                    ms = stamp
+                elif 10**15 <= stamp < 10**16:
+                    ms = stamp // 1000
+                elif 10**18 <= stamp < 10**19:
+                    ms = stamp // 1_000_000
+                else:
+                    return 0
+            return ms if ms > int(time.time() * 1000) else 0
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 0
+
     # `api_key`, `secret`, `signature`, `X-MBX-APIKEY`, etc., even when a
     # SDK's _default_handle_error prints the full `params` dict.
     _SENSITIVE_KEY_RE = re.compile(

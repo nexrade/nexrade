@@ -661,7 +661,7 @@ class BlofinFutureSdk(Base):
             item = data[0]
             return {
                 'funding_rate': float(item.get('fundingRate') or 0),
-                'next_funding_time': int(item.get('fundingTime') or 0),
+                'next_funding_time': self._next_funding_ms(item.get('fundingTime')),
                 'mark_price': 0.0,
             }
         except Exception as e:

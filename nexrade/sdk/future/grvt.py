@@ -410,30 +410,19 @@ class GrvtFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
-        """
+        """Read the active interval's indicative rate from the single-instrument ticker."""
         try:
-            raw = self.get_funding_rate(symbol)
+            raw = self.session_unauth.get_tickers({'instrument': self.reformat_symbol(symbol)})
             if not self.is_success(raw):
                 return self.error_message
-            items = raw.get('result', [])
-            if not items:
+            item = raw.get('result')
+            if not isinstance(item, dict) or item.get('funding_rate') in (None, ''):
                 return self.error_message
-            item = items[0]
-            event_time = int(item.get('event_time', 0))
-            # GRVT uses nanosecond timestamps — convert to ms
-            if event_time > 1e15:
-                event_time = event_time // 1_000_000
             return {
-                'funding_rate': float(item.get('funding_rate', 0)),
-                'next_funding_time': event_time,
-                'mark_price': 0.0,
+                # The wire value is in percentage points (0.01 means 0.01%).
+                'funding_rate': float(item['funding_rate']) / 100,
+                'next_funding_time': self._next_funding_ms(item.get('next_funding_time')),
+                'mark_price': self._as_float(item.get('mark_price')),
             }
         except Exception as e:
             return self.log_error(e)

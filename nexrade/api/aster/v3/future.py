@@ -286,6 +286,10 @@ class AsterFutureApi:
         """Get recent trades"""
         return self.public_request("GET", "/fapi/v3/trades", params)
 
+    def get_premium_index(self, params):
+        """Current funding rate, mark price and next settlement."""
+        return self.public_request("GET", "/fapi/v3/premiumIndex", params)
+
     def get_funding_rate(self, params):
         """Get funding rate history"""
         return self.public_request("GET", "/fapi/v3/fundingRate", params)

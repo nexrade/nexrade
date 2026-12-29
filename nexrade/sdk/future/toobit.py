@@ -383,7 +383,7 @@ class ToobitFutureSdk(Base):
             entry = raw[0]
             return {
                 'funding_rate': float(entry.get('rate', 0) or 0),
-                'next_funding_time': int(entry.get('nextFundingTime', 0) or 0),
+                'next_funding_time': self._next_funding_ms(entry.get('nextFundingTime')),
                 'mark_price': 0.0,
             }
         except Exception as e:

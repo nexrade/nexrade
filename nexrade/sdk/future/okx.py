@@ -730,9 +730,12 @@ class OkxFutureSdk(Base):
             if not items:
                 return self.error_message
             item = items[0]
+            if not isinstance(item, dict) or item.get('fundingRate') in (None, ''):
+                return self.error_message
             return {
-                'funding_rate': float(item.get('fundingRate', 0)),
-                'next_funding_time': int(item.get('nextFundingTime', 0)),
+                'funding_rate': float(item['fundingRate']),
+                # nextFundingTime is the following cycle, not this rate's settlement.
+                'next_funding_time': self._next_funding_ms(item.get('fundingTime')),
                 'mark_price': 0.0,
             }
         except Exception as e:

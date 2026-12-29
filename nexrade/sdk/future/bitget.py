@@ -284,12 +284,15 @@ class BitgetFutureSdk(Base):
             raw = self.get_funding_rate(symbol)
             if not self.is_success(raw):
                 return self.error_message
-            data = raw.get('data', {})
+            data = raw.get('data')
             if isinstance(data, list):
-                data = data[0] if data else {}
+                data = next((row for row in data if isinstance(row, dict)
+                             and row.get('symbol', symbol) == symbol), None)
+            if not isinstance(data, dict) or data.get('fundingRate') in (None, ''):
+                return self.error_message
             return {
-                'funding_rate': float(data.get('fundingRate', 0)),
-                'next_funding_time': 0,
+                'funding_rate': float(data['fundingRate']),
+                'next_funding_time': self._next_funding_ms(data.get('nextUpdate')),
                 'mark_price': 0.0,
             }
         except Exception as e:

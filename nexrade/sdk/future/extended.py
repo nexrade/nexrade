@@ -76,6 +76,7 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
+from math import isfinite
 
 import requests
 
@@ -1039,24 +1040,45 @@ class ExtendedFutureSdk(Base):
         is also returned as ``nextFundingTime``.
         """
         try:
-            info = self._market_record(symbol)
-            if not info:
-                raise Exception(f"market not found: {symbol}")
-            stats = info.get('marketStats') or {}
+            # Cache the alias only: _market_record's stats never refresh.
+            market = self.reformat_symbol(symbol)
+            response = self.session_unauth.get_market_stats({'market': market})
+            if not self.is_success(response):
+                raise ValueError(response)
+            stats = response['data']
+            rate = float(stats['fundingRate'])
+            if not isfinite(rate):
+                return self.error_message
             return {
                 'status': 'OK',
                 'data': {
                     'symbol': self._unified_key(symbol),
-                    'market': info.get('name'),
-                    'fundingRate': float(stats.get('fundingRate') or 0),
+                    'market': market,
+                    'fundingRate': rate,
                     'nextFundingRate': stats.get('nextFundingRate'),
                     'nextFundingTime': stats.get('nextFundingRate'),
-                    'markPrice': float(stats.get('markPrice') or 0),
-                    'indexPrice': float(stats.get('indexPrice') or 0),
+                    'markPrice': self._as_float(stats.get('markPrice')),
+                    'indexPrice': self._as_float(stats.get('indexPrice')),
                 },
             }
         except Exception as e:
-            return self.log_error(e)
+            self.log_error(e)
+            return self.error_message
+
+    def get_funding_rate_normalize(self, symbol):
+        try:
+            raw = self.get_funding_rate(symbol)
+            if not self.is_success(raw):
+                return self.error_message
+            data = raw['data']
+            return {
+                'funding_rate': data['fundingRate'],
+                'next_funding_time': self._next_funding_ms(data.get('nextFundingTime')),
+                'mark_price': data['markPrice'],
+            }
+        except Exception as e:
+            self.log_error(e)
+            return self.error_message
 
     def get_funding_rate_history(self, symbol, startTime=None, endTime=None,
                                  limit=100):

@@ -684,7 +684,7 @@ class ApexFutureSdk(Base):
         return config
 
     def get_funding_rate(self, symbol):
-        """Current and historical funding rate for a symbol."""
+        """Raw funding history for a symbol (settled rates only)."""
         try:
             hyphen_sym = self.to_hyphen_symbol(symbol)
             params = {'symbol': hyphen_sym}
@@ -696,20 +696,23 @@ class ApexFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict."""
+        """The ticker carries the upcoming settlement; historyFunds is retrospective."""
         try:
-            raw = self.get_funding_rate(symbol)
+            market = self.reformat_symbol(symbol)
+            if not market:
+                return self.error_message
+            raw = self.get_tickers(delay=0, symbol=market)
             if not self.is_success(raw):
                 return self.error_message
-            data = raw.get('data') or {}
-            funds = data.get('historyFunds') or []
-            if not funds:
+            rows = self.unwrap_tickers_response(raw, candidate_paths=[('data',)])
+            ticker = next((row for row in rows if isinstance(row, dict)
+                           and self.reformat_symbol(row.get('symbol')) == market), None)
+            if not ticker or ticker.get('fundingRate') in (None, ''):
                 return self.error_message
-            latest = funds[0]
             return {
-                'funding_rate': float(latest.get('rate') or 0),
-                'next_funding_time': int(latest.get('fundingTime') or 0),
-                'mark_price': float(latest.get('price') or 0),
+                'funding_rate': float(ticker['fundingRate']),
+                'next_funding_time': self._next_funding_ms(ticker.get('nextFundingTime')),
+                'mark_price': float(ticker.get('markPrice') or 0),
             }
         except Exception as e:
             return self.log_error(e)

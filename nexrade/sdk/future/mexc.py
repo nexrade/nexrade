@@ -328,9 +328,8 @@ class MexcFutureSdk(Base):
             data = raw.get('data', {})
             return {
                 'funding_rate': float(data.get('fundingRate', 0)),
-                # Live /contract/funding_rate/{symbol} returns nextSettleTime;
-                # nextCalculateTime never matches and pinned this to 0.
-                'next_funding_time': int(data.get('nextSettleTime') or data.get('nextCalculateTime') or 0),
+                # A calculation timestamp is not a settlement schedule.
+                'next_funding_time': self._next_funding_ms(data.get('nextSettleTime')),
                 'mark_price': 0.0,
             }
         except Exception as e:

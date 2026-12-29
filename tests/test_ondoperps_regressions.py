@@ -48,6 +48,7 @@ CONTRACTS = [
         'quoteVolume': '16705683.5726', 'usdVolume': '16705683.57',
         'bid': '60564', 'ask': '60567', 'high': '61756', 'low': '57160',
         'priceChangePercent': '3.1086142322', 'fundingRate': '-0.0000003',
+        'nextFundingRate': '0.0000125', 'nextFundingRateTimestamp': '2100-01-01T00:00:00Z',
     },
     {
         'market': 'AAPL-USD.P', 'displayName': 'AAPLUSD', 'productType': 'perpetual',
@@ -689,7 +690,7 @@ def test_balance_leverage_and_funding_normalize():
     assert sdk.get_balance() == (1000.0, 900.0)
     assert sdk.get_leverage('BTCUSDT') == 5.0
     assert sdk.get_funding_rate_normalize('BTCUSDT') == {
-        'funding_rate': 0.0000125, 'next_funding_time': 0, 'mark_price': 0.0,
+        'funding_rate': 0.0000125, 'next_funding_time': 4102444800000, 'mark_price': 0.0,
     }
 
 

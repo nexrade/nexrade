@@ -983,7 +983,7 @@ class KalshiFutureSdk(Base):
                 return self.error_message
             return {
                 'funding_rate': float(raw.get('funding_rate') or 0),
-                'next_funding_time': self._iso_to_ms(raw.get('next_funding_time')),
+                'next_funding_time': self._next_funding_ms(self._iso_to_ms(raw.get('next_funding_time'))),
                 'mark_price': float(raw.get('mark_price') or 0),
             }
         except Exception as e:

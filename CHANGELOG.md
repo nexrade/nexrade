@@ -4,6 +4,19 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] — 2026-12-29
+
+### Fixed
+
+- **Futures funding settlements.** `get_funding_rate_normalize()` now reports the upcoming settlement in Unix milliseconds, or `0` when no reliable future timestamp is available. KuCoin and ApeX no longer report the previous settlement, and OKX no longer skips ahead one cycle. HTX uses the same mapping for single and bulk funding reads. Several venues now use current market data instead of settled history, including Bybit, Gate and WhiteBIT. See [Funding rates](docs/future.md#funding-rates).
+- **Targeted spot cancellations.** Bitunix, Coinbase, KuCoin, LBank, MEXC, ProBit and Upbit validate cancellation targets before sending requests so invalid IDs cannot broaden the cancellation scope.
+- **Aden and GatePerpDEX order handling.** Order retries are bounded, replacements account for partial fills, and amendments require a confirmed order side.
+
+### Added
+
+- `get_funding_rate_normalize()` on Extended, Poloniex and Hotcoin futures.
+- `nexrade.GeckoTerminal` for on-chain token prices, pool discovery, candles and trades.
+
 ## [0.4.0] — 2026-12-20
 
 ### Changed

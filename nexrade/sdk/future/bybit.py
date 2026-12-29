@@ -547,16 +547,7 @@ class BybitFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate(self, symbol):
-        """Fetch current funding rate for a linear (USDT) perpetual.
-
-        Returns raw API response::
-
-            {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT",
-             "fundingRate": "0.0001", "fundingRateTimestamp": "...",
-             "nextFundingTime": "..."}]}}
-
-        or ``error_message`` on failure.
-        """
+        """Fetch raw settled funding history for a linear perpetual."""
         try:
             params = {'category': 'linear', 'symbol': symbol}
             response = self.session_unauth.get_funding_rate_history(params)
@@ -567,27 +558,21 @@ class BybitFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 1700000000000,
-             "mark_price": 43250.5}
-
-        or ``self.error_message`` on failure.
-        """
+        """Read funding and mark price from the current linear ticker."""
         try:
-            raw = self.get_funding_rate(symbol)
+            params = {'category': 'linear', 'symbol': symbol}
+            raw = self.session_unauth.get_tickers(params)
             if not self.is_success(raw):
                 return self.error_message
-            items = raw.get('result', {}).get('list', [])
-            if not items:
+            items = (raw.get('result') or {}).get('list') or []
+            item = next((row for row in items if isinstance(row, dict)
+                         and row.get('symbol') == symbol), None)
+            if not item or item.get('fundingRate') in (None, ''):
                 return self.error_message
-            item = items[0]
             return {
-                'funding_rate': float(item.get('fundingRate', 0)),
-                'next_funding_time': int(item.get('nextFundingTime', 0)),
-                'mark_price': float(item.get('markPrice', 0)),
+                'funding_rate': float(item['fundingRate']),
+                'next_funding_time': self._next_funding_ms(item.get('nextFundingTime')),
+                'mark_price': self._as_float(item.get('markPrice')),
             }
         except Exception as e:
             return self.log_error(e)

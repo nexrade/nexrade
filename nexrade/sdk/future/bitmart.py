@@ -336,25 +336,19 @@ class BitmartFutureSdk(Base):
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
-
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
+        """Pair the expected rate with the next settlement. BitMart's
+        ``rate_value`` is for the previous period, not the upcoming one.
         """
         try:
-            raw = self.get_funding_rate(symbol)
+            raw = self.session_unauth.get_funding_rate({'symbol': symbol})
             if not self.is_success(raw):
                 return self.error_message
-            items = raw.get('data', [])
-            if not items:
+            data = raw.get('data')
+            if not isinstance(data, dict) or 'expected_rate' not in data:
                 return self.error_message
-            item = items[0] if isinstance(items, list) else items
             return {
-                'funding_rate': float(item.get('fundingRate', 0)),
-                'next_funding_time': 0,
+                'funding_rate': float(data['expected_rate']),
+                'next_funding_time': self._next_funding_ms(data.get('funding_time')),
                 'mark_price': 0.0,
             }
         except Exception as e:

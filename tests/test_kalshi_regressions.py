@@ -653,7 +653,9 @@ def test_calculate_qty_prices_kalshi_contracts_in_dollars():
 
 # ── funding ──────────────────────────────────────────────────────────────
 
-def test_funding_normalize():
+def test_funding_normalize(monkeypatch):
+    # Replay the capture before its 13:00 UTC settlement.
+    monkeypatch.setattr('nexrade.sdk.base.time.time', lambda: 1_794_920_000)
     sdk, fake = loaded_sdk()
     fr = sdk.get_funding_rate_normalize('BTCUSDT')
     assert fr['funding_rate'] == pytest.approx(0.0001)

@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 
@@ -10,6 +11,7 @@ if str(root_dir) not in sys.path:
 from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.base import Base
 from nexrade.sdk.errors import (
     INSUFFICIENT_FUNDS, INSUFFICIENT_MARGIN, INVALID_ORDER, INVALID_COST, INVALID_SIZE,
@@ -619,13 +621,35 @@ class GateFutureSdk(Base):
         percent (e.g. -1.44 = -1.44%); volume_24h is CONTRACT units,
         volume_24h_base is base volume and volume_24h_quote is quote volume.
 
+        Join contracts by native name to add funding_rate (fraction) and
+        next_funding_time (epoch ms) together, plus mark_price if positive.
+        Unavailable contracts or invalid funding never suppress the book.
+
         Returns:
             list[dict]: one dict per symbol, in the format described by
                 nexrade.utils.normalize._UNIFIED_TICKER_KEYS.
                 Empty list on error.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _contracts():
+                try:
+                    rows = self.session_unauth.get_contracts()
+                    return {c['name']: c for c in rows if isinstance(c, dict)
+                            and isinstance(c.get('name'), str) and c['name']}
+                except Exception:
+                    # Funding is supplementary; a failed fetch must not lose tickers.
+                    return {}
+
+            def _finite(value):
+                if isinstance(value, bool):
+                    return None
+                try:
+                    number = float(value)
+                    return number if math.isfinite(number) else None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+
+            raw, contracts = run_parallel(lambda: self.get_tickers(delay), _contracts)
             records = self.unwrap_tickers_response(raw)
             normalized = []
             for r in records:
@@ -663,6 +687,16 @@ class GateFutureSdk(Base):
                     ts_keys=('timestamp', 'ts', 't'),
                 )
                 if rec:
+                    contract = contracts.get(symbol)
+                    if contract is not None:
+                        # Use a single contract snapshot, never the indicative rate.
+                        rate = _finite(contract.get('funding_rate'))
+                        payment = self._next_funding_ms(contract.get('funding_next_apply'))
+                        if rate is not None and payment:
+                            rec.update(funding_rate=rate, next_funding_time=payment)
+                            mark = _finite(contract.get('mark_price'))
+                            if mark is not None and mark > 0:
+                                rec['mark_price'] = mark
                     normalized.append(rec)
             return normalized
         except Exception as e:

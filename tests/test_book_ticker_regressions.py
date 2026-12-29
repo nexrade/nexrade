@@ -76,6 +76,43 @@ BID, ASK = 38.03, 38.17
 # gate — feed has a book under gate's own key names
 # --------------------------------------------------------------------------
 
+def test_gate_bulk_funding_pairs_only_current_matching_contracts():
+    future = 4_102_444_800
+    contracts = [
+        {'name': 'ETH_USDT', 'funding_rate': 0, 'mark_price': 'NaN'},
+        {'name': 'BTC_USDT', 'funding_rate': '-0.0002', 'mark_price': '50000'},
+        {'name': 'OLD_USDT', 'funding_rate': 0.1, 'funding_next_apply': 1600000000},
+        {'name': 'BAD_USDT', 'funding_rate': 'NaN'},
+        {'name': 'NULL_USDT', 'funding_rate_indicative': 0.1},
+        {'name': 'TIME_USDT', 'funding_rate': 0.1, 'funding_next_apply': 28800},
+    ]
+    for contract in contracts:
+        contract.setdefault('funding_next_apply', future)
+    tickers = [{'contract': name, 'highest_bid': '1', 'lowest_ask': '2',
+                'last': '1.5', 'funding_rate': '0.3'} for name in
+               ['OTHER_USDT'] + [c['name'] for c in reversed(contracts)]]
+    sdk = _stub(_sdk(GateFutureSdk), get_tickers=tickers, get_contracts=contracts)
+    rows = {r['symbol']: r for r in sdk.get_tickers_normalize(0)}
+    assert len(rows) == len(tickers)
+    assert rows['BTCUSDT']['funding_rate'] == -0.0002
+    assert rows['BTCUSDT']['next_funding_time'] == future * 1000
+    assert rows['BTCUSDT']['mark_price'] == 50000
+    assert rows['ETHUSDT']['funding_rate'] == 0
+    assert 'mark_price' not in rows['ETHUSDT']
+    for symbol, row in rows.items():
+        assert (row['bidPrice'], row['askPrice']) == (1, 2)
+        if symbol not in ('BTCUSDT', 'ETHUSDT'):
+            assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)
+
+
+def test_gate_book_survives_contract_failure():
+    tickers = [{'contract': 'BTC_USDT', 'highest_bid': '1', 'lowest_ask': '2', 'last': '1.5'}]
+    sdk = _stub(_sdk(GateFutureSdk), get_tickers=tickers, get_contracts=ConnectionError('offline'))
+    row, = sdk.get_tickers_normalize(0)
+    assert (row['bidPrice'], row['askPrice']) == (1, 2)
+    assert 'funding_rate' not in row and 'next_funding_time' not in row
+
+
 def test_gate_tickers_normalize_maps_highest_bid_lowest_ask():
     raw = [{
         'contract': 'KWEB_USDT',

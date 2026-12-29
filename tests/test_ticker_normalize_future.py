@@ -100,10 +100,10 @@ def _find_record_with_price(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _validate_schema(record: Dict[str, Any], exchange: str) -> None:
-    """Require all 13 unified keys and validate optional KuCoin funding fields."""
+    """Require all 13 unified keys and validate optional Gate and KuCoin funding fields."""
     assert isinstance(record, dict), f"{exchange}: record is not a dict"
-    # Only KuCoin futures may add this optional, paired bulk funding quote.
-    if exchange in ('KuCoinFutureSdk', 'kucoin') and 'funding_rate' in record:
+    # Only Gate and KuCoin futures may add this optional, paired bulk funding quote.
+    if exchange in ('KuCoinFutureSdk', 'kucoin', 'GateFutureSdk', 'gate') and 'funding_rate' in record:
         record = record.copy()
         rate = record.pop('funding_rate')
         settlement = record.pop('next_funding_time')

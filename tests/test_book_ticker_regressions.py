@@ -52,6 +52,7 @@ from nexrade.sdk.future.gate import GateFutureSdk
 from nexrade.sdk.future.htx import HTXFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
 from nexrade.sdk.future.phemex import PhemexFutureSdk
+from nexrade.sdk.future.poloniex import PoloniexFutureSdk
 from nexrade.sdk.future.toobit import ToobitFutureSdk
 from nexrade.sdk.future.weex import WeexFutureSdk
 from nexrade.sdk.future.xt import XtFutureSdk
@@ -631,3 +632,14 @@ def test_batch_funding_requires_native_match(cls, method, rate, settle, monkeypa
     assert sdk.get_tickers_normalize(0) == [
         {k: v for k, v in r.items() if k not in ('funding_rate', 'next_funding_time', 'mark_price')}
         for r in rows]
+
+
+def test_poloniex_ticker_suffix(monkeypatch):
+    sdk = _sdk(PoloniexFutureSdk)
+    native = ['BTC_USDT_PERP', 'PERP_USDT_PERP', 'ETH_USDC_PERP', 'BTC_USDT_PERP_27']
+    payload = {'code': 200, 'data': [{'s': s, 'bPx': '41', 'aPx': '42'} for s in native]}
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay: payload)
+    monkeypatch.setattr(sdk, '_ct_val', lambda symbol: 1.0)
+    rows = sdk.get_tickers_normalize(0)
+    assert [r['symbol'] for r in rows] == ['BTCUSDT', 'PERPUSDT', 'ETHUSDC', 'BTCUSDTPERP27']
+    assert all((r['bidPrice'], r['askPrice']) == (41, 42) for r in rows)

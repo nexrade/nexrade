@@ -37,6 +37,9 @@ if str(_ROOT) not in sys.path:
 from nexrade.sdk.future.aster import AsterFutureSdk
 from nexrade.sdk.future.binance import BinanceFutureSdk
 from nexrade.sdk.future.cryptocom import CryptocomFutureSdk
+from nexrade.sdk.future.bingx import BingXFutureSdk
+from nexrade.sdk.future.bitget import BitgetFutureSdk
+from nexrade.sdk.future.blofin import BlofinFutureSdk
 from nexrade.sdk.future.gate import GateFutureSdk
 from nexrade.sdk.future.htx import HTXFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
@@ -70,6 +73,42 @@ def _stub(sdk, **returns):
 
 
 BID, ASK = 38.03, 38.17
+
+
+@pytest.mark.parametrize('cls, ticker, funding, status, key, rate, payment', [
+    (BingXFutureSdk, 'get_ticker', 'get_premium_index', {'code': 0},
+     'symbol', 'lastFundingRate', 'nextFundingTime'),
+    (BitgetFutureSdk, 'mix_tickers', 'mix_funding_rate', {'code': '00000'},
+     'symbol', 'fundingRate', 'nextUpdate'),
+    (BlofinFutureSdk, 'get_tickers', 'get_funding_rate', {'code': '0'},
+     'instId', 'fundingRate', 'fundingTime'),
+    (HTXFutureSdk, 'get_tickers', 'get_batch_funding_rate', {'status': 'ok'},
+     'contract_code', 'funding_rate', 'funding_time'),
+])
+def test_bulk_funding_native_join(cls, ticker, funding, status, key, rate, payment):
+    future = 4102444800000
+    names = ['BTC', 'ETH', 'BAD', 'OLD', 'MISS', 'NULL']
+    suffix = 'USDT' if cls is BitgetFutureSdk else '-USDT'
+    books = [{key: s + suffix, 'last': '2', 'lastPr': '2', 'close': '2', 'lastPrice': '2',
+              'markPrice': '3', 'fundingRate': '9'} for s in names]
+    quotes = [{key: s + suffix, rate: value, payment: str(stamp), 'markPrice': '3',
+               'next_funding_time': str(future + 3600000)} for s, value, stamp in [
+                   ('OLD', '1', 1600000000000), ('ETH', '0', future), ('NULL', None, future),
+                   ('BAD', 'NaN', future), ('BTC', '-0.001', future)]]
+    payload = {**status, 'ticks' if cls is HTXFutureSdk else 'data': books}
+    sdk = _stub(_sdk(cls), **{ticker: payload, funding: {**status, 'data': quotes}})
+    rows = sdk.get_tickers_normalize(0)
+    assert len(rows) == len(books)
+    assert rows[0]['funding_rate'] == -0.001
+    assert rows[0]['next_funding_time'] == future
+    assert rows[1]['funding_rate'] == 0
+    if cls in (BitgetFutureSdk, BingXFutureSdk):
+        assert rows[0]['mark_price'] == 3
+    assert all('funding_rate' not in r and 'next_funding_time' not in r for r in rows[2:])
+    sdk = _stub(sdk, **{ticker: payload, funding: ConnectionError('offline')})
+    fallback = sdk.get_tickers_normalize(0)
+    assert fallback == [{k: v for k, v in r.items() if k not in
+                         ('funding_rate', 'next_funding_time', 'mark_price')} for r in rows]
 
 
 # --------------------------------------------------------------------------

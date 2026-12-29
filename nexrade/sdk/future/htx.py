@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import requests
@@ -10,6 +11,7 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 import re
@@ -846,9 +848,24 @@ class HTXFutureSdk(Base):
             list[dict]: one dict per symbol, in the format described by
                 ``nexrade.utils.normalize._UNIFIED_TICKER_KEYS``.
                 Empty list on error.
+
+        Include funding_rate and next_funding_time (epoch ms) only when the
+        same native contract has a finite rate and an upcoming settlement.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                try:
+                    response = self.session_unauth.get_batch_funding_rate(None)
+                    if not self.is_success(response):
+                        return {}
+                    return {q['contract_code']: q for q in response.get('data') or []
+                            if isinstance(q, dict) and isinstance(q.get('contract_code'), str)
+                            and q['contract_code']}
+                except Exception:
+                    # Keep the book available if the supplementary feed fails.
+                    return {}
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = self.unwrap_tickers_response(
                 raw, candidate_paths=[("ticks",), ("data",), ("result",)]
             )
@@ -865,25 +882,41 @@ class HTXFutureSdk(Base):
                     val = flat.get(key)
                     if isinstance(val, (list, tuple)) and val:
                         flat[key] = val[0]
-                normalized.append(
-                    self.normalize_ticker_record(
-                        flat,
-                        symbol_keys=("symbol", "contract_code"),
-                        last_keys=("lastPrice", "close", "last", "price"),
-                        vol_keys=("volume", "vol", "amount", "v"),
-                        # trade_turnover is the QUOTE turnover and must be
-                        # probed before `amount`: HTX's batch_merged detail
-                        # carries `amount` in BASE units (its docstring's
-                        # "quote volume" claim doesn't match the live feed),
-                        # so reading it first undercounts volume (942 USDT
-                        # came back as 25.66).
-                        quote_vol_keys=("quoteVolume", "trade_turnover",
-                                        "amount", "volValue", "qv"),
-                        ts_keys=("timestamp", "ts", "t"),
-                        count_keys=("count", "n"),
-                    )
+                rec = self.normalize_ticker_record(
+                    flat,
+                    symbol_keys=("symbol", "contract_code"),
+                    last_keys=("lastPrice", "close", "last", "price"),
+                    vol_keys=("volume", "vol", "amount", "v"),
+                    # trade_turnover is the QUOTE turnover and must be
+                    # probed before `amount`: HTX's batch_merged detail
+                    # carries `amount` in BASE units (its docstring's
+                    # "quote volume" claim doesn't match the live feed),
+                    # so reading it first undercounts volume (942 USDT
+                    # came back as 25.66).
+                    quote_vol_keys=("quoteVolume", "trade_turnover",
+                                    "amount", "volValue", "qv"),
+                    ts_keys=("timestamp", "ts", "t"),
+                    count_keys=("count", "n"),
                 )
-            return [r for r in normalized if r]
+                if not rec:
+                    continue
+                normalized.append(rec)
+                native = r.get('contract_code')
+                quote = funding.get(native) if isinstance(native, str) else None
+                if not quote:
+                    continue
+                payment = self._next_funding_ms(quote.get('funding_time') or quote.get('next_funding_time'))
+                rate = quote.get('funding_rate')
+                if not payment or isinstance(rate, bool):
+                    continue
+                try:
+                    rate = float(rate)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(rate):
+                    continue
+                rec.update(funding_rate=rate, next_funding_time=payment)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

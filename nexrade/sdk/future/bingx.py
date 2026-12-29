@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 
@@ -11,6 +12,7 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 from nexrade.sdk.base_future import BaseFuture
@@ -596,18 +598,60 @@ class BingXFutureSdk(Base):
         ``askPrice``, ``highPrice``, ``lowPrice``, ``openPrice``, ``volume``,
         ``quoteVolume`` / ``turnover`` and ``priceChangePercent``. ``symbol`` is
         cleaned to ``BTCUSDT`` by ``normalize_ticker_record``.
+
+        Include funding_rate and next_funding_time (epoch ms) only when the
+        same native contract has a finite rate and an upcoming settlement.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                try:
+                    response = self.session_unauth.get_premium_index({})
+                    if not self.is_success(response):
+                        return {}
+                    return {q['symbol']: q for q in response.get('data') or []
+                            if isinstance(q, dict) and isinstance(q.get('symbol'), str)
+                            and q['symbol']}
+                except Exception:
+                    # Keep the book available if the supplementary feed fails.
+                    return {}
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = self.unwrap_tickers_response(raw)
-            normalized = [
-                self.normalize_ticker_record(
+            normalized = []
+            for r in records:
+                if not isinstance(r, dict):
+                    continue
+                rec = self.normalize_ticker_record(
                     r,
                     quote_vol_keys=('quoteVolume', 'turnover', 'qv', 'quote_volume', 'vv'),
                 )
-                for r in records
-            ]
-            return [r for r in normalized if r]
+                if not rec:
+                    continue
+                normalized.append(rec)
+                native = r.get('symbol')
+                quote = funding.get(native) if isinstance(native, str) else None
+                if not quote:
+                    continue
+                payment = self._next_funding_ms(quote.get('nextFundingTime'))
+                rate = quote.get('lastFundingRate')
+                if not payment or isinstance(rate, bool):
+                    continue
+                try:
+                    rate = float(rate)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(rate):
+                    continue
+                rec.update(funding_rate=rate, next_funding_time=payment)
+                mark = quote.get('markPrice')
+                if mark is not None and not isinstance(mark, bool):
+                    try:
+                        mark = float(mark)
+                        if 0 < mark < math.inf:
+                            rec['mark_price'] = mark
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

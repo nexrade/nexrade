@@ -36,6 +36,7 @@ There is a demo-trading tenant (``demo-trading-openapi.blofin.com``) selected
 by ``testnet=True``.
 """
 
+import math
 import os
 import sys
 
@@ -54,6 +55,7 @@ import re
 import random
 
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 from nexrade.sdk.base_future import BaseFuture
@@ -509,9 +511,24 @@ class BlofinFutureSdk(Base):
         ``vol24h`` is CONTRACTS; ``volCurrency24h`` is the BASE volume; the
         quote volume is derived as ``last * base_volume`` when the feed offers
         no quote figure (it does not).
+
+        Include funding_rate and next_funding_time (epoch ms) only when the
+        same native contract has a finite rate and an upcoming settlement.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                try:
+                    response = self.session_unauth.get_funding_rate({})
+                    if not self.is_success(response):
+                        return {}
+                    return {q['instId']: q for q in response.get('data') or []
+                            if isinstance(q, dict) and isinstance(q.get('instId'), str)
+                            and q['instId']}
+                except Exception:
+                    # Keep the book available if the supplementary feed fails.
+                    return {}
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = raw.get('data') if self.is_success(raw) else []
             normalized = []
             for r in records:
@@ -535,8 +552,24 @@ class BlofinFutureSdk(Base):
                         rec['quoteVolume'] = round(rec['lastPrice'] * rec['volume'], 8)
                     except (TypeError, ValueError):
                         pass
-                if rec:
-                    normalized.append(rec)
+                if not rec:
+                    continue
+                normalized.append(rec)
+                native = r.get('instId')
+                quote = funding.get(native) if isinstance(native, str) else None
+                if not quote:
+                    continue
+                payment = self._next_funding_ms(quote.get('fundingTime'))
+                rate = quote.get('fundingRate')
+                if not payment or isinstance(rate, bool):
+                    continue
+                try:
+                    rate = float(rate)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(rate):
+                    continue
+                rec.update(funding_rate=rate, next_funding_time=payment)
             return normalized
         except Exception as e:
             return self.log_error(e) or []

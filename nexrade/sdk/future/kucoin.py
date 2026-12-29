@@ -335,7 +335,7 @@ self._user_key(''),
             data = raw.get('data', {})
             return {
                 'funding_rate': float(data.get('value', 0)),
-                'next_funding_time': int(data.get('timePoint', 0)),
+                'next_funding_time': int(data.get('fundingTime') or 0),
                 'mark_price': 0.0,
             }
         except Exception as e:

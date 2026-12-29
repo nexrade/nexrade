@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+import math
 import pytest
 
 # Make sure the repo root is importable when pytest is invoked from any cwd.
@@ -99,9 +100,18 @@ def _find_record_with_price(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _validate_schema(record: Dict[str, Any], exchange: str) -> None:
-    """Schema invariant: every record has exactly the 13 unified keys, with
-    the documented Python types. Empty / wrong-type values fail."""
+    """Require all 13 unified keys and validate optional KuCoin funding fields."""
     assert isinstance(record, dict), f"{exchange}: record is not a dict"
+    # Only KuCoin futures may add this optional, paired bulk funding quote.
+    if exchange in ('KuCoinFutureSdk', 'kucoin') and 'funding_rate' in record:
+        record = record.copy()
+        rate = record.pop('funding_rate')
+        settlement = record.pop('next_funding_time')
+        assert isinstance(rate, float) and math.isfinite(rate)
+        assert isinstance(settlement, int) and settlement >= 10**12
+        if 'mark_price' in record:
+            mark = record.pop('mark_price')
+            assert isinstance(mark, float) and 0 < mark < math.inf
     assert set(record.keys()) == set(UNIFIED_KEYS.keys()), (
         f"{exchange}: keys mismatch\n"
         f"  got     : {sorted(record.keys())}\n"

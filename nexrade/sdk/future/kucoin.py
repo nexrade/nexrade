@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 
@@ -661,12 +662,26 @@ self._user_key(''),
         ``turnoverOf24h`` quote, ``priceChgPct`` as a fraction), merged in
         below (one extra symbol-less request, failure-tolerant).
 
+        When the matching contract quotes a finite current rate and a future
+        settlement, include funding_rate (fraction), next_funding_time (epoch
+        ms) and, if available, mark_price. nextFundingRateTime is a countdown,
+        not the absolute settlement timestamp.
+
         Returns:
             list[dict]: one dict per symbol, in the format described by
                 nexrade.utils.normalize._UNIFIED_TICKER_KEYS.
                 Empty list on error.
         """
         try:
+            def _finite(value):
+                if isinstance(value, bool):
+                    return None
+                try:
+                    number = float(value)
+                    return number if math.isfinite(number) else None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+
             def _contracts():
                 try:
                     resp = self.session_unauth.get_contracts()
@@ -730,6 +745,14 @@ self._user_key(''),
                     # The snapshot ts is NANOSECONDS; the unified schema is ms.
                     if rec.get('timestamp', 0) > 10**17:
                         rec['timestamp'] //= 1_000_000
+                    if contract is not None and not contract.get('expireDate'):
+                        settlement = self._next_funding_ms(contract.get('nextFundingRateDateTime'))
+                        rate = _finite(contract.get('fundingFeeRate'))
+                        if settlement and rate is not None:
+                            rec.update(funding_rate=rate, next_funding_time=settlement)
+                            mark = _finite(contract.get('markPrice'))
+                            if mark is not None and mark > 0:
+                                rec['mark_price'] = mark
                     normalized.append(rec)
             return normalized
         except Exception as e:

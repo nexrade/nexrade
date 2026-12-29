@@ -323,6 +323,39 @@ def test_kucoin_tickers_normalize_merges_contract_stats():
     assert rec['timestamp'] == 1793062410792
 
 
+def test_kucoin_bulk_funding_uses_matching_current_contract():
+    future = 4_102_444_800_000
+    contracts = [
+        {'symbol': 'ETHUSDTM', 'fundingFeeRate': 0, 'markPrice': 'NaN'},
+        {'symbol': 'XBTUSDTM', 'fundingFeeRate': '-0.0002', 'markPrice': '50000',
+         'nextFundingRateTime': 123456, 'lastTimeFundingRate': 0.5},
+        {'symbol': 'BADUSDTM', 'fundingFeeRate': 'NaN'},
+        {'symbol': 'OLDUSDTM', 'fundingFeeRate': 0.1, 'nextFundingRateDateTime': 1600000000000},
+        {'symbol': 'NULLUSDTM', 'fundingFeeRate': None, 'predictedFundingFeeRate': 0.1},
+        {'symbol': 'TIMEUSDTM', 'fundingFeeRate': 0.1, 'nextFundingRateDateTime': None,
+         'nextFundingRateTime': 123456},
+        {'symbol': 'DATEDUSDTM', 'fundingFeeRate': 0.1, 'expireDate': future},
+    ]
+    for contract in contracts:
+        contract.setdefault('nextFundingRateDateTime', future)
+    symbols = ['OTHERUSDTM'] + [c['symbol'] for c in reversed(contracts)]
+    tickers = [{'symbol': s, 'ts': 1700000000000000000, 'bestBidPrice': '1',
+                'bestAskPrice': '2', 'lastTradePrice': '1.5'} for s in symbols]
+    sdk = _stub(_sdk(KuCoinFutureSdk), get_tickers={'data': tickers},
+                get_contracts={'data': contracts})
+    rows = {r['symbol']: r for r in sdk.get_tickers_normalize(0)}
+    assert len(rows) == len(symbols)
+    assert rows['BTCUSDT']['timestamp'] == 1700000000000
+    assert rows['BTCUSDT']['funding_rate'] == -0.0002
+    assert rows['BTCUSDT']['next_funding_time'] == future
+    assert rows['BTCUSDT']['mark_price'] == 50000
+    assert rows['ETHUSDT']['funding_rate'] == 0
+    assert 'mark_price' not in rows['ETHUSDT']
+    for symbol, row in rows.items():
+        if symbol not in ('BTCUSDT', 'ETHUSDT'):
+            assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)
+
+
 def test_kucoin_tickers_normalize_survives_contracts_failure():
     snapshot = [{'symbol': 'XBTUSDTM', 'price': '80232.7',
                  'bestBidPrice': '80230', 'bestAskPrice': '80235',

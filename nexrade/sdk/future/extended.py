@@ -864,6 +864,14 @@ class ExtendedFutureSdk(Base):
                 if info.get('active') is False:
                     continue
                 stats = info.get('marketStats') or {}
+                # An absent or invalid rate is not an explicit zero.
+                funding_rate = stats.get('fundingRate')
+                try:
+                    funding_rate = None if isinstance(funding_rate, bool) else float(funding_rate)
+                except (TypeError, ValueError, OverflowError):
+                    funding_rate = None
+                if funding_rate is not None and not isfinite(funding_rate):
+                    funding_rate = None
                 try:
                     last = float(stats.get('lastPrice') or 0)
                     change = float(stats.get('dailyPriceChange') or 0)
@@ -883,7 +891,7 @@ class ExtendedFutureSdk(Base):
                             float(stats.get('dailyPriceChangePercentage') or 0),
                         'markPrice': float(stats.get('markPrice') or 0),
                         'indexPrice': float(stats.get('indexPrice') or 0),
-                        'fundingRate': float(stats.get('fundingRate') or 0),
+                        'fundingRate': funding_rate,
                         # The venue's `nextFundingRate` is misnamed: on the
                         # live feed it is the next funding TIME in epoch ms
                         # (or 0), not a rate. Kept under the venue's name for
@@ -925,6 +933,9 @@ class ExtendedFutureSdk(Base):
                     ts_keys=('timestamp',),
                 )
                 if rec:
+                    self._attach_ticker_funding(
+                        rec, r.get('fundingRate'),
+                        r.get('nextFundingTime'), r.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

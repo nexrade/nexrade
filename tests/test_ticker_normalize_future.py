@@ -102,7 +102,10 @@ def _find_record_with_price(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 def _validate_schema(record: Dict[str, Any], exchange: str) -> None:
     """Require all 13 unified keys and validate optional bulk funding fields."""
     assert isinstance(record, dict), f"{exchange}: record is not a dict"
-    funded_venues = {'kucoin', 'gate', 'bingx', 'bitget', 'blofin', 'htx'}
+    funded_venues = {
+        'kucoin', 'gate', 'bingx', 'bitget', 'blofin', 'htx',
+        'bybit', 'hotcoin', 'whitebit', 'apex', 'extended', 'ondoperps',
+    }
     if exchange.lower().removesuffix('futuresdk') in funded_venues and 'funding_rate' in record:
         record = record.copy()
         rate = record.pop('funding_rate')

@@ -40,6 +40,12 @@ from nexrade.sdk.future.cryptocom import CryptocomFutureSdk
 from nexrade.sdk.future.bingx import BingXFutureSdk
 from nexrade.sdk.future.bitget import BitgetFutureSdk
 from nexrade.sdk.future.blofin import BlofinFutureSdk
+from nexrade.sdk.future.bybit import BybitFutureSdk
+from nexrade.sdk.future.hotcoin import HotcoinFutureSdk
+from nexrade.sdk.future.whitebit import WhiteBitFutureSdk
+from nexrade.sdk.future.apex import ApexFutureSdk
+from nexrade.sdk.future.extended import ExtendedFutureSdk
+from nexrade.sdk.future.ondoperps import OndoperpsFutureSdk
 from nexrade.sdk.future.gate import GateFutureSdk
 from nexrade.sdk.future.htx import HTXFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
@@ -548,3 +554,44 @@ def test_run_parallel_propagates_exceptions():
         raise RuntimeError('leg failed')
     with pytest.raises(RuntimeError, match='leg failed'):
         run_parallel(lambda: 1, _boom)
+
+
+@pytest.mark.parametrize('cls,rate,time,mark', [
+    (BybitFutureSdk, 'fundingRate', 'nextFundingTime', 'markPrice'),
+    (HotcoinFutureSdk, 'nextFundingRate', 'nextFundingRateTimestamp', 'markPrice'),
+    (WhiteBitFutureSdk, 'funding_rate', 'next_funding_rate_timestamp', 'mark_price'),
+    (ApexFutureSdk, 'fundingRate', 'nextFundingTime', 'markPrice'),
+    (ExtendedFutureSdk, 'fundingRate', 'nextFundingTime', 'markPrice'),
+    (OndoperpsFutureSdk, 'nextFundingRate', 'nextFundingRateTimestamp', 'markPrice'),
+])
+def test_inline_ticker_funding(cls, rate, time, mark, monkeypatch):
+    sdk = _sdk(cls)
+    future = 4102444800000
+    base = {'symbol': 'BTCUSDT', 'tickerId': 'BTC_USDT', 'ticker_id': 'BTC_PERP',
+            'market': 'BTC-USD', 'productType': 'perpetual', 'contractType': 0,
+            'lastPrice': '42', 'fundingRate': '0.99', 'predictedFundingRate': '0.55',
+            rate: '-0.0002', time: '2100-01-01T00:00:00Z', mark: '42.5'}
+    rows = [base, {**base, rate: 0, mark: 'NaN'}, {**base, rate: 'NaN'},
+            {**base, rate: None}, {**base, time: 1600000000000}, {**base, rate: False}]
+    if cls is HotcoinFutureSdk:
+        rows += [{**base, 'contractType': 1}, {**base, 'productType': 'delivery'}]
+        monkeypatch.setattr(sdk, 'get_symbol_details', lambda delay: {'code': 200, 'data': []})
+    payload = {'data': rows}
+    if cls is BybitFutureSdk:
+        payload = {'result': {'list': rows}}
+    elif cls in (WhiteBitFutureSdk, OndoperpsFutureSdk):
+        payload = {'result': rows}
+    calls = []
+    def snapshot(*args, **kwargs):
+        calls.append(1)
+        return payload
+    monkeypatch.setattr(sdk, 'get_tickers', snapshot)
+    normalized = sdk.get_tickers_normalize(0)
+    assert len(calls) == 1 and len(normalized) == len(rows)
+    assert normalized[0]['funding_rate'] == -0.0002
+    assert normalized[0]['next_funding_time'] == future
+    assert normalized[0]['mark_price'] == 42.5
+    assert normalized[1]['funding_rate'] == 0
+    assert 'mark_price' not in normalized[1]
+    for row in normalized[2:]:
+        assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)

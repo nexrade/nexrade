@@ -583,6 +583,14 @@ class HotcoinFutureSdk(Base):
                             rec['priceChange'] = last - open_price
                     except (TypeError, ValueError, ZeroDivisionError):
                         pass
+                # Inverse USD and linear USDT/USDC use different contract types.
+                native = r.get('tickerId')
+                if native and r.get('productType') == 'perpetual':
+                    kind = '1' if self.reformat_symbol(native).endswith('usd') else '0'
+                    if str(r.get('contractType')) == kind:
+                        self._attach_ticker_funding(
+                            rec, r.get('nextFundingRate'),
+                            r.get('nextFundingRateTimestamp'), r.get('markPrice'))
                 normalized.append(rec)
             return normalized
         except Exception as e:

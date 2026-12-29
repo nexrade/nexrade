@@ -619,7 +619,7 @@ class BybitFutureSdk(Base):
                         and 'price24hPcnt' in r:
                     r = dict(r)
                     r['priceChangePercent'] = float(r['price24hPcnt']) * 100
-                normalized.append(self.normalize_ticker_record(
+                rec = self.normalize_ticker_record(
                     r,
                     bid_keys=('bidPrice', 'bid1Price', 'bestBidPrice', 'bid'),
                     ask_keys=('askPrice', 'ask1Price', 'bestAskPrice', 'ask'),
@@ -631,8 +631,13 @@ class BybitFutureSdk(Base):
                     change_pct_keys=('priceChangePercent', 'changePct',
                                      'change_percent'),
                     ts_keys=('timestamp', 'ts', 't'),
-                ))
-            return [r for r in normalized if r]
+                )
+                if rec:
+                    self._attach_ticker_funding(
+                        rec, r.get('fundingRate'),
+                        r.get('nextFundingTime'), r.get('markPrice'))
+                    normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

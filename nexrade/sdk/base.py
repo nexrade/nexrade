@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import random
+import math
 import time
 
 from datetime import datetime, timedelta
@@ -592,6 +593,30 @@ class Base:
             return int(t.timestamp() * 1000)
         v = int(t)
         return v if v >= 10**12 else v * 1000
+
+    @classmethod
+    def _attach_ticker_funding(cls, ticker, rate, settlement, mark=None):
+        """Add a complete upcoming quote without dropping a valid ticker."""
+        if not ticker or isinstance(rate, bool):
+            return
+        payment = cls._next_funding_ms(settlement)
+        if not payment:
+            return
+        try:
+            rate = float(rate)
+        except (ValueError, TypeError, OverflowError):
+            return
+        if not math.isfinite(rate):
+            return
+        ticker.update(funding_rate=rate, next_funding_time=payment)
+        if mark is None or isinstance(mark, bool):
+            return
+        try:
+            mark = float(mark)
+        except (ValueError, TypeError, OverflowError):
+            return
+        if 0 < mark < math.inf:
+            ticker['mark_price'] = mark
 
     @staticmethod
     def _next_funding_ms(value):

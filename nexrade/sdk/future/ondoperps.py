@@ -492,6 +492,9 @@ class OndoperpsFutureSdk(Base):
                     change_pct_keys=('priceChangePercent',),
                 )
                 if item:
+                    self._attach_ticker_funding(
+                        item, record.get('nextFundingRate'),
+                        record.get('nextFundingRateTimestamp'), record.get('markPrice'))
                     normalized.append(item)
             return normalized
         except Exception as e:

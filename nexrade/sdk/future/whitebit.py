@@ -670,8 +670,9 @@ class WhiteBitFutureSdk(Base):
         try:
             raw = self.get_tickers(delay)
             records = self.unwrap_tickers_response(raw)
-            normalized = [
-                self.normalize_ticker_record(
+            normalized = []
+            for r in records:
+                rec = self.normalize_ticker_record(
                     r,
                     symbol_keys=('symbol', 'name', 'ticker_id'),
                     last_keys=('lastPrice', 'last_price', 'last', 'price'),
@@ -688,9 +689,12 @@ class WhiteBitFutureSdk(Base):
                                      'changePct'),
                     ts_keys=('timestamp', 'ts', 't'),
                 )
-                for r in records
-            ]
-            return [r for r in normalized if r]
+                if rec:
+                    self._attach_ticker_funding(
+                        rec, r.get('funding_rate'),
+                        r.get('next_funding_rate_timestamp'), r.get('mark_price'))
+                    normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

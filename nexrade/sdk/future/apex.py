@@ -584,6 +584,9 @@ class ApexFutureSdk(Base):
                     change_pct_keys=('priceChangePercent',),
                 )
                 if rec:
+                    self._attach_ticker_funding(
+                        rec, r.get('fundingRate'),
+                        r.get('nextFundingTime'), r.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

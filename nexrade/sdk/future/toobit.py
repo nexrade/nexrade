@@ -618,7 +618,16 @@ class ToobitFutureSdk(Base):
             }
             normalized = []
             for r in records:
+                if not isinstance(r, dict):
+                    continue
                 sym = r.get('s')
+                if not isinstance(sym, str) or not sym:
+                    continue
+                # A duplicate quote such as BCH-USDT-SWAPUSDT is not the
+                # BCH-SWAP-USDT contract. Never alias it to the trading pair.
+                stem, marker, quote = sym.upper().rpartition('-SWAP')
+                if marker and quote in ('USDT', 'USDC', 'USD') and stem.endswith('-' + quote):
+                    continue
                 merged = {**r, **book.get(sym, {})} if sym and book else r
                 rec = self.normalize_ticker_record(
                     merged,
@@ -626,7 +635,7 @@ class ToobitFutureSdk(Base):
                     change_pct_keys=('pcp',),
                 )
                 if rec:
-                    rec['symbol'] = str(rec.get('symbol', '')).replace('-SWAP', '').replace('SWAP', '')
+                    rec['symbol'] = self.unformat_symbol(sym)
                     q = funding.get(r.get('s'))
                     if q:
                         self._attach_ticker_funding(

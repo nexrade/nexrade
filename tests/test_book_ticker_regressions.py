@@ -263,6 +263,25 @@ _TOOBIT_BOOK = [{
 }]
 
 
+def test_toobit_malformed_swap_does_not_alias_the_trading_pair():
+    bad = 'BCH-USDT-SWAPUSDT'
+    live = 'BCH-SWAP-USDT'
+    day = [{'s': bad, 'si': 'BCH-USDT-SWAP', 'c': '0'},
+           {'s': live, 'c': '183.77'}, {'s': 'SWAP-SWAP-USDT', 'c': '1'},
+           {'s': '1000PEPE-SWAP-USDT', 'c': '0'}]
+    sdk = _stub(_sdk(ToobitFutureSdk), get_tickers=day,
+                get_book_tickers=[{'s': bad, 'b': '0', 'a': '0'},
+                                  {'s': live, 'b': '183.76', 'a': '183.77'}],
+                get_funding_rate=[{'symbol': live, 'rate': '0.0001',
+                                   'nextFundingTime': '4102444800000'}])
+    rows = sdk.get_tickers_normalize(0)
+    assert [r['symbol'] for r in rows] == ['BCHUSDT', 'SWAPUSDT', '1000PEPEUSDT']
+    assert (rows[0]['bidPrice'], rows[0]['askPrice'], rows[0]['lastPrice']) == (183.76, 183.77, 183.77)
+    assert rows[0]['funding_rate'] == 0.0001
+    assert rows[0]['next_funding_time'] == 4102444800000
+    assert sdk.get_tickers(0)[0]['s'] == bad
+
+
 def test_toobit_tickers_normalize_merges_book_ticker():
     sdk = _stub(_sdk(ToobitFutureSdk),
                 get_tickers=list(_TOOBIT_24H),

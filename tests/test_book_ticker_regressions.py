@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -53,7 +54,9 @@ from nexrade.sdk.future.htx import HTXFutureSdk
 from nexrade.sdk.future.kraken import KrakenFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
 from nexrade.sdk.future.phemex import PhemexFutureSdk
+from nexrade.sdk.future.okx import OkxFutureSdk
 from nexrade.sdk.future.poloniex import PoloniexFutureSdk
+from nexrade.sdk.future.polymarket import PolymarketFutureSdk
 from nexrade.sdk.future.toobit import ToobitFutureSdk
 from nexrade.sdk.future.weex import WeexFutureSdk
 from nexrade.sdk.future.xt import XtFutureSdk
@@ -700,3 +703,85 @@ def test_bitunix_percent_to_fraction_once(percent, fraction, monkeypatch):
             assert row['funding_rate'] == pytest.approx(fraction, rel=1e-12, abs=0)
             assert row['next_funding_time'] == 4102444800000
             assert row['mark_price'] == 42000
+
+
+@pytest.mark.parametrize('failure', [
+    {**_XT_OK, 'result': {'symbols': []}},
+    {'returnCode': 1, 'msgInfo': 'unavailable'},
+    ConnectionError('offline'),
+])
+def test_xt_metadata_request_budget(failure):
+    sdk = _sdk(XtFutureSdk)
+    sdk.error_waiting = 0
+    api = sdk.session_unauth = Mock()
+    day = _xt_day() + [dict(_xt_day()[0], s=f'asset{i}_usdt') for i in range(100)]
+    api.get_tickers.return_value = {**_XT_OK, 'result': day}
+    api.get_ticker_books.return_value = {**_XT_OK, 'result': _xt_book(_time.time() * 1000)}
+    api.get_instruments_info.side_effect = [failure, {**_XT_OK, 'result': {'symbols': [
+        {'symbol': 'btc_usdt', 'contractSize': '0.001'},
+    ]}}]
+    rows = sdk.get_tickers_normalize(0)
+    assert len(rows) == len(day)
+    assert rows[0]['volume'] == 2 and rows[0]['bidPrice'] == 80111.3
+    assert len(api.method_calls) == 3
+    api.get_instruments_info.assert_called_once_with({})
+    # A later invocation can retry; a populated map needs no third request.
+    for expected in (3, 2):
+        api.reset_mock()
+        rows = sdk.get_tickers_normalize(0)
+        assert rows[0]['volume'] == pytest.approx(0.002)
+        assert len(api.method_calls) == expected
+
+
+def test_okx_funding_uses_bulk_native_settlement_and_preserves_book():
+    sdk = _sdk(OkxFutureSdk)
+    api = sdk.session_unauth = Mock()
+    api.get_tickers.return_value = {'code': '0', 'data': [
+        {'instId': coin + '-USDT-SWAP', 'last': '42', 'bidPx': '41', 'askPx': '43',
+         'volCcy24h': '2'} for coin in ('BTC', 'ETH', 'OLD', 'BAD', 'MISS')]}
+    future = 4102444800000
+    api.get_funding_rate.return_value = {'code': '0', 'data': [
+        {'instId': name, 'fundingRate': rate, 'fundingTime': str(ts),
+         'nextFundingTime': str(future + 3600000)} for name, rate, ts in [
+             ('ETH-USDT-SWAP', 0, future), ('BTC-USD-SWAP', '0.4', future),
+             ('BTC-USDT-SWAP', '-0.001', future), ('OLD-USDT-SWAP', '0.2', 1600000000000),
+             ('BAD-USDT-SWAP', 'NaN', future)]]}
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 2
+    api.get_funding_rate.assert_called_once_with({'instId': 'ANY'})
+    assert len(rows) == 5 and rows[0]['symbol'] == 'BTCUSDT'
+    assert rows[0]['funding_rate'] == -0.001 and rows[0]['next_funding_time'] == future
+    assert rows[1]['funding_rate'] == 0
+    assert all('funding_rate' not in row and 'next_funding_time' not in row for row in rows[2:])
+    assert all((r['bidPrice'], r['askPrice'], r['quoteVolume']) == (41, 43, 84) for r in rows)
+    api.reset_mock()
+    api.get_funding_rate.side_effect = ConnectionError('offline')
+    assert sdk.get_tickers_normalize(0) == [
+        {k: v for k, v in row.items() if k not in ('funding_rate', 'next_funding_time')}
+        for row in rows]
+    assert len(api.method_calls) == 2
+
+
+def test_polymarket_inline_funding_does_not_add_a_fourth_request():
+    sdk = _sdk(PolymarketFutureSdk)
+    api = sdk.session_unauth = Mock()
+    future = 4102444800000
+    api.get_tickers.return_value = [
+        {'instrument_id': i, 'symbol': symbol + '-USD', 'last_price': '42',
+         'mark_price': '42.5', 'funding_rate': rate, 'next_funding': ts}
+        for i, (symbol, rate, ts) in enumerate([
+            ('BTC', '-0.0001', future), ('ETH', 0, future), ('OLD', '0.2', 1600000000000),
+            ('BAD', 'inf', future), ('MISS', '0.1', None)])]
+    api.get_bbo.return_value = [{'instrument_id': 0, 'bid_price': '41', 'ask_price': '43'}]
+    api.get_statistics.return_value = []
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 3
+    api.get_tickers.assert_called_once_with({})
+    api.get_bbo.assert_called_once_with({})
+    api.get_statistics.assert_called_once_with({})
+    assert len(rows) == 5
+    assert (rows[0]['bidPrice'], rows[0]['askPrice']) == (41, 43)
+    assert rows[0]['next_funding_time'] == future and rows[0]['funding_rate'] == -0.0001
+    assert rows[0]['mark_price'] == 42.5 and rows[1]['funding_rate'] == 0
+    for row in rows[2:]:
+        assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)

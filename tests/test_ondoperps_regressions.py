@@ -467,8 +467,13 @@ def test_tickers_normalize_unified_schema_and_disabled_filter():
     sdk, _ = make_sdk()
     rows = sdk.get_tickers_normalize()
     assert len(rows) == 2
-    assert set(rows[0]) == set(_UNIFIED_TICKER_KEYS)
     btc = next(r for r in rows if r['symbol'] == 'BTCUSDT')
+    aapl = next(r for r in rows if r['symbol'] == 'AAPLUSDT')
+    assert set(btc) == set(_UNIFIED_TICKER_KEYS) | {'funding_rate', 'next_funding_time'}
+    assert btc['funding_rate'] == 0.0000125
+    assert btc['next_funding_time'] == 4102444800000
+    # A previous rate without an upcoming settlement must not add any fields.
+    assert set(aapl) == set(_UNIFIED_TICKER_KEYS)
     assert btc['lastPrice'] == 60566
     assert btc['bidPrice'] == 60564 and btc['askPrice'] == 60567
     assert btc['volume'] == 275.8261

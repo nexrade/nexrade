@@ -554,22 +554,30 @@ class XtFutureSdk(Base):
         """
         if not native_symbol:
             return 1.0
-        if not self._contract_sizes:
-            details = self.get_symbol_details(9999)
-            sizes = {}
-            if self.is_success(details):
-                result = details.get('result') or {}
-                symbols = result.get('symbols') if isinstance(result, dict) else result
-                for info in symbols or []:
-                    sym = info.get('symbol')
-                    if not sym:
-                        continue
-                    try:
-                        sizes[str(sym).lower()] = float(info.get('contractSize') or 1)
-                    except (TypeError, ValueError):
-                        continue
+        return self._load_contract_sizes().get(str(native_symbol).lower(), 1.0)
+
+    def _load_contract_sizes(self):
+        """Read the multiplier map once; a failed load stays retryable next call."""
+        if self._contract_sizes:
+            return self._contract_sizes
+        details = self.get_symbol_details(9999)
+        if not isinstance(details, dict) or not self.is_success(details):
+            return {}
+        result = details.get('result')
+        symbols = result.get('symbols') if isinstance(result, dict) else result
+        sizes = {}
+        for info in symbols if isinstance(symbols, list) else ():
+            if not isinstance(info, dict) or not info.get('symbol'):
+                continue
+            try:
+                size = float(info['contractSize'])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if 0 < size < float('inf'):
+                sizes[str(info['symbol']).lower()] = size
+        if sizes:
             self._contract_sizes = sizes
-        return self._contract_sizes.get(str(native_symbol).lower(), 1.0)
+        return sizes
 
     def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
         try:
@@ -715,6 +723,12 @@ class XtFutureSdk(Base):
                 _book,
             )
             records = self.unwrap_tickers_response(raw, candidate_paths=[('result',)])
+            # Never retry an empty metadata response per row: tickers, books
+            # and contract sizes together must cost at most three requests.
+            try:
+                sizes = self._load_contract_sizes() if records else {}
+            except Exception:
+                sizes = {}
             now_ms = time.time() * 1000
             book = {
                 b.get('s'): b
@@ -739,7 +753,7 @@ class XtFutureSdk(Base):
                         record.pop('r', None)
                 if record.get('a') is not None:
                     try:
-                        record['a'] = float(record['a']) * self._contract_size(record.get('s'))
+                        record['a'] = float(record['a']) * sizes.get(str(record.get('s')).lower(), 1.0)
                     except (TypeError, ValueError):
                         record.pop('a', None)
                 normalized.append(

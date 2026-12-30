@@ -768,6 +768,8 @@ class PolymarketFutureSdk(Base):
                     ts_keys=('timestamp', 'ts', 'time'),
                 )
                 if rec:
+                    self._attach_ticker_funding(
+                        rec, r.get('funding_rate'), r.get('next_funding'), r.get('mark_price'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

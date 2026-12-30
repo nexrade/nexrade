@@ -10,6 +10,7 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 import re
@@ -578,7 +579,8 @@ class OkxFutureSdk(Base):
         names (``last``, ``bidPx``, ``askPx``, ``open24h``, ``high24h``,
         ``low24h``, ``vol24h``, ``volCcy24h``). The shared helper strips ``-``
         from symbols via ``clean_symbol`` and accepts the short keys via
-        default candidate lists, so we only need to map the 24h volume keys.
+        default candidate lists. Match the bulk funding feed by native instId
+        before symbol cleanup; fundingTime is the upcoming settlement.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -586,7 +588,19 @@ class OkxFutureSdk(Base):
                 Empty list on error.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                try:
+                    response = self.session_unauth.get_funding_rate({'instId': 'ANY'})
+                    if not self.is_success(response):
+                        return {}
+                    return {row['instId']: row for row in response.get('data') or []
+                            if isinstance(row, dict) and isinstance(row.get('instId'), str)
+                            and row['instId']}
+                except Exception:
+                    # A missing funding board must not suppress valid tickers.
+                    return {}
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = self.unwrap_tickers_response(raw)
             normalized = []
             for r in records:
@@ -624,6 +638,11 @@ class OkxFutureSdk(Base):
                         base_vol = last_px = 0.0
                     if base_vol > 0 and last_px > 0:
                         rec['quoteVolume'] = base_vol * last_px
+                    quote = funding.get(native)
+                    if quote:
+                        self._attach_ticker_funding(
+                            rec, quote.get('fundingRate'), quote.get('fundingTime'),
+                            quote.get('markPx'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

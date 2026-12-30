@@ -861,6 +861,10 @@ class WeexFutureSdk(Base):
                 merged = {**r, **book.get(sym, {})} if sym and book else r
                 rec = normalize_ticker_record(merged)
                 if rec:
+                    # WEEX can publish crossed books. Treat an invalid pair as
+                    # unavailable without discarding the ticker or its funding.
+                    if not 0 < rec['bidPrice'] < rec['askPrice'] < float('inf'):
+                        rec['bidPrice'] = rec['askPrice'] = 0.0
                     q = funding.get(r.get('symbol'))
                     if q:
                         self._attach_ticker_funding(

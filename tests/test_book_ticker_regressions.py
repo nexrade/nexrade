@@ -301,6 +301,28 @@ def test_weex_tickers_normalize_merges_book_ticker():
     assert rec['lastPrice'] == pytest.approx(266.0)
 
 
+@pytest.mark.parametrize('bid,ask', [
+    ('0.02818', '0.00894'),  # crossed SIRENUSDT on the bulk feed
+    ('0.00894', '0.00894'), ('0', '0.00894'), ('0.00894', None),
+    ('NaN', '0.00894'), ('0.00894', 'inf'),
+])
+def test_weex_invalid_book_keeps_ticker_and_funding(bid, ask):
+    sdk = _sdk(WeexFutureSdk)
+    api = sdk.session_unauth = Mock()
+    api.get_ticker.return_value = [{'symbol': 'SIRENUSDT', 'lastPrice': '0.00894'}]
+    api.get_book_ticker.return_value = [
+        {'symbol': 'SIRENUSDT', 'bidPrice': bid, 'askPrice': ask}]
+    api.get_premium_index.return_value = [
+        {'symbol': 'SIRENUSDT', 'forecastFundingRate': '0.00105090',
+         'nextFundingTime': 4102444800000, 'markPrice': '0.00895'}]
+
+    rec, = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 3
+    assert rec['bidPrice'] == rec['askPrice'] == 0
+    assert rec['lastPrice'] == 0.00894 and rec['mark_price'] == 0.00895
+    assert rec['funding_rate'] == 0.00105090 and rec['next_funding_time'] == 4102444800000
+
+
 def test_weex_tickers_normalize_survives_book_failure():
     sdk = _stub(_sdk(WeexFutureSdk),
                 get_ticker=list(_WEEX_24H),

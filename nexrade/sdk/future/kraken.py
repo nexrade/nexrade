@@ -9,6 +9,7 @@ if str(root_dir) not in sys.path:
 from time import sleep
 from typing import Any, Dict
 from datetime import datetime
+from math import isfinite
 from nexrade.sdk.base import Base
 from nexrade.sdk.errors import *
 
@@ -392,37 +393,32 @@ self._user_key(''), response, 30,
             return self.log_error(e)
 
     def get_funding_rate_normalize(self, symbol):
-        """Return normalized funding rate dict.
+        """Current relative rate for this perpetual, not history or a prediction.
 
-        Returns::
-
-            {"funding_rate": 0.0001, "next_funding_time": 0, "mark_price": 0.0}
-
-        or ``self.error_message`` on failure.
+        The REST ticker has no explicit upcoming funding timestamp.
         """
         try:
-            raw = self.get_funding_rate(symbol)
-            if not self.is_success(raw):
+            native = self.reformat_symbol(symbol)
+            raw = self.get_tickers(delay=0)
+            if not native or not self.is_success(raw):
                 return self.error_message
-            rates = raw.get('rates', [])
-            if not rates:
+            item = next((row for row in raw.get('tickers') or []
+                         if isinstance(row, dict) and row.get('symbol') == native
+                         and row.get('tag') == 'perpetual'), None)
+            if not item or isinstance(item.get('relativeFundingRate'), bool):
                 return self.error_message
-            # The /v4 endpoint returns the WHOLE history in ascending
-            # (oldest-first) order — thousands of rows. Take the most recent
-            # by timestamp rather than assuming list position.
-            item = max(
-                rates,
-                key=lambda r: str(r.get('timestamp') or ''),
-            )
-            # `relativeFundingRate` is the per-funding-interval rate;
-            # `fundingRate` is the annualised figure and would not compare
-            # against other exchanges' per-interval rates.  uses
-            # relativeFundingRate.
+            try:
+                rate = float(item.get('relativeFundingRate'))
+            except (TypeError, ValueError, OverflowError):
+                return self.error_message
+            if not isfinite(rate):
+                return self.error_message
+            mark = item.get('markPrice')
+            mark = self._as_float(mark) if not isinstance(mark, bool) else 0.0
             return {
-                'funding_rate': float(
-                    item.get('relativeFundingRate', item.get('fundingRate', 0))),
+                'funding_rate': rate,
                 'next_funding_time': 0,
-                'mark_price': 0.0,
+                'mark_price': mark if isfinite(mark) else 0.0,
             }
         except Exception as e:
             return self.log_error(e)

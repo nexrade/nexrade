@@ -50,6 +50,7 @@ from nexrade.sdk.future.bitunix import BitunixFutureSdk
 from nexrade.sdk.future.mexc import MexcFutureSdk
 from nexrade.sdk.future.gate import GateFutureSdk
 from nexrade.sdk.future.htx import HTXFutureSdk
+from nexrade.sdk.future.kraken import KrakenFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
 from nexrade.sdk.future.phemex import PhemexFutureSdk
 from nexrade.sdk.future.poloniex import PoloniexFutureSdk
@@ -623,7 +624,8 @@ def test_batch_funding_requires_native_match(cls, method, rate, settle, monkeypa
     monkeypatch.setattr(sdk, 'get_tickers', lambda delay: payload(books))
     rows = sdk.get_tickers_normalize(0)
     assert len(rows) == len(books)
-    assert rows[0]['funding_rate'] == -0.001
+    expected = -0.00001 if cls is BitunixFutureSdk else -0.001
+    assert rows[0]['funding_rate'] == pytest.approx(expected)
     assert rows[0]['next_funding_time'] == future
     assert rows[1]['funding_rate'] == 0
     for row in rows[2:]:
@@ -643,3 +645,58 @@ def test_poloniex_ticker_suffix(monkeypatch):
     rows = sdk.get_tickers_normalize(0)
     assert [r['symbol'] for r in rows] == ['BTCUSDT', 'PERPUSDT', 'ETHUSDC', 'BTCUSDTPERP27']
     assert all((r['bidPrice'], r['askPrice']) == (41, 42) for r in rows)
+
+
+@pytest.mark.parametrize('stamp', [1798545342668999999, '1798545342668999999', 1798545342668])
+def test_phemex_ticker_uses_base_volume_quote_turnover_and_exact_ms(stamp):
+    payload = {'error': None, 'result': [{'symbol': 'BTCUSDT', 'lastRp': '42',
+               'volumeRq': '1.25', 'turnoverRv': '52.5', 'timestamp': stamp}]}
+    sdk = _stub(_sdk(PhemexFutureSdk), get_ticker_24hr_all=payload)
+    row, = sdk.get_tickers_normalize(0)
+    assert row['volume'] == 1.25 and row['quoteVolume'] == 52.5
+    assert row['timestamp'] == 1798545342668
+
+
+def test_kraken_live_relative_rate_not_absolute_prediction_or_history():
+    btc = {'symbol': 'PF_XBTUSD', 'tag': 'perpetual', 'relativeFundingRate': '-0.000025',
+           'fundingRate': -1.25, 'relativeFundingRatePrediction': 0.002, 'markPrice': '50000'}
+    raw = {'result': 'success', 'tickers': [dict(btc, symbol='PF_ETHUSD', relativeFundingRate=1),
+                                            dict(btc, tag='quarter', relativeFundingRate=2), btc]}
+    sdk = _stub(_sdk(KrakenFutureSdk), get_tickers=raw)
+    assert sdk.get_funding_rate_normalize('BTCUSDT') == {
+        'funding_rate': -0.000025, 'next_funding_time': 0, 'mark_price': 50000.0}
+    btc.update(relativeFundingRate=0, markPrice='NaN')
+    assert sdk.get_funding_rate_normalize('PF_XBTUSD') == {
+        'funding_rate': 0, 'next_funding_time': 0, 'mark_price': 0.0}
+    for invalid in (None, '', 'NaN', 'inf', False):
+        btc['relativeFundingRate'] = invalid
+        assert sdk.get_funding_rate_normalize('BTCUSDT') == sdk.error_message
+    del btc['relativeFundingRate']
+    assert sdk.get_funding_rate_normalize('BTCUSDT') == sdk.error_message
+    raw['tickers'].pop()
+    assert sdk.get_funding_rate_normalize('BTCUSDT') == sdk.error_message
+
+
+@pytest.mark.parametrize('percent, fraction', [
+    ('0.008501', 0.00008501), (-0.01, -0.0001), ('0', 0.0),
+    (None, None), ('NaN', None), ('inf', None), (False, None),
+])
+def test_bitunix_percent_to_fraction_once(percent, fraction, monkeypatch):
+    quote = {'symbol': 'BTCUSDT', 'fundingRate': percent, 'markPrice': '42000',
+             'nextFundingTime': '4102444800000'}
+    raw = {'code': 0, 'data': quote}
+    sdk = _stub(_sdk(BitunixFutureSdk), get_funding_rate=raw,
+                get_funding_rate_batch={'code': 0, 'data': [quote]})
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay: {
+        'code': 0, 'data': [{'symbol': 'BTCUSDT', 'lastPrice': '42001'}]})
+    single = sdk.get_funding_rate_normalize('BTCUSDT')
+    ticker, = sdk.get_tickers_normalize(0)
+    assert sdk.get_funding_rate('BTCUSDT')['data']['fundingRate'] == percent
+    if fraction is None:
+        assert single == sdk.error_message
+        assert 'funding_rate' not in ticker and 'next_funding_time' not in ticker
+    else:
+        for row in (single, ticker):
+            assert row['funding_rate'] == pytest.approx(fraction, rel=1e-12, abs=0)
+            assert row['next_funding_time'] == 4102444800000
+            assert row['mark_price'] == 42000

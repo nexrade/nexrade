@@ -639,7 +639,10 @@ class PhemexFutureSdk(Base):
                 if not isinstance(r, dict):
                     continue
                 record = dict(r)
+                # Preserve integer precision even when the feed serializes ns as text.
                 ts = record.get('timestamp')
+                if isinstance(ts, str) and ts.strip().isascii() and ts.strip().isdigit():
+                    ts = int(ts.strip())
                 if isinstance(ts, (int, float)) and ts > 10 ** 17:
                     record['timestamp'] = int(ts) // 10 ** 6   # ns -> ms
                 normalized.append(

@@ -13,6 +13,7 @@ from typing import Any, Dict
 from datetime import datetime
 import random
 
+from math import isfinite
 from nexrade.sdk.base import Base
 from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
@@ -616,7 +617,8 @@ class BitunixFutureSdk(Base):
                     q = funding.get(r.get('symbol'))
                     if q:
                         self._attach_ticker_funding(
-                            rec, q.get('fundingRate'), q.get('nextFundingTime'), q.get('markPrice'))
+                            rec, self._funding_fraction(q.get('fundingRate')),
+                            q.get('nextFundingTime'), q.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:
@@ -717,6 +719,17 @@ class BitunixFutureSdk(Base):
             config[wanted] = cache_dict['value']
         return config
 
+    @staticmethod
+    def _funding_fraction(value):
+        """Both Bitunix funding feeds use percentage points, not fractions."""
+        if isinstance(value, bool):
+            return None
+        try:
+            percent = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return percent / 100.0 if isfinite(percent) else None
+
     def get_funding_rate(self, symbol):
         """Fetch current funding rate."""
         try:
@@ -738,8 +751,11 @@ class BitunixFutureSdk(Base):
             data = raw.get('data') or {}
             # data can be list or dict depending on endpoint
             item = data[0] if isinstance(data, list) and data else data
+            rate = self._funding_fraction(item.get('fundingRate'))
+            if rate is None:
+                return self.error_message
             return {
-                'funding_rate': float(item.get('fundingRate') or 0),
+                'funding_rate': rate,
                 'next_funding_time': self._next_funding_ms(item.get('nextFundingTime')),
                 'mark_price': float(item.get('markPrice') or 0),
             }

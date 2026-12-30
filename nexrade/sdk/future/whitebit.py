@@ -655,12 +655,8 @@ class WhiteBitFutureSdk(Base):
         """
         Return all 24h tickers in the unified nexrade ticker schema.
 
-        WhiteBit "/api/v4/public/futures" returns a plain list of market
-        dicts (no envelope). Symbols are like BTC_PERP; the shared helper
-        strips _ via clean_symbol so the unified symbol is BTCPERP
-        (WhiteBit futures use this naming natively). change_percent is the
-        24h percent change (already in percent units), change is the
-        absolute change, and volume_quote is the quote-volume.
+        Convert WhiteBIT market IDs (BTC_PERP) to the same canonical pairs
+        (BTCUSDT) used by positions and precision lookups.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -672,9 +668,13 @@ class WhiteBitFutureSdk(Base):
             records = self.unwrap_tickers_response(raw)
             normalized = []
             for r in records:
+                if not isinstance(r, dict):
+                    continue
+                native = r.get('ticker_id') or r.get('name') or r.get('symbol')
+                if not native:
+                    continue
                 rec = self.normalize_ticker_record(
-                    r,
-                    symbol_keys=('symbol', 'name', 'ticker_id'),
+                    {**r, 'symbol': self.unformat_symbol(native)},
                     last_keys=('lastPrice', 'last_price', 'last', 'price'),
                     bid_keys=('bidPrice', 'bid', 'bestBidPrice'),
                     ask_keys=('askPrice', 'ask', 'bestAskPrice'),

@@ -588,6 +588,26 @@ def test_run_parallel_propagates_exceptions():
         run_parallel(lambda: 1, _boom)
 
 
+def test_whitebit_tickers_use_position_and_precision_symbols():
+    sdk = _sdk(WhiteBitFutureSdk)
+    api = sdk.session_unauth = Mock()
+    btc = {'ticker_id': 'BTC_PERP', 'last_price': '42', 'bid': '41', 'ask': '43',
+           'funding_rate': '-0.0002', 'next_funding_rate_timestamp': '4102444800000',
+           'mark_price': '42.5'}
+    api.get_futures_markets.return_value = {'success': True, 'result': [
+        btc, {'ticker_id': '1000PEPE_PERP'}, {'name': 'ETH-PERP'},
+        {'symbol': 'SOLUSDT'}, {}, None]}
+
+    rows = sdk.get_tickers_normalize(0)
+    assert [r['symbol'] for r in rows] == ['BTCUSDT', '1000PEPEUSDT', 'ETHUSDT', 'SOLUSDT']
+    assert sdk.reformat_symbol(rows[0]['symbol']) == 'BTC_PERP'
+    assert (rows[0]['bidPrice'], rows[0]['askPrice'], rows[0]['lastPrice']) == (41, 43, 42)
+    assert rows[0]['funding_rate'] == -0.0002 and rows[0]['next_funding_time'] == 4102444800000
+    assert rows[0]['mark_price'] == 42.5
+    assert 'symbol' not in btc and btc['ticker_id'] == 'BTC_PERP'
+    api.get_futures_markets.assert_called_once_with()
+
+
 @pytest.mark.parametrize('cls,rate,time,mark', [
     (BybitFutureSdk, 'fundingRate', 'nextFundingTime', 'markPrice'),
     (HotcoinFutureSdk, 'nextFundingRate', 'nextFundingRateTimestamp', 'markPrice'),

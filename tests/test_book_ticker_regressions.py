@@ -51,6 +51,8 @@ from nexrade.sdk.future.bitunix import BitunixFutureSdk
 from nexrade.sdk.future.mexc import MexcFutureSdk
 from nexrade.sdk.future.gate import GateFutureSdk
 from nexrade.sdk.future.htx import HTXFutureSdk
+from nexrade.sdk.future.hyperliquid import HyperliquidFutureSdk
+from nexrade.sdk.future.tradexyz import TradexyzFutureSdk
 from nexrade.sdk.future.kraken import KrakenFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
 from nexrade.sdk.future.phemex import PhemexFutureSdk
@@ -706,7 +708,7 @@ def test_bitunix_percent_to_fraction_once(percent, fraction, monkeypatch):
 
 
 @pytest.mark.parametrize('failure', [
-    {**_XT_OK, 'result': {'symbols': []}},
+    [],
     {'returnCode': 1, 'msgInfo': 'unavailable'},
     ConnectionError('offline'),
 ])
@@ -717,20 +719,24 @@ def test_xt_metadata_request_budget(failure):
     day = _xt_day() + [dict(_xt_day()[0], s=f'asset{i}_usdt') for i in range(100)]
     api.get_tickers.return_value = {**_XT_OK, 'result': day}
     api.get_ticker_books.return_value = {**_XT_OK, 'result': _xt_book(_time.time() * 1000)}
-    api.get_instruments_info.side_effect = [failure, {**_XT_OK, 'result': {'symbols': [
-        {'symbol': 'btc_usdt', 'contractSize': '0.001'},
-    ]}}]
+    api.get_contracts_gecko.side_effect = [failure, [
+        {'symbol': 'btc_usdt', 'contractSize': '0.001', 'product_type': 'PERPETUAL',
+         'next_funding_rate': '-0.0001', 'next_funding_rate_timestamp': 4102444800000},
+    ], failure]
     rows = sdk.get_tickers_normalize(0)
     assert len(rows) == len(day)
     assert rows[0]['volume'] == 2 and rows[0]['bidPrice'] == 80111.3
     assert len(api.method_calls) == 3
-    api.get_instruments_info.assert_called_once_with({})
-    # A later invocation can retry; a populated map needs no third request.
-    for expected in (3, 2):
+    api.get_contracts_gecko.assert_called_once_with({})
+    assert 'funding_rate' not in rows[0]
+    # Refresh funding on every call, reuse only sizes after a failed refresh.
+    for has_quote in (True, False):
         api.reset_mock()
         rows = sdk.get_tickers_normalize(0)
         assert rows[0]['volume'] == pytest.approx(0.002)
-        assert len(api.method_calls) == expected
+        assert ('funding_rate' in rows[0]) == has_quote
+        assert len(api.method_calls) == 3
+        api.get_instruments_info.assert_not_called()
 
 
 def test_okx_funding_uses_bulk_native_settlement_and_preserves_book():
@@ -785,3 +791,76 @@ def test_polymarket_inline_funding_does_not_add_a_fourth_request():
     assert rows[0]['mark_price'] == 42.5 and rows[1]['funding_rate'] == 0
     for row in rows[2:]:
         assert not {'funding_rate', 'next_funding_time', 'mark_price'}.intersection(row)
+
+
+
+def test_xt_contract_feed_pairs_only_current_perpetual_funding():
+    day = [dict(_xt_day()[0], s=name) for name in
+           ('btc_usdt', 'btc_usdt_270326', 'eth_usdt', 'sol_usdt', 'other_usdt')]
+    contract = {'symbol': 'btc_usdt', 'product_type': 'PERPETUAL', 'contractSize': '0.001',
+                'funding_rate': 0.99, 'next_funding_rate': '-0.0002',
+                'next_funding_rate_timestamp': 4102444800000}
+    sdk = _stub(_sdk(XtFutureSdk), get_tickers={**_XT_OK, 'result': day},
+                get_ticker_books=ConnectionError('offline'), get_contracts_gecko=[
+                    dict(contract, symbol='btc_usdt_270326', product_type='CURRENT_QUARTER'),
+                    dict(contract, symbol='eth_usdt', next_funding_rate=0),
+                    dict(contract, symbol='sol_usdt', next_funding_rate_timestamp=1000),
+                    None, contract])
+    rows = sdk.get_tickers_normalize(0)
+    assert len(rows) == len(day)
+    assert rows[0]['funding_rate'] == -0.0002 and rows[0]['next_funding_time'] == 4102444800000
+    assert rows[2]['funding_rate'] == 0
+    assert rows[1]['volume'] == pytest.approx(0.002)
+    assert all('funding_rate' not in rows[i] for i in (1, 3, 4))
+
+
+@pytest.mark.parametrize('page2', [None, ConnectionError('offline')])
+def test_phemex_bulk_funding_two_page_budget(page2):
+    sdk = _sdk(PhemexFutureSdk)
+    api = sdk.session_unauth = Mock()
+    api.get_ticker_24hr_all.return_value = {'error': None, 'result': [
+        {'symbol': s, 'lastRp': '42', 'markRp': '42.5', 'bidRp': '41', 'askRp': '43'}
+        for s in ('BTCUSDT', 'ETHUSDT', 'OLDUSDT', 'MISSUSDT')]}
+    row = {'symbol': 'BTCUSDT', 'fundingRate': '0', 'nextfundingTime': 4102444800000,
+           'toNextfundingInterval': 1200}
+    first = {'code': 0, 'data': {'total': 3000, 'rows': [
+        dict(row, symbol='OLDUSDT', nextfundingTime=1000), row]}}
+    second = {'code': 0, 'data': {'total': 3000, 'rows': [
+        dict(row, symbol='ETHUSDT', fundingRate='-0.0001')]}}
+    api.get_real_funding_rates.side_effect = [first, page2 or second]
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 3
+    assert [c.args[0]['pageNum'] for c in api.get_real_funding_rates.call_args_list] == [1, 2]
+    assert len(rows) == 4 and rows[0]['funding_rate'] == 0
+    assert rows[0]['next_funding_time'] == 4102444800000 and rows[0]['mark_price'] == 42.5
+    assert all('funding_rate' not in r for r in rows[2:])
+    assert rows[1].get('funding_rate') == (-0.0001 if page2 is None else None)
+    api.reset_mock()
+    api.get_real_funding_rates.side_effect = ConnectionError('offline')
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 2 and len(rows) == 4
+    assert all(r['bidPrice'] == 41 and 'funding_rate' not in r for r in rows)
+
+
+@pytest.mark.parametrize('cls,prefix', [(HyperliquidFutureSdk, ''), (TradexyzFutureSdk, 'xyz:')])
+def test_hourly_funding_is_bound_to_fresh_active_snapshot(cls, prefix, monkeypatch):
+    sdk = _sdk(cls)
+    now = 1798606800  # UTC hour boundary
+    monkeypatch.setattr('nexrade.sdk.future.hyperliquid.time.time', lambda: now)
+    api = sdk.session_unauth = Mock()
+    ctx = {'midPx': '99', 'funding': '-0.0000125', 'markPx': '100', 'impactPxs': ['98', '101']}
+    universe = [{'name': prefix + k, 'isDelisted': k == 'OLD'}
+                for k in ('LIVE', 'ZERO', 'OLD', 'NOBOOK', 'BAD')]
+    api.get_meta_and_asset_ctxs.return_value = [{'universe': universe}, [
+        ctx, dict(ctx, funding='0'), ctx, dict(ctx, midPx=None), dict(ctx, funding='NaN')]]
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 1 and len(rows) == 5
+    assert rows[0]['funding_rate'] == -0.0000125 and rows[0]['mark_price'] == 100
+    assert rows[0]['next_funding_time'] == (now + 3600) * 1000
+    assert rows[1]['funding_rate'] == 0
+    assert all('funding_rate' not in r for r in rows[2:])
+    cached = sdk.get_tickers(0)
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay: cached)
+    now += 3600
+    rows = sdk.get_tickers_normalize(7200)
+    assert len(rows) == 5 and all('funding_rate' not in r for r in rows)

@@ -148,6 +148,10 @@ class PhemexFutureApi:
         """Get 24hr ticker for all symbols"""
         return self.public_request('GET', '/md/v3/ticker/24hr/all', None)
     
+    def get_real_funding_rates(self, params):
+        """Current funding rates and settlement times, paginated by symbol."""
+        return self.public_request('GET', '/contract-biz/public/real-funding-rates', params)
+
     def get_funding_rate(self, params):
         """Get funding rate history
         params: {'symbol': 'BTCUSD'}

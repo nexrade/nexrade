@@ -156,6 +156,10 @@ class XtFutureApi:
         """Best bid/ask for EVERY contract (bulk; no symbol param needed)."""
         return self.public_request('GET', '/future/market/v1/public/q/ticker/books', params)
 
+    def get_contracts_gecko(self, params):
+        """All contract sizes and upcoming perpetual funding in one response."""
+        return self.public_request('GET', '/future/market/v1/public/cg/contracts', params)
+
     def get_instruments_info(self, params=None):
         """Contract configuration for all listed symbols."""
         return self.public_request('GET', '/future/market/v3/public/symbol/list', params)

@@ -518,6 +518,9 @@ class HyperliquidFutureSdk(Base):
         live on their own dex (``nexrade/sdk/future/tradexyz.py``), where
         this same call returns that dex's universe keyed by bare name.
 
+        Active main and xyz contexts carry a schedule-derived
+        ``nextFundingTime`` (Unix ms) pinned to the fetched hour.
+
         Returns:
             dict ``{coin_name: ctx_dict}``, or ``self.error_message`` on
             failure. Cache sub-key is ``"ctx"`` to avoid colliding with
@@ -529,6 +532,9 @@ class HyperliquidFutureSdk(Base):
                 return cacheDict['value']
         try:
             params = {}
+            # Main and xyz settle on the UTC hour. Derive the boundary once
+            # at request start, never when reading a cached or slow response.
+            next_hour = (int(time.time()) // 3600 + 1) * 3_600_000
             response = self.session_unauth.get_meta_and_asset_ctxs(params)
             if self.is_success(response):
                 # response is [meta, ctxs] — two parallel arrays; zip the
@@ -543,6 +549,9 @@ class HyperliquidFutureSdk(Base):
                             # Key by the bare display name so a builder dex
                             # (xyz:NVDA) matches the symbol callers pass
                             # (NVDA); on the main dex this is a no-op.
+                            if (self.dex.lower() in ('', 'xyz') and not asset.get('isDelisted')
+                                    and ctx.get('funding') not in (None, '')):
+                                ctx = {**ctx, 'nextFundingTime': next_hour}
                             tickers[self._display_symbol(name)] = ctx
 
                 self.redis_cache.save_data(self.redis_cache.TICKER, self._cache_key(), "ctx", tickers, 9999)
@@ -579,7 +588,7 @@ class HyperliquidFutureSdk(Base):
                     prev = float(ctx.get('prevDayPx') or 0)
                     change = mid - prev
                     impact = ctx.get('impactPxs') or []
-                    normalized.append({
+                    rec = {
                         'symbol': self.clean_symbol(self._display_symbol(symbol)),
                         'lastPrice': mid,
                         'bidPrice': float(impact[0]) if impact else 0,
@@ -592,7 +601,12 @@ class HyperliquidFutureSdk(Base):
                         'priceChange': change,
                         'priceChangePercent': (change / prev * 100) if prev else 0,
                         'timestamp': int(time.time() * 1000), 'count': 0
-                    })
+                    }
+                    # A delisted or unpriced market must not gain a funding quote.
+                    if 0 < mid < float('inf') and self.dex.lower() in ('', 'xyz'):
+                        self._attach_ticker_funding(
+                            rec, ctx.get('funding'), ctx.get('nextFundingTime'), ctx.get('markPx'))
+                    normalized.append(rec)
                 except (AttributeError, TypeError, ValueError):
                     continue
             return normalized

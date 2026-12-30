@@ -565,8 +565,11 @@ class XtFutureSdk(Base):
             return {}
         result = details.get('result')
         symbols = result.get('symbols') if isinstance(result, dict) else result
+        return self._remember_contract_sizes(symbols if isinstance(symbols, list) else [])
+
+    def _remember_contract_sizes(self, symbols):
         sizes = {}
-        for info in symbols if isinstance(symbols, list) else ():
+        for info in symbols:
             if not isinstance(info, dict) or not info.get('symbol'):
                 continue
             try:
@@ -576,8 +579,9 @@ class XtFutureSdk(Base):
             if 0 < size < float('inf'):
                 sizes[str(info['symbol']).lower()] = size
         if sizes:
-            self._contract_sizes = sizes
-        return sizes
+            # Retain known multipliers when the latest board is incomplete.
+            self._contract_sizes = {**self._contract_sizes, **sizes}
+        return self._contract_sizes
 
     def get_klines(self, symbol, timeframe, start_time, end_time, limit=200):
         try:
@@ -718,17 +722,23 @@ class XtFutureSdk(Base):
                 except Exception:
                     return []
 
-            raw, book_resp = run_parallel(
-                lambda: self.get_tickers(delay),
-                _book,
-            )
+            def _contracts():
+                # This replaces the metadata request, never a fourth call.
+                # Only sizes are reusable; funding must be from this snapshot.
+                try:
+                    rows = self.session_unauth.get_contracts_gecko({})
+                    if not isinstance(rows, list):
+                        return {}
+                    return {row['symbol'].lower(): row for row in rows
+                            if isinstance(row, dict) and isinstance(row.get('symbol'), str)
+                            and row['symbol']}
+                except Exception:
+                    return {}
+
+            raw, book_resp, contracts = run_parallel(
+                lambda: self.get_tickers(delay), _book, _contracts)
             records = self.unwrap_tickers_response(raw, candidate_paths=[('result',)])
-            # Never retry an empty metadata response per row: tickers, books
-            # and contract sizes together must cost at most three requests.
-            try:
-                sizes = self._load_contract_sizes() if records else {}
-            except Exception:
-                sizes = {}
+            sizes = self._remember_contract_sizes(contracts.values())
             now_ms = time.time() * 1000
             book = {
                 b.get('s'): b
@@ -742,6 +752,7 @@ class XtFutureSdk(Base):
                 if not isinstance(r, dict):
                     continue
                 record = dict(r)
+                native = str(record.get('s') or '').lower()
                 b = book.get(record.get('s'))
                 if b:
                     record['bp'] = b.get('bp')
@@ -753,26 +764,31 @@ class XtFutureSdk(Base):
                         record.pop('r', None)
                 if record.get('a') is not None:
                     try:
-                        record['a'] = float(record['a']) * sizes.get(str(record.get('s')).lower(), 1.0)
+                        record['a'] = float(record['a']) * sizes.get(native, 1.0)
                     except (TypeError, ValueError):
                         record.pop('a', None)
-                normalized.append(
-                    self.normalize_ticker_record(
-                        record,
-                        last_keys=('c',),
-                        bid_keys=('bp',),   # only ever present via the book merge
-                        ask_keys=('ap',),
-                        open_keys=('o',),
-                        high_keys=('h',),
-                        low_keys=('l',),
-                        vol_keys=('a',),
-                        quote_vol_keys=('v',),
-                        change_keys=(),
-                        change_pct_keys=('r',),
-                        ts_keys=('t',),
-                    )
+                rec = self.normalize_ticker_record(
+                    record,
+                    last_keys=('c',),
+                    bid_keys=('bp',),   # only ever present via the book merge
+                    ask_keys=('ap',),
+                    open_keys=('o',),
+                    high_keys=('h',),
+                    low_keys=('l',),
+                    vol_keys=('a',),
+                    quote_vol_keys=('v',),
+                    change_keys=(),
+                    change_pct_keys=('r',),
+                    ts_keys=('t',),
                 )
-            return [r for r in normalized if r]
+                if rec:
+                    quote = contracts.get(native)
+                    if quote and quote.get('product_type') == 'PERPETUAL':
+                        self._attach_ticker_funding(
+                            rec, quote.get('next_funding_rate'),
+                            quote.get('next_funding_rate_timestamp'))
+                    normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

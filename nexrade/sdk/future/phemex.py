@@ -11,6 +11,7 @@ from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 import re
@@ -624,7 +625,31 @@ class PhemexFutureSdk(Base):
                 Empty list on error.
         """
         try:
-            raw = self.get_tickers(delay)
+            def _funding():
+                # One ticker call leaves room for at most two funding pages.
+                quotes = {}
+                for page in (1, 2):
+                    try:
+                        response = self.session_unauth.get_real_funding_rates(
+                            {'symbol': 'ALL', 'pageNum': page, 'pageSize': 1000})
+                        if not isinstance(response, dict) or response.get('code') != 0:
+                            break
+                        data = response.get('data') or {}
+                        rows = data.get('rows')
+                        if not isinstance(rows, list) or not rows:
+                            break
+                        for row in rows:
+                            if (isinstance(row, dict) and isinstance(row.get('symbol'), str)
+                                    and row['symbol']):
+                                quotes[row['symbol']] = row
+                        if len(rows) >= int(data.get('total') or 0):
+                            break
+                    except Exception:
+                        # A failed page must not discard the book or earlier quotes.
+                        break
+                return quotes
+
+            raw, funding = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = self.unwrap_tickers_response(
                 raw, candidate_paths=[("result",), ("data",)]
             )
@@ -645,21 +670,27 @@ class PhemexFutureSdk(Base):
                     ts = int(ts.strip())
                 if isinstance(ts, (int, float)) and ts > 10 ** 17:
                     record['timestamp'] = int(ts) // 10 ** 6   # ns -> ms
-                normalized.append(
-                    self.normalize_ticker_record(
-                        record,
-                        last_keys=("lastPrice", "lastRp", "last", "price"),
-                        bid_keys=("bidPrice", "bidRp", "bestBidPrice", "bid"),
-                        ask_keys=("askPrice", "askRp", "bestAskPrice", "ask"),
-                        open_keys=("openPrice", "openRp", "open"),
-                        high_keys=("highPrice", "highRp", "high"),
-                        low_keys=("lowPrice", "lowRp", "low"),
-                        vol_keys=("volume", "volumeRq", "v"),
-                        quote_vol_keys=("quoteVolume", "turnoverRv", "amount", "qv"),
-                        ts_keys=("timestamp", "ts", "t"),
-                    )
+                rec = self.normalize_ticker_record(
+                    record,
+                    last_keys=("lastPrice", "lastRp", "last", "price"),
+                    bid_keys=("bidPrice", "bidRp", "bestBidPrice", "bid"),
+                    ask_keys=("askPrice", "askRp", "bestAskPrice", "ask"),
+                    open_keys=("openPrice", "openRp", "open"),
+                    high_keys=("highPrice", "highRp", "high"),
+                    low_keys=("lowPrice", "lowRp", "low"),
+                    vol_keys=("volume", "volumeRq", "v"),
+                    quote_vol_keys=("quoteVolume", "turnoverRv", "amount", "qv"),
+                    ts_keys=("timestamp", "ts", "t"),
                 )
-            return [r for r in normalized if r]
+                if rec:
+                    quote = funding.get(r.get('symbol'))
+                    if quote:
+                        # nextfundingTime (lowercase f) is absolute, not the countdown.
+                        self._attach_ticker_funding(
+                            rec, quote.get('fundingRate'), quote.get('nextfundingTime'),
+                            r.get('markRp'))
+                    normalized.append(rec)
+            return normalized
         except Exception as e:
             return self.log_error(e) or []
 

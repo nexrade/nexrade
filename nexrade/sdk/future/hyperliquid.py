@@ -561,7 +561,7 @@ class HyperliquidFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers_normalize(self, delay=-1):
-        """Get normalized tickers for all perp symbols.
+        """Get perpetual tickers as USD pairs, preserving base multipliers (kPEPE → KPEPEUSD).
 
         Maps the name-keyed context dicts from ``get_tickers()`` onto the
         unified 13-key ticker schema. Hyperliquid publishes no intraday
@@ -588,8 +588,12 @@ class HyperliquidFutureSdk(Base):
                     prev = float(ctx.get('prevDayPx') or 0)
                     change = mid - prev
                     impact = ctx.get('impactPxs') or []
+                    # Display names are native bases, including multiplier prefixes.
+                    pair = self.clean_symbol(self._display_symbol(symbol))
+                    if pair and not pair.endswith('USD'):
+                        pair += 'USD'
                     rec = {
-                        'symbol': self.clean_symbol(self._display_symbol(symbol)),
+                        'symbol': pair,
                         'lastPrice': mid,
                         'bidPrice': float(impact[0]) if impact else 0,
                         'askPrice': float(impact[1]) if len(impact) > 1 else 0,

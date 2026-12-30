@@ -291,13 +291,13 @@ def test_market_data_reads_send_the_prefixed_coin():
     assert fake.calls[-1] == ('get_trades', {'symbol': 'xyz:NVDA'})
 
 
-def test_tickers_are_keyed_and_normalized_by_bare_name():
+def test_tickers_keep_raw_names_and_normalize_to_usd_pairs():
     sdk, _ = make_sdk()
     raw = sdk.get_tickers(-1)
     assert set(raw) == {'XYZ100', 'TSLA', 'NVDA', 'HOOD'}
     norm = sdk.get_tickers_normalize(-1)
-    assert {n['symbol'] for n in norm} == {'XYZ100', 'TSLA', 'NVDA', 'HOOD'}
-    nvda = next(n for n in norm if n['symbol'] == 'NVDA')
+    assert {n['symbol'] for n in norm} == {'XYZ100USD', 'TSLAUSD', 'NVDAUSD', 'HOODUSD'}
+    nvda = next(n for n in norm if n['symbol'] == 'NVDAUSD')
     assert nvda['lastPrice'] == 301.5
     assert nvda['bidPrice'] == 301.4
     assert nvda['askPrice'] == 301.6

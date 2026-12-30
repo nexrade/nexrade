@@ -936,3 +936,19 @@ def test_lighter_hourly_ticker_funding_joins_own_market_ids(monkeypatch):
 
     api.get_funding_rates.side_effect = crossing_hour
     assert sdk.get_tickers_normalize(0) == fallback
+
+
+@pytest.mark.parametrize('cls,prefix', [(HyperliquidFutureSdk, ''), (TradexyzFutureSdk, 'xyz:')])
+def test_ticker_usd_pairs_preserve_multipliers(cls, prefix, monkeypatch):
+    sdk = _sdk(cls)
+    names = ['BTC', 'ETH', 'SOL', 'HYPE', 'ATOM', 'kPEPE', 'kBONK', 'PEPE', 'NVDA', 'BTC-USD']
+    raw = {prefix + name: {'midPx': '42', 'prevDayPx': '41', 'funding': '-0.0001',
+                           'nextFundingTime': 4102444800000, 'markPx': '42.5'} for name in names}
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay: raw)
+    rows = sdk.get_tickers_normalize(0)
+    assert [r['symbol'] for r in rows] == [
+        'BTCUSD', 'ETHUSD', 'SOLUSD', 'HYPEUSD', 'ATOMUSD', 'KPEPEUSD', 'KBONKUSD',
+        'PEPEUSD', 'NVDAUSD', 'BTCUSD']
+    assert all(r['lastPrice'] == 42 and r['funding_rate'] == -0.0001
+               and r['next_funding_time'] == 4102444800000 for r in rows)
+    assert list(raw) == [prefix + name for name in names]

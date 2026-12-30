@@ -802,6 +802,8 @@ self._user_key(''), response, 30,
         Two field names need explicit mapping: high24h / low24h are not in
         the shared helper's default key tuples, and lastTime is an ISO-8601
         STRING rather than an epoch number, so it is converted here.
+        Active perpetuals accrue relativeFundingRate until the next UTC
+        hour. Anchor that boundary to serverTime, including on cache hits.
 
         Returns:
             list[dict]: one dict per symbol, in the format described by
@@ -813,6 +815,19 @@ self._user_key(''), response, 30,
             records = self.unwrap_tickers_response(
                 raw, candidate_paths=[('tickers',), ('result',), ('data',)]
             )
+            # lastTime dates the last trade, not the funding snapshot. Never
+            # advance a cached quote to the next hour using the local clock.
+            settlement = 0
+            server_time = raw.get('serverTime') if isinstance(raw, dict) else None
+            if isinstance(server_time, str):
+                try:
+                    # Only whole seconds matter; Kraken sends variable fractions.
+                    stamp = re.sub(r'\.\d+', '', server_time).replace('Z', '+00:00')
+                    snapshot = datetime.fromisoformat(stamp)
+                    if snapshot.tzinfo is not None:
+                        settlement = (int(snapshot.timestamp()) // 3600 + 1) * 3_600_000
+                except (ValueError, OverflowError, OSError):
+                    pass
             normalized = []
             for r in records:
                 if not isinstance(r, dict):
@@ -844,6 +859,9 @@ self._user_key(''), response, 30,
                     ts_keys=('lastTime', 'timestamp', 'ts', 't'),
                 )
                 if rec:
+                    if r.get('tag') == 'perpetual' and not r.get('suspended'):
+                        self._attach_ticker_funding(
+                            rec, r.get('relativeFundingRate'), settlement, r.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

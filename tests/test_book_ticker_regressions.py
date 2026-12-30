@@ -54,6 +54,7 @@ from nexrade.sdk.future.htx import HTXFutureSdk
 from nexrade.sdk.future.hyperliquid import HyperliquidFutureSdk
 from nexrade.sdk.future.tradexyz import TradexyzFutureSdk
 from nexrade.sdk.future.kraken import KrakenFutureSdk
+from nexrade.sdk.future.lighter import LighterFutureSdk
 from nexrade.sdk.future.kucoin import KuCoinFutureSdk
 from nexrade.sdk.future.phemex import PhemexFutureSdk
 from nexrade.sdk.future.okx import OkxFutureSdk
@@ -864,3 +865,74 @@ def test_hourly_funding_is_bound_to_fresh_active_snapshot(cls, prefix, monkeypat
     now += 3600
     rows = sdk.get_tickers_normalize(7200)
     assert len(rows) == 5 and all('funding_rate' not in r for r in rows)
+
+
+def test_kraken_hourly_ticker_funding_uses_snapshot_time(monkeypatch):
+    sdk = _sdk(KrakenFutureSdk)
+    now = 1798615800  # 2026-12-30 07:30 UTC
+    monkeypatch.setattr('nexrade.sdk.base.time.time', lambda: now)
+    api = sdk.session_unauth = Mock()
+    row = {'symbol': 'PF_XBTUSD', 'tag': 'perpetual', 'suspended': False,
+           'bid': 41, 'ask': 43, 'last': 42, 'relativeFundingRate': '-0.000025',
+           'relativeFundingRatePrediction': 0.1, 'fundingRate': 2, 'markPrice': '42.5',
+           'lastTime': '2026-12-29T22:00:00Z'}
+    snapshot = {'result': 'success', 'serverTime': '2026-12-30T07:30:00.64Z',
+                'tickers': [row, dict(row, relativeFundingRate=0), dict(row, suspended=True),
+                            dict(row, tag='quarter'), dict(row, relativeFundingRate='NaN'),
+                            dict(row, relativeFundingRate=None)]}
+    api.get_tickers.return_value = snapshot
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 1 and len(rows) == 6
+    assert rows[0]['next_funding_time'] == 1798617600000
+    assert rows[0]['funding_rate'] == -0.000025 and rows[0]['mark_price'] == 42.5
+    assert rows[1]['funding_rate'] == 0
+    assert all('funding_rate' not in r for r in rows[2:])
+    # A cached response must not advance its funding to another hour.
+    monkeypatch.setattr(sdk, 'get_tickers', lambda delay: snapshot)
+    now += 1800
+    for stamp in ('2026-12-30T07:30:00Z', None, 'bad'):
+        snapshot['serverTime'] = stamp
+        rows = sdk.get_tickers_normalize(7200)
+        assert len(rows) == 6 and all('next_funding_time' not in r for r in rows)
+        assert (rows[0]['bidPrice'], rows[0]['askPrice']) == (41, 43)
+
+
+def test_lighter_hourly_ticker_funding_joins_own_market_ids(monkeypatch):
+    sdk = _sdk(LighterFutureSdk)
+    now = 1798615800
+    monkeypatch.setattr('nexrade.sdk.future.lighter.time.time', lambda: now)
+    api = sdk.session_unauth = Mock()
+    api.get_order_book_details.return_value = {'code': 200, 'order_book_details': [
+        {'market_id': i, 'symbol': sym, 'status': 'active', 'market_type': 'perp',
+         'last_trade_price': '42', 'mark_price': '42.5'}
+        for i, sym in enumerate(('ETH', 'BTC', 'BAD', 'MISS', 'OTHER'))]}
+    api.get_funding_rates.return_value = {'code': 200, 'funding_rates': [
+        {'exchange': 'lighter', 'market_id': 1, 'symbol': 'BTC', 'rate': 0},
+        {'exchange': 'lighter', 'market_id': '0', 'symbol': 'ETH', 'rate': '-0.000096'},
+        {'exchange': 'binance', 'market_id': 0, 'symbol': 'ETH', 'rate': 0.4},
+        {'exchange': 'lighter', 'market_id': 2, 'rate': 'NaN'},
+        {'exchange': 'lighter', 'symbol': 'MISS', 'rate': 1},
+        {'exchange': 'lighter', 'market_id': 4, 'rate': False}, None]}
+    rows = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 2 and len(rows) == 5
+    api.get_funding_rates.assert_called_once_with({})
+    api.get_order_book_details.assert_called_once_with({'filter': 'perp'})
+    assert rows[0]['funding_rate'] == pytest.approx(-0.000012)
+    assert rows[0]['next_funding_time'] == 1798617600000
+    assert rows[0]['mark_price'] == 42.5 and rows[1]['funding_rate'] == 0
+    assert all('funding_rate' not in row for row in rows[2:])
+    assert all(row['bidPrice'] == row['askPrice'] == 0 for row in rows)
+    api.reset_mock()
+    api.get_funding_rates.side_effect = ConnectionError('offline')
+    fallback = sdk.get_tickers_normalize(0)
+    assert len(api.method_calls) == 2
+    assert fallback == [{k: v for k, v in r.items() if k not in
+                         ('funding_rate', 'next_funding_time', 'mark_price')} for r in rows]
+
+    def crossing_hour(params):
+        nonlocal now
+        now += 1800
+        return api.get_funding_rates.return_value
+
+    api.get_funding_rates.side_effect = crossing_hour
+    assert sdk.get_tickers_normalize(0) == fallback

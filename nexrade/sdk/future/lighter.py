@@ -65,6 +65,7 @@ import os
 import sys
 import re
 from pathlib import Path
+import time
 from time import sleep
 from typing import Any, Dict
 from datetime import datetime, timedelta
@@ -77,6 +78,7 @@ if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
 from nexrade.sdk.base import Base
+from nexrade.utils.parallel import run_parallel
 from nexrade.sdk.errors import *
 
 from nexrade.sdk.base_future import BaseFuture
@@ -846,6 +848,7 @@ class LighterFutureSdk(Base):
                     records.append({
                         'symbol': self._unified_key(info.get('symbol')),
                         'market': info.get('symbol'),
+                        'market_id': info.get('market_id'),
                         'lastPrice': last,
                         'bidPrice': 0.0,
                         'askPrice': 0.0,
@@ -872,9 +875,35 @@ class LighterFutureSdk(Base):
             return self.log_error(e)
 
     def get_tickers_normalize(self, delay=-1):
-        """All perpetual tickers in the unified nexrade schema."""
+        """Active perpetuals with hourly funding estimates from one bulk read."""
+        def _funding():
+            # Pin the next UTC boundary before fetching. If the response crosses
+            # the hour, the shared freshness check discards the expired quote.
+            settlement = (int(time.time()) // 3600 + 1) * 3_600_000
+            rates = {}
+            try:
+                response = self.session_unauth.get_funding_rates({})
+                if not self.is_success(response):
+                    return {}, 0
+                for quote in response.get('funding_rates') or []:
+                    if not isinstance(quote, dict) or quote.get('exchange') != 'lighter':
+                        continue
+                    market_id = quote.get('market_id')
+                    rate = quote.get('rate')
+                    if market_id is None or isinstance(rate, bool):
+                        continue
+                    try:
+                        # REST reports an eight-hour equivalent, paid hourly.
+                        rates[str(market_id)] = float(rate) / 8
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+            except Exception:
+                # Funding is optional; keep the ticker board on transport failure.
+                return {}, 0
+            return rates, settlement
+
         try:
-            raw = self.get_tickers(delay)
+            raw, (rates, settlement) = run_parallel(lambda: self.get_tickers(delay), _funding)
             records = raw.get('tickers') if isinstance(raw, dict) else None
             if not isinstance(records, list):
                 return []
@@ -898,6 +927,10 @@ class LighterFutureSdk(Base):
                     ts_keys=('timestamp',),
                 )
                 if rec:
+                    market_id = r.get('market_id')
+                    if market_id is not None:
+                        self._attach_ticker_funding(
+                            rec, rates.get(str(market_id)), settlement, r.get('markPrice'))
                     normalized.append(rec)
             return normalized
         except Exception as e:

@@ -25,6 +25,7 @@ _REGISTRY = {
     'cryptocom': ('nexrade.sdk.future.cryptocom', 'CryptocomFutureSdk'),
     'htx':     ('nexrade.sdk.future.htx',     'HTXFutureSdk'),
     'whitebit': ('nexrade.sdk.future.whitebit', 'WhiteBitFutureSdk'),
+    'btse':    ('nexrade.sdk.future.btse',    'BtseFutureSdk'),
     'bitmart': ('nexrade.sdk.future.bitmart', 'BitmartFutureSdk'),
     'bybit':  ('nexrade.sdk.future.bybit',  'BybitFutureSdk'),
     'mexc':   ('nexrade.sdk.future.mexc',   'MexcFutureSdk'),

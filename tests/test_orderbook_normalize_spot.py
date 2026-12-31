@@ -37,6 +37,7 @@ _SDKS: List[Tuple[str, str, str]] = [
     ("nexrade.sdk.spot.coinbase",  "CoinbaseSpotSdk",  "ETH-USD"),
     ("nexrade.sdk.spot.cryptocom", "CryptocomSpotSdk", "ETH_USDT"),
     ("nexrade.sdk.spot.whitebit",  "WhiteBitSpotSdk",  "ETH_USDT"),
+    ("nexrade.sdk.spot.btse",      "BtseSpotSdk",  "ETHUSDT"),
     ("nexrade.sdk.spot.ascendex",  "AscendexSpotSdk",  "ETH/USDT"),
     ("nexrade.sdk.spot.bithumb",   "BithumbSpotSdk",   "ETHKRW"),
     ("nexrade.sdk.spot.upbit",     "UpbitSpotSdk",     "KRW-ETH"),

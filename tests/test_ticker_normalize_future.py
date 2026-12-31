@@ -68,6 +68,7 @@ _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.bitmart",   "BitmartFutureSdk"),
     ("nexrade.sdk.future.kraken",    "KrakenFutureSdk"),
     ("nexrade.sdk.future.whitebit",  "WhiteBitFutureSdk"),
+    ("nexrade.sdk.future.btse",  "BtseFutureSdk"),
     ("nexrade.sdk.future.hyperliquid", "HyperliquidFutureSdk"),
     ("nexrade.sdk.future.aster",     "AsterFutureSdk"),
     ("nexrade.sdk.future.coinw",     "CoinwFutureSdk"),
@@ -107,7 +108,7 @@ def _validate_schema(record: Dict[str, Any], exchange: str) -> None:
         'bybit', 'hotcoin', 'whitebit', 'apex', 'extended', 'ondoperps',
         'binance', 'aster', 'mexc', 'weex', 'bitunix', 'toobit',
         'okx', 'polymarket', 'xt', 'phemex', 'hyperliquid', 'tradexyz',
-        'kraken', 'lighter',
+        'kraken', 'lighter', 'btse',
     }
     if exchange.lower().removesuffix('futuresdk') in funded_venues and 'funding_rate' in record:
         record = record.copy()

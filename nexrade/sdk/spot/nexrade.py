@@ -50,6 +50,7 @@ _REGISTRY = {
     'coinw':        ('nexrade.sdk.spot.coinw',      'CoinwSpotSdk'),
     'probit':       ('nexrade.sdk.spot.probit',     'ProbitSpotSdk'),
     'deepcoin':     ('nexrade.sdk.spot.deepcoin',   'DeepcoinSpotSdk'),
+    'btse':         ('nexrade.sdk.spot.btse',       'BtseSpotSdk'),
 }
 
 # Data providers — always loaded, not trading exchanges, excluded from list()/list_auth()

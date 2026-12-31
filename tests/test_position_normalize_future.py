@@ -70,6 +70,7 @@ _SDKS: List[Tuple[str, str]] = [
     ("nexrade.sdk.future.bitmart",     "BitmartFutureSdk"),
     ("nexrade.sdk.future.kraken",      "KrakenFutureSdk"),
     ("nexrade.sdk.future.whitebit",    "WhiteBitFutureSdk"),
+    ("nexrade.sdk.future.btse",    "BtseFutureSdk"),
     ("nexrade.sdk.future.hyperliquid", "HyperliquidFutureSdk"),
     ("nexrade.sdk.future.aster",       "AsterFutureSdk"),
     ("nexrade.sdk.future.bingx",       "BingXFutureSdk"),

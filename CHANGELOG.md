@@ -4,6 +4,18 @@ All notable changes to **nexrade** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] — 2026-12-31
+
+### Added
+
+- **BTSE Spot and Futures.** Use `nexrade.exchange("btse")` for spot and `nexrade.future_exchange("btse")` for futures. `BTCUSDT` maps to `BTC-USDT` on spot and `BTC-PERP` on futures. Futures quantities are contract counts. Public endpoints were verified live; authenticated operations were tested with mocks. See [BTSE Spot](README.md#btse-spot) for trading limitations.
+- **Bulk futures funding.** On supported venues, `get_tickers_normalize()` includes funding rates, next settlement times and mark prices when available, without making a request per symbol. Tickers remain available if supplementary funding data cannot be retrieved.
+
+### Fixed
+
+- Normalized Hyperliquid and Trade.xyz ticker symbols to USD pairs and WhiteBIT futures symbols to USDT pairs. Toobit skips malformed swap tickers without stripping `SWAP` from asset names.
+- Corrected Bitunix and Kraken funding rates and Phemex ticker timestamps. WEEX clears invalid bid and ask prices without dropping funding data.
+
 ## [0.4.1] — 2026-12-29
 
 ### Fixed

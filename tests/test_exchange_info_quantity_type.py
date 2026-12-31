@@ -25,7 +25,7 @@ import nexrade.sdk.future as futures_pkg
 # the futures SDKs are base-asset ('unit'). Pinned so a refactor that flips a
 # venue's wire unit has to update this list deliberately.
 CONTRACT_VENUES = {
-    'aden', 'bitmart', 'bitrue', 'blofin', 'coinw', 'cryptocom', 'deepcoin',
+    'aden', 'bitmart', 'bitrue', 'blofin', 'btse', 'coinw', 'cryptocom', 'deepcoin',
     'gate', 'gateperpdex', 'hotcoin', 'htx', 'kalshi', 'kraken', 'kucoin',
     'mexc', 'okx', 'poloniex', 'toobit', 'xt',
 }
@@ -37,6 +37,7 @@ CONTRACT_SIZE_FIELDS = {
     'bitmart': 'contractSize',
     'bitrue': 'sizeMultiplier',
     'blofin': 'contractValue',
+    'btse': 'contractSize',
     'coinw': 'oneLotSize',
     'cryptocom': 'sizeMultiplier',
     'deepcoin': 'ctVal',

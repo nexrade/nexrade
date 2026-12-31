@@ -31,7 +31,7 @@ import nexrade
 EXCHANGES = [
     'binance', 'bybit', 'gate', 'mexc', 'okx', 'kucoin', 'htx', 'bitget',
     'ascendex', 'backpack', 'bingx', 'bitfinex', 'bithumb', 'bitmart',
-    'bitrue', 'bitunix', 'coinbase', 'coinex', 'cryptocom', 'kraken',
+    'bitrue', 'bitunix', 'btse', 'coinbase', 'coinex', 'cryptocom', 'kraken',
     'lbank', 'phemex', 'pionex', 'poloniex', 'toobit', 'upbit',
     'whitebit', 'weex', 'xt'
 ]

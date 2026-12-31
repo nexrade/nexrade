@@ -68,6 +68,7 @@ TEST_SYMBOLS = {
     'coinbase': 'BTCUSD',     # Coinbase uses USD not USDT
     'cryptocom': 'BTCUSDT',
     'whitebit': 'BTCUSDT',
+    'btse': 'BTCUSDT',
     'ascendex': 'BTCUSDT',
     'phemex': 'BTCUSDT',
     'upbit': 'BTCKRW',

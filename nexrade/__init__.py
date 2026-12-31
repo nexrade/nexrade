@@ -104,7 +104,7 @@ CoinPaprika   = CoinpaprikaSDK    # nexrade.CoinPaprika({...})
 DIA           = DiaSDK            # nexrade.DIA({...})
 GeckoTerminal = GeckoterminalSDK  # nexrade.GeckoTerminal({...})
 
-__version__ = '0.4.1'
+__version__ = '0.4.2'
 
 # ── exchange() — single spot exchange factory ────────────────────────────────
 def exchange(name: str, config: dict | None = None) -> '_BaseSdk':

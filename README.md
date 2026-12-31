@@ -146,7 +146,7 @@ Why the split holds up:
 ## Supported exchanges
 
 Every SDK in this table is registered and reachable from its aggregator
-(`Spot(exchanges=[...])` / `Futures(exchanges=[...])`). 36 spot + 37 futures
+(`Spot(exchanges=[...])` / `Futures(exchanges=[...])`). 37 spot + 39 futures
 venues, plus 5 data providers and 1 coin-margined delivery venue.
 
 **Status legend**
@@ -191,6 +191,7 @@ venues, plus 5 data providers and 1 coin-margined delivery venue.
 | OrangeX    | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | CoinW      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Weex       | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Planned](https://img.shields.io/badge/status-Planned-lightgrey) |
+| BTSE       | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![In Progress](https://img.shields.io/badge/status-In%20Progress-blue) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Coinbase   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | Bitfinex   | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
 | LBank      | ![Done](https://img.shields.io/badge/status-Done-brightgreen) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) | ![Unsupported](https://img.shields.io/badge/status-Unsupported-red) |
@@ -226,6 +227,24 @@ EIP-712 + L2 contract signatures, or Starknet SNIP-12 settlement signing).
 > **Futures SDK** — see [docs/future.md](docs/future.md) for the per-method surface and verified exchanges.
 >
 > **Delivery SDK** — coin-margined, Gate.io only.
+
+### BTSE Spot
+
+Read public market data without API credentials or Redis. The SDK maps
+`BTCUSDT` to BTSE’s spot pair `BTC-USDT`.
+
+```python
+import nexrade
+
+spot = nexrade.exchange("btse", {"enable_cache": False})
+tickers = spot.get_tickers_normalize()  # All active spot pairs in one REST request
+print(spot.get_bid_ask("BTCUSDT"))
+print(spot.get_precision("BTCUSDT"))
+```
+
+Authenticated methods have been tested with mocks only. The spot SDK supports
+limit buys, limit sells and market sells. Market buys are disabled, and batch
+order placement and order history are unsupported. Use `get_my_trades()` for fills.
 
 ---
 
